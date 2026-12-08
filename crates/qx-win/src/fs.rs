@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{WideCStr, WinError, WinHandle};
 use windows::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, FILETIME, SYSTEMTIME,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
+    FILETIME, SYSTEMTIME,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetDriveTypeW,
+    GetFileAttributesExW, GetFileExInfoStandard, GetFileInformationByHandleEx, GetFullPathNameW,
+    OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
@@ -62,6 +64,64 @@ pub fn get_full_path_name(input: &WideCStr) -> Result<Vec<u16>, WinError> {
     let len = (written as usize).min(buf.len());
     buf.truncate(len);
     Ok(buf)
+}
+
+/// Metadata returned by `stat_entry` for a single file or directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryStat {
+    pub size: u64,
+    pub mtime: i64,
+    pub attrs: u32,
+}
+
+/// Opens a directory handle with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED` for
+/// overlapped `ReadDirectoryChangesW` change watching (docs/architecture.md §2.4).
+pub fn open_directory_for_watch(extended_path: &WideCStr) -> Result<WinHandle, WinError> {
+    // SAFETY: `extended_path` is validated NUL-terminated UTF-16; handle is wrapped in `WinHandle`.
+    let raw = unsafe {
+        CreateFileW(
+            extended_path.as_pcwstr(),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))?;
+    // SAFETY: `CreateFileW` succeeded and returned a freshly owned directory handle.
+    unsafe { WinHandle::from_raw(raw) }
+}
+
+/// Queries basic metadata for a single entry via `GetFileAttributesExW`.
+///
+/// Returns `Ok(None)` when the path no longer exists (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
+pub fn stat_entry(extended_path: &WideCStr) -> Result<Option<EntryStat>, WinError> {
+    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: `extended_path` is validated NUL-terminated UTF-16; `data` matches `GetFileExInfoStandard`.
+    let res = unsafe {
+        GetFileAttributesExW(
+            extended_path.as_pcwstr(),
+            GetFileExInfoStandard,
+            (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
+        )
+    };
+    if let Err(err) = res {
+        let code = WinError::from_windows(&err);
+        if code.code() == ERROR_FILE_NOT_FOUND.0 || code.code() == ERROR_PATH_NOT_FOUND.0 {
+            return Ok(None);
+        }
+        return Err(code);
+    }
+    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+    let mtime = (((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | (data.ftLastWriteTime.dwLowDateTime as u64)) as i64;
+    Ok(Some(EntryStat {
+        size,
+        mtime,
+        attrs: data.dwFileAttributes,
+    }))
 }
 
 /// Opens a directory handle for enumeration with `GetFileInformationByHandleEx`.

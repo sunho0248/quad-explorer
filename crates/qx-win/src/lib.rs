@@ -9,8 +9,10 @@ pub mod fs;
 pub mod gdi;
 pub mod handle;
 pub mod metrics;
+pub mod text;
 pub mod thread;
 pub mod user;
+pub mod watch;
 pub mod wide;
 
 use std::fmt;
@@ -289,6 +291,88 @@ mod tests {
         // Valid NUL-terminated UTF-16 succeeds.
         let ok = WideCStr::from_slice_with_nul(&[b'O' as u16, b'K' as u16, 0]).unwrap();
         assert_eq!(ok.as_slice_without_nul(), &[b'O' as u16, b'K' as u16]);
+    }
+
+    #[test]
+    fn text_nfc_normalization_matches_nfd_korean_and_case_insensitive_ascii() {
+        // NFC "한글파일.txt" vs NFD decomposed Hangul (as returned by macOS NAS shares).
+        let nfd_name: Vec<u16> = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}파일.txt"
+            .encode_utf16()
+            .collect();
+        let nfc_query = text::normalize_nfc(&"한글".encode_utf16().collect::<Vec<_>>());
+        assert!(text::starts_with_ignore_case_nfc(&nfd_name, &nfc_query));
+
+        let ascii_name: Vec<u16> = "Report_2026.xlsx".encode_utf16().collect();
+        let ascii_q: Vec<u16> = "rep".encode_utf16().collect();
+        assert!(text::starts_with_ignore_case_nfc(&ascii_name, &ascii_q));
+        assert!(!text::starts_with_ignore_case_nfc(&ascii_name, &nfc_query));
+
+        let a: Vec<u16> = "FileA.TXT".encode_utf16().collect();
+        let b: Vec<u16> = "filea.txt".encode_utf16().collect();
+        assert!(text::equals_ignore_case(&a, &b));
+    }
+
+    #[test]
+    fn watch_slot_iocp_pinning_and_cancel_returns_counters_to_baseline() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let _guard = COUNTER_LOCK.lock().unwrap();
+        let before = LiveCounters::snapshot();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("qx-watch-slot-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ext = WideCString::new(&format!("\\\\?\\{}", dir.display())).unwrap();
+
+        {
+            let iocp = watch::IoCompletionPort::new().unwrap();
+            let dir_h = fs::open_directory_for_watch(&ext).unwrap();
+            let mut slot = watch::WatchSlot::create(1, dir_h, &iocp).unwrap();
+            slot.arm_read().unwrap();
+
+            #[cfg(debug_assertions)]
+            {
+                let mid = LiveCounters::snapshot();
+                assert_eq!(mid.watch_slots, before.watch_slots + 1);
+                assert_eq!(mid.watch_pending_reads, before.watch_pending_reads + 1);
+            }
+
+            // Create a file and verify we receive a change packet.
+            let _ = std::fs::File::create_new(dir.join("hello.txt")).unwrap();
+            let mut pkts = Vec::new();
+            iocp.dequeue(2000, &mut pkts).unwrap();
+            assert_eq!(pkts.len(), 1);
+            let ev = slot.on_completion(&pkts[0]).unwrap();
+            match ev {
+                watch::WatchCompletion::Changes(names) => {
+                    assert!(
+                        names
+                            .iter()
+                            .any(|n| String::from_utf16_lossy(n).eq_ignore_ascii_case("hello.txt"))
+                    );
+                }
+                other => panic!("expected Changes, got {other:?}"),
+            }
+
+            // Re-arm and then close while read is pending: must stay pinned until packet dequeues.
+            slot.arm_read().unwrap();
+            assert!(!slot.begin_close());
+            iocp.dequeue(2000, &mut pkts).unwrap();
+            assert_eq!(pkts.len(), 1);
+            assert_eq!(
+                slot.on_completion(&pkts[0]),
+                Some(watch::WatchCompletion::Closed)
+            );
+            drop(slot);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let after = LiveCounters::snapshot();
+        assert_eq!(after, before);
     }
 
     #[test]

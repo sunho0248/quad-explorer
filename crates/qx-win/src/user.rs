@@ -4,23 +4,25 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{NMHDR, SetScrollInfo};
+use windows::Win32::UI::Controls::{EM_SETSEL, NMHDR, SetScrollInfo};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BeginDeferWindowPos, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
-    CreateWindowExW, DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    EndDeferWindowPos, GetClientRect, GetMenu, GetMessageW, GetScrollInfo, HCURSOR, HICON, HMENU,
-    IDC_ARROW, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IsWindow, KillTimer, LoadCursorW, MF_BYCOMMAND,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SB_VERT,
-    SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetCursor, SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WNDCLASSW, WNDPROC,
+    AppendMenuW, BeginDeferWindowPos, CallWindowProcW, CheckMenuRadioItem, CreateMenu,
+    CreatePopupMenu, CreateWindowExW, DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMenu,
+    GetMessageW, GetScrollInfo, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
+    HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IsWindow, KillTimer, LoadCursorW,
+    MF_BYCOMMAND, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_NOTIFY, WM_SETFONT, WNDCLASSW, WNDPROC,
 };
 use windows::core::PCWSTR;
 
@@ -285,6 +287,46 @@ impl OwnedWindow {
         // SAFETY: `self.hwnd` is valid.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        // SAFETY: `self.hwnd` is valid.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    /// Sets the window's font (`WM_SETFONT`). Caller must ensure `font` outlives the window or
+    /// is replaced before dropping.
+    pub fn set_font(&self, font: &crate::Font) {
+        // SAFETY: `self.hwnd` and `font.as_raw()` are valid.
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.as_raw().0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+    }
+
+    /// Sets window text (e.g. an `EDIT` control's contents) via `SetWindowTextW`.
+    pub fn set_text(&self, text: &WideCStr) {
+        // SAFETY: `self.hwnd` is valid and `text` is validated NUL-terminated UTF-16.
+        let _ = unsafe { SetWindowTextW(self.hwnd, text.as_pcwstr()) };
+    }
+
+    /// Reads window text (e.g. from an `EDIT` control) as UTF-16 without trailing NUL.
+    pub fn get_text_utf16(&self) -> Vec<u16> {
+        get_window_text_utf16(self.hwnd)
+    }
+
+    /// Selects all text in an `EDIT` control (`EM_SETSEL(0, -1)`).
+    pub fn select_all_text(&self) {
+        // SAFETY: `self.hwnd` is a valid EDIT window handle.
+        unsafe {
+            let _ = SendMessageW(self.hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
@@ -554,6 +596,89 @@ pub fn release_capture() {
 pub fn set_focus(hwnd: HWND) {
     // SAFETY: `hwnd` is a valid window handle.
     let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+pub fn get_focus() -> Option<HWND> {
+    // SAFETY: `GetFocus` has no preconditions.
+    let h = unsafe { GetFocus() };
+    if h.is_invalid() { None } else { Some(h) }
+}
+
+/// Reads a window's UTF-16 text (excluding trailing NUL).
+pub fn get_window_text_utf16(hwnd: HWND) -> Vec<u16> {
+    // SAFETY: `hwnd` is a valid window handle.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    // SAFETY: `buf` has space for `len + 1` code units including NUL.
+    let written = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    let actual = (written.max(0) as usize).min(buf.len());
+    buf.truncate(actual);
+    buf
+}
+
+/// Replaces `hwnd`'s window procedure with `new_proc` and stores `user_data` in `GWLP_USERDATA`,
+/// returning the previous `WNDPROC` for forwarding via `call_window_proc`.
+///
+/// # Safety
+/// `new_proc` must be a valid Win32 window procedure for the lifetime of `hwnd`.
+pub unsafe fn subclass_window(
+    hwnd: HWND,
+    new_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    user_data: isize,
+) -> WNDPROC {
+    // SAFETY: Caller guarantees `new_proc` is a valid WNDPROC for `hwnd`.
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data);
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc as *const () as isize);
+        if prev == 0 {
+            None
+        } else {
+            Some(std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(prev))
+        }
+    }
+}
+
+/// Restores a previously saved `WNDPROC` on `hwnd` if it is still a live window.
+///
+/// # Safety
+/// `orig` must be the original `WNDPROC` returned by `subclass_window` for `hwnd`.
+pub unsafe fn restore_wndproc(
+    hwnd: HWND,
+    orig: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) {
+    // SAFETY: Check `IsWindow` before restoring `GWLP_WNDPROC`.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as *const () as isize);
+        }
+    }
+}
+
+/// Reads `GWLP_USERDATA` from `hwnd`.
+pub fn get_window_user_data(hwnd: HWND) -> isize {
+    // SAFETY: `hwnd` is a valid window handle.
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+}
+
+/// Forwards a message to a saved original `WNDPROC`.
+///
+/// # Safety
+/// `prev` must be the original `WNDPROC` returned by `subclass_window` for `hwnd`.
+pub unsafe fn call_window_proc(
+    prev: WNDPROC,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    // SAFETY: Caller guarantees `prev` matches `hwnd`.
+    unsafe { CallWindowProcW(prev, hwnd, msg, wp, lp) }
 }
 
 pub fn set_window_bounds(hwnd: HWND, rc: RECT) {

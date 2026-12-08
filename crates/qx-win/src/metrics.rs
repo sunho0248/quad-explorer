@@ -130,6 +130,24 @@ pub fn current_process_handle_count() -> Result<u32, WinError> {
     Ok(handles)
 }
 
+/// Returns the current process's private memory usage in bytes via `GetProcessMemoryInfo`.
+pub fn current_process_private_bytes() -> Result<usize, WinError> {
+    let mut mem = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `GetCurrentProcess` is valid and `mem.cb` is initialized.
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut mem as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            mem.cb,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))?;
+    Ok(mem.PrivateUsage)
+}
+
 /// Whole-machine CPU busy percentage over `sample_ms` milliseconds across all cores.
 pub fn system_busy_percent(sample_ms: u64) -> f64 {
     let read = || {
