@@ -5,6 +5,18 @@
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
 compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
 
+#[cfg(all(not(test), not(debug_assertions)))]
+const _: () = {
+    assert!(
+        !qx_core::TEST_HOOKS_ENABLED,
+        "the `test-hooks` feature is strictly forbidden in release builds"
+    );
+    assert!(
+        !qx_win::TEST_HELPERS_ENABLED,
+        "the `test-helpers` feature is strictly forbidden in release builds"
+    );
+};
+
 mod app;
 mod list_pane;
 mod notify;

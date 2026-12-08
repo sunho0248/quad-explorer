@@ -47,6 +47,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
+      - name: Release tests (locked)
+        run: cargo test --workspace --release --locked
       - name: Reject test-hooks in release builds
         shell: pwsh
         run: |

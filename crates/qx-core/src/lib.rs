@@ -4,8 +4,10 @@
 
 #![deny(unsafe_code)]
 
-#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
-compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
+/// True when the `test-hooks` feature is enabled. Checked by the `quad-explorer` release
+/// binary so non-test release builds can never link stall hooks while `cargo test --release`
+/// still compiles dev-dependencies cleanly.
+pub const TEST_HOOKS_ENABLED: bool = cfg!(feature = "test-hooks");
 
 pub mod error;
 pub mod history;

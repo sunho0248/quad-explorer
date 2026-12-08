@@ -3,8 +3,10 @@
 //! This is the only crate in the workspace allowed to own raw Win32 handles or invoke raw
 //! release APIs (`CloseHandle`, `DeleteObject`, `DeleteDC`, `ReleaseDC`, `DestroyWindow`, etc.).
 
-#[cfg(all(feature = "test-helpers", not(debug_assertions)))]
-compile_error!("the `test-helpers` feature is strictly forbidden in release builds");
+/// True when the `test-helpers` feature is enabled. Checked by the `quad-explorer` release
+/// binary so non-test release builds can never link test helpers while `cargo test --release`
+/// still compiles dev-dependencies cleanly.
+pub const TEST_HELPERS_ENABLED: bool = cfg!(feature = "test-helpers");
 
 pub mod com;
 pub mod counters;

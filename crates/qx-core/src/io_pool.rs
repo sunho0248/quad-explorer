@@ -2527,6 +2527,8 @@ mod tests {
             .unwrap();
 
             // At rest, only 1 permanent local worker exists.
+            assert_eq!(pool.queue.jobs.lock().unwrap().live_local_workers, 1);
+            #[cfg(debug_assertions)]
             assert_eq!(qx_win::LiveCounters::snapshot().threads, before.threads + 1);
 
             // Hold permanent worker on dir_a; submitting dir_b spawns the elastic 2nd local worker
@@ -2558,11 +2560,22 @@ mod tests {
             // After the 80 ms elastic idle timeout, the burst worker self-reaps back to 1 thread.
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
-                if qx_win::LiveCounters::snapshot().threads == before.threads + 1 {
+                let workers = pool.queue.jobs.lock().unwrap().live_local_workers;
+                #[cfg(debug_assertions)]
+                let counters_ok = qx_win::LiveCounters::snapshot().threads == before.threads + 1;
+                #[cfg(not(debug_assertions))]
+                let counters_ok = true;
+                if workers == 1 && counters_ok {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert_eq!(
+                pool.queue.jobs.lock().unwrap().live_local_workers,
+                1,
+                "elastic burst worker must self-reap back to 1 idle worker"
+            );
+            #[cfg(debug_assertions)]
             assert_eq!(
                 qx_win::LiveCounters::snapshot().threads,
                 before.threads + 1,
