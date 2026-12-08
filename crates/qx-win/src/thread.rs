@@ -61,6 +61,14 @@ impl<T: Send + 'static> OwnedThread<T> {
     pub fn detach_stuck(mut self) {
         let _ = self.handle.take();
     }
+
+    /// Closes this thread's OS `JoinHandle` without calling `join()`.
+    ///
+    /// Intended ONLY for a worker releasing its own handle right as it finishes so the OS frees
+    /// the thread handle immediately on thread exit (without waiting for a later external reap).
+    pub fn finish_self(mut self) {
+        let _ = self.handle.take();
+    }
 }
 
 impl<T> Drop for OwnedThread<T> {

@@ -68,6 +68,33 @@ impl WinHandle {
             }
         }
     }
+
+    /// Reads 1 byte synchronously from this handle (used in tests to block inside the kernel so
+    /// `CancelSynchronousIo` can be exercised directly on a real Win32 blocking I/O call).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn read_one_byte(&self) -> Result<u32, WinError> {
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        let mut byte = [0u8; 1];
+        let mut n = 0u32;
+        // SAFETY: `self.as_raw()` is a valid readable handle and `byte`/`n` are valid stack refs.
+        unsafe { ReadFile(self.as_raw(), Some(&mut byte), Some(&mut n), None) }
+            .map(|()| n)
+            .map_err(|e| WinError::from_windows(&e))
+    }
+}
+
+/// Creates a wrapped anonymous Win32 pipe `(read_end, write_end)` for synchronous I/O cancel tests.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn create_blocking_pipe() -> Result<(WinHandle, WinHandle), WinError> {
+    use windows::Win32::System::Pipes::CreatePipe;
+    let (mut read_raw, mut write_raw) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: Valid output HANDLE pointers; immediately wrapped in `WinHandle`.
+    unsafe { CreatePipe(&mut read_raw, &mut write_raw, None, 0) }
+        .map_err(|e| WinError::from_windows(&e))?;
+    // SAFETY: Both handles were freshly created by `CreatePipe`.
+    let read_end = unsafe { WinHandle::from_raw(read_raw)? };
+    let write_end = unsafe { WinHandle::from_raw(write_raw)? };
+    Ok((read_end, write_end))
 }
 
 impl Drop for WinHandle {

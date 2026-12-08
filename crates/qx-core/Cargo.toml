@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 log.workspace = true
 qx-win = { path = "../qx-win" }
+
+[dev-dependencies]
+qx-win = { path = "../qx-win", features = ["test-helpers"] }

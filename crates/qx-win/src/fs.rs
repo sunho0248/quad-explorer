@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetFileInformationByHandleEx,
-    GetFullPathNameW, OPEN_EXISTING,
+    FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetDriveTypeW,
+    GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
@@ -32,6 +32,17 @@ pub struct LocalDateTime {
     pub day: u16,
     pub hour: u16,
     pub minute: u16,
+}
+
+/// Win32 `DRIVE_REMOTE` constant from `winbase.h`.
+const DRIVE_REMOTE: u32 = 4;
+
+/// Returns `true` if `root` (e.g. `Z:\`) is a mapped network/remote drive (`DRIVE_REMOTE`).
+///
+/// Queries the local kernel mount table via `GetDriveTypeW` without sending network I/O.
+pub fn is_remote_drive_root(root: &WideCStr) -> bool {
+    // SAFETY: `root` is validated NUL-terminated UTF-16.
+    unsafe { GetDriveTypeW(root.as_pcwstr()) == DRIVE_REMOTE }
 }
 
 /// Normalizes a Win32 path via `GetFullPathNameW` (returns UTF-16 without trailing NUL).

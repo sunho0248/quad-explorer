@@ -295,33 +295,20 @@ mod tests {
     fn cancel_synchronous_io_aborts_real_blocking_win32_read() {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
-        use windows::Win32::Foundation::{ERROR_OPERATION_ABORTED, HANDLE};
-        use windows::Win32::Storage::FileSystem::ReadFile;
-        use windows::Win32::System::Pipes::CreatePipe;
+        use windows::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
         let _guard = COUNTER_LOCK.lock().unwrap();
         let before = LiveCounters::snapshot();
 
         {
-            let (mut read_raw, mut write_raw) = (HANDLE::default(), HANDLE::default());
-            // SAFETY: Valid output HANDLE pointers; immediately wrapped in `WinHandle`.
-            unsafe { CreatePipe(&mut read_raw, &mut write_raw, None, 0) }.unwrap();
-            let read_end = unsafe { WinHandle::from_raw(read_raw) }.unwrap();
-            let _write_end = unsafe { WinHandle::from_raw(write_raw) }.unwrap();
+            let (read_end, write_end) = handle::create_blocking_pipe().unwrap();
 
             let (tx, rx) = mpsc::channel();
             let worker = OwnedThread::spawn("qx-cancel-io-test", move || {
                 let self_thread = WinHandle::open_current_thread().unwrap();
                 tx.send(self_thread).unwrap();
-                let mut byte = [0u8; 1];
-                let mut n = 0u32;
                 // Blocks in kernel waiting on the open pipe with no writer sending bytes.
-                let res =
-                    unsafe { ReadFile(read_end.as_raw(), Some(&mut byte), Some(&mut n), None) };
-                match res {
-                    Ok(()) => Ok(n),
-                    Err(e) => Err(WinError::from_windows(&e)),
-                }
+                read_end.read_one_byte()
             })
             .unwrap();
 
@@ -329,20 +316,28 @@ mod tests {
 
             // Retry CancelSynchronousIo briefly until the worker enters ReadFile in the kernel.
             let deadline = Instant::now() + Duration::from_secs(2);
-            let mut cancelled = false;
+            let mut cancel_res: Result<bool, WinError> = Ok(false);
             while Instant::now() < deadline {
                 match worker_handle.cancel_synchronous_io() {
                     Ok(true) => {
-                        cancelled = true;
+                        cancel_res = Ok(true);
                         break;
                     }
                     Ok(false) => std::thread::sleep(Duration::from_millis(2)),
-                    Err(e) => panic!("CancelSynchronousIo returned unexpected error: {e}"),
+                    Err(e) => {
+                        cancel_res = Err(e);
+                        break;
+                    }
                 }
             }
-            assert!(
-                cancelled,
-                "CancelSynchronousIo never observed pending ReadFile"
+
+            // Always close `write_end` BEFORE asserting so a failure never hangs in `worker.join()`.
+            drop(write_end);
+
+            assert_eq!(
+                cancel_res,
+                Ok(true),
+                "CancelSynchronousIo failed or timed out before observing pending ReadFile"
             );
 
             let read_res = worker.join().unwrap();

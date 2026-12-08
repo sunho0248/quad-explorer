@@ -121,6 +121,15 @@ pub fn current_process_gui_counts() -> (u32, u32) {
     }
 }
 
+/// Returns the current process's open OS handle count via `GetProcessHandleCount`.
+pub fn current_process_handle_count() -> Result<u32, WinError> {
+    let mut handles = 0u32;
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `GetProcessHandleCount`.
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }
+        .map_err(|e| WinError::from_windows(&e))?;
+    Ok(handles)
+}
+
 /// Whole-machine CPU busy percentage over `sample_ms` milliseconds across all cores.
 pub fn system_busy_percent(sample_ms: u64) -> f64 {
     let read = || {

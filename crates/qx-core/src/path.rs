@@ -158,6 +158,26 @@ impl WidePath {
     pub fn is_unc(&self) -> bool {
         self.extended.starts_with(&EXT_UNC_PREFIX)
     }
+
+    /// True if this path is on a network location: either a UNC share (`\\server\share`) or a
+    /// mapped network drive letter (`GetDriveTypeW == DRIVE_REMOTE`, queried locally without
+    /// network I/O).
+    pub fn is_network(&self) -> bool {
+        if self.is_unc() {
+            return true;
+        }
+        // Check drive-letter root `\\?\X:\...` -> query `X:\` via `GetDriveTypeW`.
+        if self.extended.starts_with(&EXT_PREFIX)
+            && self.extended.len() >= EXT_PREFIX.len() + 2
+            && self.extended[EXT_PREFIX.len() + 1] == COLON
+        {
+            let root = [self.extended[EXT_PREFIX.len()], COLON, BACKSLASH];
+            if let Ok(root_cstr) = WideCString::from_utf16(&root) {
+                return qx_win::fs::is_remote_drive_root(&root_cstr);
+            }
+        }
+        false
+    }
 }
 
 fn to_extended(full: &[u16]) -> Vec<u16> {
