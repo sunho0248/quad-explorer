@@ -2,6 +2,7 @@
 //!
 //! - `fixtures`: synthetic folders (1k, 10k, 100k mixed Korean/English names) for QA and `perf`.
 //! - `perf`: the §5 budgets of docs/architecture.md against the release app; non-zero exit on a miss.
+//! - `soak`: the §4.6 / B10 long-running leak soak test against the `--features soak` release app.
 //! - `measure`: one-off idle snapshot of any executable.
 
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ fn main() -> Res<()> {
     match args.first().map(String::as_str) {
         Some("fixtures") => cmd_fixtures(&args[1..]),
         Some("perf") => cmd_perf(&args[1..]),
+        Some("soak") => cmd_soak(&args[1..]),
         Some("measure") => cmd_measure(&args[1..]),
         _ => {
             eprintln!("Usage:");
@@ -60,6 +62,12 @@ fn main() -> Res<()> {
             );
             eprintln!(
                 "  cargo xtask perf [--ci] [--exe <path>] [--fixtures <dir>]   Check the §5 budgets"
+            );
+            eprintln!(
+                "  cargo xtask soak [--iterations N] [--hours H] [--windows-menu] [--fixtures <dir>] [--exe <path>]"
+            );
+            eprintln!(
+                "                                         Run B10 soak test (default: --iterations 2000)"
             );
             eprintln!(
                 "  cargo xtask measure <exe> [args...]    Launch app, settle 3s, measure 10s idle CPU & counters"
@@ -125,10 +133,14 @@ const MARKER: &str = ".qx-fixture";
 /// creates exclusively, the marker is written inside it, and one rename that never replaces
 /// publishes it; on failure only that temp folder is removed.
 fn ensure_fixtures(root: &Path) -> Res<()> {
+    ensure_fixture_subset(root, &FIXTURES)
+}
+
+fn ensure_fixture_subset(root: &Path, subset: &[(&str, usize, Entries)]) -> Res<()> {
     std::fs::create_dir_all(root)?;
-    let mut reusable = [false; FIXTURES.len()];
+    let mut reusable = vec![false; subset.len()];
     let mut conflicts = Vec::new();
-    for (slot, (name, count, _)) in reusable.iter_mut().zip(FIXTURES) {
+    for (slot, &(name, count, _)) in reusable.iter_mut().zip(subset) {
         let dir = root.join(name);
         let owned = dir.join(MARKER).is_file() && std::fs::read_dir(&dir)?.count() == count + 1;
         if owned {
@@ -146,7 +158,7 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         .into());
     }
     let unique = format!("{}-{}", std::process::id(), now_us());
-    for (&reuse, (name, count, entries)) in reusable.iter().zip(FIXTURES) {
+    for (&reuse, &(name, count, entries)) in reusable.iter().zip(subset) {
         if reuse {
             continue; // passed preflight as owned and complete
         }
@@ -245,11 +257,20 @@ struct Run {
 }
 
 impl Run {
-    fn start(exe: &Path, dirs: &[&Path], env: &[(&str, &str)], out: &Path) -> Res<Self> {
+    fn start(
+        exe: &Path,
+        dirs: &[&Path],
+        env: &[(&str, &str)],
+        out: &Path,
+        profile_dir: &Path,
+    ) -> Res<Self> {
         let _ = std::fs::remove_file(out);
+        std::fs::create_dir_all(profile_dir)?;
         let mut cmd = Command::new(exe);
         cmd.args(dirs)
             .env("QX_PERF_OUT", out)
+            .env("APPDATA", profile_dir)
+            .env("LOCALAPPDATA", profile_dir)
             .show_window(SW_SHOWNOACTIVATE);
         for (k, v) in env {
             cmd.env(k, v);
@@ -492,7 +513,8 @@ fn cmd_perf(args: &[String]) -> Res<()> {
     }
 }
 
-/// B1 start, B2 10k navigation, B3 100k first rows / complete: one warm-up then `RUNS` launches.
+/// B1 start (with restored 1-pane 1k session), B2 10k navigation, B3 100k first rows / complete:
+/// one warm-up then `RUNS` launches.
 fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let scale = if cfg.ci { 3.0 } else { 1.0 };
     let out = cfg.work.join("marks.txt");
@@ -500,12 +522,37 @@ fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let f10k = cfg.fixtures.join("f10k");
     let f100k = cfg.fixtures.join("f100k");
 
+    // Prepare an isolated temp profile with a saved 1-pane session pointing at `f1k` so B1
+    // measures startup with a real restored session (§5 B1).
+    let b1_profile = cfg.work.join("b1-profile");
+    let b1_cfg_dir = b1_profile.join("quad-explorer");
+    std::fs::create_dir_all(&b1_cfg_dir)?;
+    qx_core::Settings::default().save(&b1_cfg_dir.join("settings.toml"))?;
+    let b1_session = qx_core::SessionState {
+        layout: qx_core::LayoutMode::Single,
+        split_x: 0.5,
+        split_y: 0.5,
+        active_pane: 0,
+        window: None,
+        panes: vec![qx_core::SessionPane {
+            tabs: vec![qx_core::SessionTab {
+                path: qx_core::WidePath::from_os_str(f1k.as_os_str())?,
+                sort: qx_core::SortSpec::default(),
+            }],
+            active_tab: 0,
+            columns: qx_core::ColumnWidths::default(),
+        }],
+    };
+    b1_session.save(&b1_cfg_dir.join("session.toml"))?;
+    let empty_profile = cfg.work.join("perf-profile");
+
     let (mut b1, mut b2, mut b3a, mut b3b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut load: f64 = 0.0;
     let mut private_100k = 0.0;
     for i in 0..=RUNS {
         load = load.max(wait_until_quiet(cfg.ci)?);
-        let mut run = Run::start(&cfg.exe, &[&f1k], &[], &out)?;
+        // B1: launch with NO CLI path args so the app loads settings.toml + restores session.toml.
+        let mut run = Run::start(&cfg.exe, &[], &[], &out, &b1_profile)?;
         let m = run.wait_for("complete_painted", Duration::from_secs(20))?;
         let first = (mark(&m, "first_frame")? - run.launched_us as f64) / 1000.0;
         drop(run);
@@ -516,6 +563,7 @@ fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
             &[&f1k],
             &[("QX_PERF_NAV", path_str(&f10k)?)],
             &out,
+            &empty_profile,
         )?;
         let m = run.wait_for("nav2_complete_painted", Duration::from_secs(20))?;
         let nav10 = (mark(&m, "nav2_complete_painted")? - mark(&m, "nav2_start")?) / 1000.0;
@@ -526,6 +574,7 @@ fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
             &[&f1k],
             &[("QX_PERF_NAV", path_str(&f100k)?)],
             &out,
+            &empty_profile,
         )?;
         // The second `private_bytes` is written when the 100k folder is complete.
         let m = run.wait_for_count("private_bytes", 2, Duration::from_secs(60))?;
@@ -549,7 +598,7 @@ fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     }
     r.time(
         "B1",
-        "start → first composed frame (1k)",
+        "start → first composed frame (session, 1k)",
         &mut b1,
         120.0,
         scale,
@@ -600,6 +649,7 @@ fn perf_tab_switch(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         &[&f10k],
         &[("QX_PERF_SCRIPT", "tab_switch")],
         &out,
+        &cfg.work.join("perf-profile"),
     )?;
     let m = run.wait_for("tab_switch_done", Duration::from_secs(60))?;
     let mut v = m.get("tab_switch_ms").cloned().unwrap_or_default();
@@ -628,7 +678,13 @@ fn perf_idle(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     use qx_win::metrics::{ThreadSample, process_cpu_ms, process_snapshot, process_thread_samples};
     let out = cfg.work.join("marks.txt");
     let f10k = cfg.fixtures.join("f10k");
-    let mut run = Run::start(&cfg.exe, &[&f10k, &f10k, &f10k, &f10k], &[], &out)?;
+    let mut run = Run::start(
+        &cfg.exe,
+        &[&f10k, &f10k, &f10k, &f10k],
+        &[],
+        &out,
+        &cfg.work.join("perf-profile"),
+    )?;
     run.wait_for("complete_painted", Duration::from_secs(30))?;
     std::thread::sleep(Duration::from_secs(3));
     let pid = run.child.id();
@@ -744,6 +800,7 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
             &[&f1k],
             &[("QX_PERF_NAV", path_str(&f100k)?), ("QX_PERF_KEYS", "1")],
             &out,
+            &cfg.work.join("perf-profile"),
         )?;
         let m = run.wait_for("keys_done", Duration::from_secs(60))?;
         launches.push((
@@ -818,6 +875,7 @@ fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         &[&f1k],
         &[("QX_PERF_CHURN", path_str(&ficons)?)],
         &out,
+        &cfg.work.join("perf-profile"),
     )?;
     let m = run.wait_for("churn_done", Duration::from_secs(120))?;
     if let Err(why) = churn_measured(&m, FICONS_ROWS) {
@@ -909,6 +967,7 @@ fn perf_scroll(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         &[&f10k, &f10k, &f10k, &f10k],
         &[("QX_PERF_SCROLL", "1")],
         &out,
+        &cfg.work.join("perf-profile"),
     )?;
     run.wait_for("scroll_start", Duration::from_secs(30))?;
     let (cpu0, t0) = (qx_win::metrics::process_cpu_ms(&run.child)?, Instant::now());
@@ -1035,6 +1094,511 @@ fn cmd_measure(args: &[String]) -> Res<()> {
     println!("  threads:        {}", snap.threads);
     println!("  system CPU bg:  {bg_before:.1}% before, {bg_after:.1}% after");
     Ok(())
+}
+
+// =================================================================================================
+// B10 Soak test (`cargo xtask soak`, docs/architecture.md §4.6, §5 B10)
+// =================================================================================================
+
+/// Default CI iteration count (§4.6 & §7 CI).
+const SOAK_DEFAULT_ITERATIONS: u64 = 2_000;
+/// Sample external counters every N iterations (§4.6).
+const SOAK_DEFAULT_SAMPLE_EVERY: u64 = 100;
+/// Ignore the first N iterations while caches fill (§4.6).
+const SOAK_DEFAULT_WARMUP: u64 = 200;
+/// Max stall time waiting for the next sample checkpoint before aborting.
+const SOAK_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// §4.6 growth caps (from post-warmup baseline to the end) plus per-1k-iteration slope caps.
+const SOAK_MAX_PRIVATE_GROWTH_BYTES: f64 = 2.0 * 1_048_576.0;
+const SOAK_MAX_PRIVATE_SLOPE_PER_1K: f64 = 512.0 * 1024.0;
+const SOAK_MAX_HANDLES_GROWTH: f64 = 20.0;
+const SOAK_MAX_HANDLES_SLOPE_PER_1K: f64 = 2.0;
+const SOAK_MAX_GDI_GROWTH: f64 = 10.0;
+const SOAK_MAX_GDI_SLOPE_PER_1K: f64 = 1.0;
+const SOAK_MAX_USER_GROWTH: f64 = 10.0;
+const SOAK_MAX_USER_SLOPE_PER_1K: f64 = 1.0;
+const SOAK_MAX_THREADS_GROWTH: f64 = 0.0;
+const SOAK_MAX_THREADS_SLOPE_PER_1K: f64 = 0.0;
+
+#[derive(Debug, Clone, Copy)]
+struct SoakSample {
+    iter: u64,
+    metrics: qx_win::metrics::ProcessMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct SoakMetricVerdict {
+    name: &'static str,
+    unit: &'static str,
+    scale: f64,
+    baseline: f64,
+    end: f64,
+    max_delta: f64,
+    slope_per_1k: f64,
+    fitted_growth: f64,
+    max_growth_limit: f64,
+    slope_limit_per_1k: f64,
+    ok: bool,
+}
+
+/// Ordinary least-squares linear-fit slope `dy / dx` over `(x_i, y_i)`.
+fn linear_fit_slope(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mx = xs[..n].iter().sum::<f64>() / nf;
+    let my = ys[..n].iter().sum::<f64>() / nf;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        num += dx * (ys[i] - my);
+        den += dx * dx;
+    }
+    if den <= 0.0 { 0.0 } else { num / den }
+}
+
+/// Evaluates §4.6 B10 soak samples, ignoring all samples with `iter < warmup`.
+fn evaluate_soak(samples: &[SoakSample], warmup: u64) -> Result<Vec<SoakMetricVerdict>, String> {
+    let measured: Vec<&SoakSample> = samples.iter().filter(|s| s.iter >= warmup).collect();
+    if measured.len() < 2 {
+        return Err(format!(
+            "need at least 2 post-warmup samples (iter >= {warmup}), got {}",
+            measured.len()
+        ));
+    }
+    let xs: Vec<f64> = measured.iter().map(|s| s.iter as f64).collect();
+    let span = (xs.last().copied().unwrap_or(0.0) - xs.first().copied().unwrap_or(0.0)).max(1.0);
+
+    let check = |name: &'static str,
+                 unit: &'static str,
+                 scale: f64,
+                 ys: Vec<f64>,
+                 max_growth_limit: f64,
+                 slope_limit_per_1k: f64|
+     -> SoakMetricVerdict {
+        let baseline = ys[0];
+        let end = *ys.last().unwrap_or(&baseline);
+        let max_delta = ys[1..]
+            .iter()
+            .map(|&v| v - baseline)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let slope = linear_fit_slope(&xs, &ys);
+        let slope_per_1k = slope * 1000.0;
+        let fitted_growth = slope * span;
+        let eps = 1e-9;
+        let ok = max_delta <= max_growth_limit + eps
+            && fitted_growth <= max_growth_limit + eps
+            && slope_per_1k <= slope_limit_per_1k + eps;
+        SoakMetricVerdict {
+            name,
+            unit,
+            scale,
+            baseline,
+            end,
+            max_delta,
+            slope_per_1k,
+            fitted_growth,
+            max_growth_limit,
+            slope_limit_per_1k,
+            ok,
+        }
+    };
+
+    Ok(vec![
+        check(
+            "private bytes",
+            "MB",
+            1_048_576.0,
+            measured
+                .iter()
+                .map(|s| s.metrics.private_bytes as f64)
+                .collect(),
+            SOAK_MAX_PRIVATE_GROWTH_BYTES,
+            SOAK_MAX_PRIVATE_SLOPE_PER_1K,
+        ),
+        check(
+            "handles",
+            "",
+            1.0,
+            measured
+                .iter()
+                .map(|s| f64::from(s.metrics.handles))
+                .collect(),
+            SOAK_MAX_HANDLES_GROWTH,
+            SOAK_MAX_HANDLES_SLOPE_PER_1K,
+        ),
+        check(
+            "GDI objects",
+            "",
+            1.0,
+            measured
+                .iter()
+                .map(|s| f64::from(s.metrics.gdi_objects))
+                .collect(),
+            SOAK_MAX_GDI_GROWTH,
+            SOAK_MAX_GDI_SLOPE_PER_1K,
+        ),
+        check(
+            "USER objects",
+            "",
+            1.0,
+            measured
+                .iter()
+                .map(|s| f64::from(s.metrics.user_objects))
+                .collect(),
+            SOAK_MAX_USER_GROWTH,
+            SOAK_MAX_USER_SLOPE_PER_1K,
+        ),
+        check(
+            "threads",
+            "",
+            1.0,
+            measured
+                .iter()
+                .map(|s| f64::from(s.metrics.threads))
+                .collect(),
+            SOAK_MAX_THREADS_GROWTH,
+            SOAK_MAX_THREADS_SLOPE_PER_1K,
+        ),
+    ])
+}
+
+struct ScratchCleanup(PathBuf);
+
+impl Drop for ScratchCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cmd_soak(args: &[String]) -> Res<()> {
+    let mut iterations: Option<u64> = None;
+    let mut hours: Option<f64> = None;
+    let mut fixtures = default_fixtures_dir();
+    let mut exe: Option<PathBuf> = None;
+    let mut windows_menu = false;
+    let mut sample_every = SOAK_DEFAULT_SAMPLE_EVERY;
+    let mut warmup = SOAK_DEFAULT_WARMUP;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--iterations" => {
+                iterations = Some(
+                    it.next()
+                        .ok_or("--iterations <N>")?
+                        .parse::<u64>()
+                        .map_err(|_| "--iterations expects a non-negative integer")?,
+                );
+            }
+            "--hours" => {
+                hours = Some(
+                    it.next()
+                        .ok_or("--hours <H>")?
+                        .parse::<f64>()
+                        .map_err(|_| "--hours expects a positive number")?,
+                );
+            }
+            "--fixtures" => fixtures = it.next().map(PathBuf::from).ok_or("--fixtures <dir>")?,
+            "--exe" => exe = it.next().map(PathBuf::from),
+            "--windows-menu" => windows_menu = true,
+            "--sample-every" => {
+                sample_every = it
+                    .next()
+                    .ok_or("--sample-every <M>")?
+                    .parse::<u64>()
+                    .map_err(|_| "--sample-every expects a positive integer")?
+                    .max(1);
+            }
+            "--warmup" => {
+                warmup = it
+                    .next()
+                    .ok_or("--warmup <W>")?
+                    .parse::<u64>()
+                    .map_err(|_| "--warmup expects a non-negative integer")?;
+            }
+            other => return Err(format!("unknown soak argument `{other}`").into()),
+        }
+    }
+
+    let max_seconds: Option<u64> = match hours {
+        Some(h) if h.is_finite() && h > 0.0 => Some((h * 3600.0).ceil() as u64),
+        Some(_) => return Err("--hours must be > 0".into()),
+        None => None,
+    };
+    let target_iters = match (iterations, max_seconds) {
+        (Some(n), _) => n,
+        (None, Some(_)) => 0, // run until duration expires
+        (None, None) => SOAK_DEFAULT_ITERATIONS,
+    };
+
+    // Ensure only the 10k fixture exists (using the same ownership-verified publisher).
+    ensure_fixture_subset(&fixtures, &[FIXTURES[1]])?;
+    let f10k = fixtures.join("f10k");
+
+    let root = workspace_root();
+    let exe = match exe {
+        Some(e) => e,
+        None => {
+            let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args([
+                    "build",
+                    "--release",
+                    "--locked",
+                    "-p",
+                    "quad-explorer",
+                    "--features",
+                    "soak",
+                ])
+                .current_dir(&root)
+                .status()?;
+            if !status.success() {
+                return Err("release soak build failed".into());
+            }
+            root.join("target")
+                .join("release")
+                .join("quad-explorer.exe")
+        }
+    };
+
+    let soak_root = root.join("target").join("qx-soak");
+    std::fs::create_dir_all(&soak_root)?;
+    let run_dir = soak_root.join(format!("run-{}-{}", std::process::id(), now_us()));
+    std::fs::create_dir_all(&run_dir)?;
+    let _cleanup = ScratchCleanup(run_dir.clone());
+
+    let src_dir = run_dir.join("src");
+    let dst_dir = run_dir.join("dst");
+    let empty_dir = run_dir.join("empty");
+    let profile_dir = run_dir.join("profile");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::create_dir_all(&dst_dir)?;
+    std::fs::create_dir_all(&empty_dir)?;
+    std::fs::create_dir_all(&profile_dir)?;
+    std::fs::write(
+        src_dir.join("soak-seed.txt"),
+        b"quad-explorer soak seed file\n",
+    )?;
+
+    let out_file = run_dir.join("soak-out.txt");
+    let ack_file = run_dir.join("soak-ack.txt");
+
+    let mode_label = if windows_menu {
+        "with Windows menu"
+    } else {
+        "without Windows menu"
+    };
+    println!(
+        "quad-explorer soak (B10, {mode_label}): target_iters={target_iters}, max_seconds={max_seconds:?}, sample_every={sample_every}, warmup={warmup}"
+    );
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&src_dir)
+        .arg(&dst_dir)
+        .arg(&empty_dir)
+        .arg(&empty_dir)
+        .arg("--layout")
+        .arg("1")
+        .arg("--soak")
+        .arg(target_iters.to_string())
+        .arg("--soak-sample-every")
+        .arg(sample_every.to_string())
+        .arg("--soak-out")
+        .arg(&out_file)
+        .arg("--soak-ack")
+        .arg(&ack_file)
+        .arg("--soak-f10k")
+        .arg(&f10k)
+        .arg("--soak-src")
+        .arg(&src_dir)
+        .arg("--soak-dst")
+        .arg(&dst_dir)
+        .env("APPDATA", &profile_dir)
+        .env("LOCALAPPDATA", &profile_dir)
+        .show_window(SW_SHOWNOACTIVATE);
+    if let Some(secs) = max_seconds {
+        cmd.arg("--soak-seconds").arg(secs.to_string());
+    }
+    if windows_menu {
+        cmd.arg("--soak-windows-menu");
+    }
+
+    let started = Instant::now();
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+
+    let mut samples: Vec<SoakSample> = Vec::new();
+    let mut last_sampled_iter = 0u64;
+    let mut done_iters: Option<u64> = None;
+    let mut last_progress = Instant::now();
+
+    let run_res: Res<()> = (|| {
+        loop {
+            let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+            for line in content.lines() {
+                if let Some(val) = line.strip_prefix("sample=")
+                    && let Ok(iter) = val.trim().parse::<u64>()
+                    && iter > last_sampled_iter
+                {
+                    let snap = qx_win::metrics::process_snapshot(&child, pid)?;
+                    samples.push(SoakSample {
+                        iter,
+                        metrics: snap,
+                    });
+                    last_sampled_iter = iter;
+                    last_progress = Instant::now();
+                    std::fs::write(&ack_file, iter.to_string())?;
+                    println!(
+                        "  iter {:>6} ({:>6.1}s): private {:>6.2} MB | handles {:>4} | GDI {:>3} | USER {:>3} | threads {:>2}",
+                        iter,
+                        started.elapsed().as_secs_f64(),
+                        snap.private_bytes as f64 / 1_048_576.0,
+                        snap.handles,
+                        snap.gdi_objects,
+                        snap.user_objects,
+                        snap.threads,
+                    );
+                } else if let Some(val) = line.strip_prefix("done=")
+                    && let Ok(total) = val.trim().parse::<u64>()
+                {
+                    done_iters = Some(total);
+                }
+            }
+
+            if done_iters.is_some() {
+                let exit_deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < exit_deadline {
+                    if let Some(status) = child.try_wait()? {
+                        if !status.success() {
+                            return Err(format!("soak app exited with {status}").into());
+                        }
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return Err("soak app did not exit within 15 s after `done`".into());
+            }
+
+            if let Some(status) = child.try_wait()? {
+                return Err(format!(
+                    "soak app exited prematurely ({status}) at iter {last_sampled_iter}"
+                )
+                .into());
+            }
+            if last_progress.elapsed() > SOAK_STALL_TIMEOUT {
+                return Err(format!(
+                    "soak stalled for > {SOAK_STALL_TIMEOUT:?} at iter {last_sampled_iter}"
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })();
+
+    if run_res.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return run_res;
+    }
+
+    let elapsed = started.elapsed();
+    let total_iters = done_iters.unwrap_or(last_sampled_iter);
+    let verdicts = evaluate_soak(&samples, warmup).map_err(Box::<dyn std::error::Error>::from)?;
+
+    let mut md = format!(
+        "# quad-explorer soak report (B10)\n\n\
+         Mode: **{mode_label}**. Completed **{total_iters}** iterations in **{:.1} s** \
+         (warmup ignored: first {warmup} iterations, sampled every {sample_every}).\n\n\
+         | metric | baseline (@{warmup}) | end | max delta | slope / 1k iters | budget | result |\n\
+         |---|---|---|---|---|---|---|\n",
+        elapsed.as_secs_f64()
+    );
+
+    let mut failures = Vec::new();
+    println!(
+        "\nB10 Soak Summary ({mode_label}, {total_iters} iterations in {:.1} s):",
+        elapsed.as_secs_f64()
+    );
+    for v in &verdicts {
+        let fmt_val = |x: f64| -> String {
+            if v.unit.is_empty() {
+                format!("{x:.1}")
+            } else {
+                format!("{:.2} {}", x / v.scale, v.unit)
+            }
+        };
+        let fmt_signed = |x: f64| -> String {
+            if v.unit.is_empty() {
+                format!("{x:+.1}")
+            } else {
+                format!("{:+.2} {}", x / v.scale, v.unit)
+            }
+        };
+        let status = if v.ok { "pass" } else { "**FAIL**" };
+        let budget = format!(
+            "Δ ≤ {}, slope ≤ {}/1k",
+            fmt_val(v.max_growth_limit),
+            fmt_val(v.slope_limit_per_1k)
+        );
+        println!(
+            "  {:<14} base {:>9} | end {:>9} | max Δ {:>9} | slope {:>9}/1k | {status}",
+            v.name,
+            fmt_val(v.baseline),
+            fmt_val(v.end),
+            fmt_signed(v.max_delta),
+            fmt_signed(v.slope_per_1k),
+        );
+        md += &format!(
+            "| {} | {} | {} | {} | {}/1k | {} | {} |\n",
+            v.name,
+            fmt_val(v.baseline),
+            fmt_val(v.end),
+            fmt_signed(v.max_delta),
+            fmt_signed(v.slope_per_1k),
+            budget,
+            status
+        );
+        if !v.ok {
+            failures.push(format!(
+                "{}: max_delta={}, fitted_growth={}, slope={}/1k (limit Δ ≤ {}, slope ≤ {}/1k)",
+                v.name,
+                fmt_signed(v.max_delta),
+                fmt_signed(v.fitted_growth),
+                fmt_signed(v.slope_per_1k),
+                fmt_val(v.max_growth_limit),
+                fmt_val(v.slope_limit_per_1k),
+            ));
+        }
+    }
+
+    md += "\n## Samples\n\n| iter | private MB | working set MB | handles | GDI | USER | threads |\n|---|---|---|---|---|---|---|\n";
+    for s in &samples {
+        md += &format!(
+            "| {} | {:.2} | {:.2} | {} | {} | {} | {} |\n",
+            s.iter,
+            s.metrics.private_bytes as f64 / 1_048_576.0,
+            s.metrics.working_set_bytes as f64 / 1_048_576.0,
+            s.metrics.handles,
+            s.metrics.gdi_objects,
+            s.metrics.user_objects,
+            s.metrics.threads,
+        );
+    }
+
+    let report_path = soak_root.join("soak-report.md");
+    std::fs::write(&report_path, md)?;
+    println!("\nReport: {}", report_path.display());
+
+    if failures.is_empty() {
+        println!("B10 soak passed.");
+        Ok(())
+    } else {
+        Err(format!("B10 soak failed:\n  {}", failures.join("\n  ")).into())
+    }
 }
 
 #[cfg(test)]
@@ -1259,5 +1823,78 @@ mod tests {
         );
         assert!(root.join("f1k").join("extra.txt").is_file());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn mk_sample(
+        iter: u64,
+        priv_mb: f64,
+        handles: u32,
+        gdi: u32,
+        user: u32,
+        threads: u32,
+    ) -> SoakSample {
+        SoakSample {
+            iter,
+            metrics: qx_win::metrics::ProcessMetrics {
+                private_bytes: (priv_mb * 1_048_576.0) as usize,
+                working_set_bytes: (priv_mb * 1_048_576.0) as usize,
+                handles,
+                gdi_objects: gdi,
+                user_objects: user,
+                threads,
+            },
+        }
+    }
+
+    #[test]
+    fn soak_gate_ignores_warmup_and_passes_flat_run() {
+        let mut samples = vec![
+            mk_sample(100, 8.0, 180, 30, 18, 5), // warmup cache fill — ignored
+        ];
+        for i in (200..=2000).step_by(100) {
+            // Flat counters with realistic tiny +/- 1 OS oscillation.
+            let jitter = u32::from((i / 100) % 2 == 0);
+            samples.push(mk_sample(
+                i,
+                12.0 + f64::from(jitter) * 0.05,
+                240 - jitter,
+                42,
+                22,
+                6,
+            ));
+        }
+        let verdicts = evaluate_soak(&samples, 200).unwrap();
+        assert!(verdicts.iter().all(|v| v.ok), "{verdicts:?}");
+    }
+
+    #[test]
+    fn soak_gate_catches_slow_monotonic_leak_below_delta_cap_via_slope() {
+        // Leaks +0.5 handle every 100 iters => +9 handles over 1,800 iters (< 20 handle delta cap!),
+        // but slope is +5.0 handles / 1,000 iters (> 2.0 / 1k cap) so slope check MUST fail!
+        let mut samples = Vec::new();
+        for step in 0..=18u64 {
+            let iter = 200 + step * 100;
+            let leaked_handles = (step / 2) as u32;
+            samples.push(mk_sample(iter, 12.0, 240 + leaked_handles, 42, 22, 6));
+        }
+        let verdicts = evaluate_soak(&samples, 200).unwrap();
+        let handles = verdicts.iter().find(|v| v.name == "handles").unwrap();
+        assert!(handles.max_delta < SOAK_MAX_HANDLES_GROWTH);
+        assert!(
+            !handles.ok,
+            "slow handle leak must fail slope check: {handles:?}"
+        );
+    }
+
+    #[test]
+    fn soak_gate_rejects_any_thread_growth() {
+        let samples = vec![
+            mk_sample(200, 12.0, 240, 42, 22, 6),
+            mk_sample(300, 12.0, 240, 42, 22, 6),
+            mk_sample(400, 12.0, 240, 42, 22, 7),
+        ];
+        let verdicts = evaluate_soak(&samples, 200).unwrap();
+        let threads = verdicts.iter().find(|v| v.name == "threads").unwrap();
+        assert!(!threads.ok, "thread growth of +1 must fail: {threads:?}");
     }
 }
