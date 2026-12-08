@@ -6,7 +6,7 @@
 //! followed by `CoFreeUnusedLibrariesEx` once dropped. Every PIDL and menu is RAII-wrapped.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,7 +16,7 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOFX_RECYCLEONDELETE, FileOperation,
     IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink,
     IFileOperationProgressSink_Impl, ILFindLastID, IShellFolder, IShellItem, SEE_MASK_UNICODE,
     SHBindToParent, SHCreateItemFromIDList, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
@@ -30,7 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, implement};
 
 use crate::file_ops::{
-    query_attribute_tag, query_file_identity, query_file_size, query_is_deleted,
+    OpenAccess, ShareMode, create_hard_link_by_handle, delete_by_handle_posix,
+    open_relative_existing, query_attribute_tag, query_file_identity, query_file_size,
+    query_is_deleted, query_link_count, rename_by_handle_relative,
 };
 use crate::fs::final_path_of;
 use crate::text::equals_ignore_case;
@@ -127,6 +129,8 @@ pub struct PinnedRecycleItem {
     pub plain_path: WideCString,
     /// Open handle bound to the verified object for the whole shell operation.
     pub item_handle: WinHandle,
+    /// The verified parent folder, held for the whole shell operation.
+    pub parent_handle: WinHandle,
     /// Expected `(volume_serial, file_id)` of the target item.
     pub expected_item_id: (u64, [u8; 16]),
     /// Expected directory flag of the target item.
@@ -189,10 +193,14 @@ fn item_exceeds_recycle_capacity(item: &PinnedRecycleItem) -> bool {
     let Ok(root) = WideCString::from_utf16(&[slice[0], b':' as u16, b'\\' as u16]) else {
         return false;
     };
-    let Some(cap) = volume_recycle_capacity_bytes(&root) else {
-        return false;
-    };
-    file_size > cap
+    exceeds_recycle_capacity(&root, file_size)
+}
+
+/// True when a file of `size` bytes is larger than the Recycle Bin of drive `root` (`X:\`) can
+/// hold, so the shell would delete it permanently instead of recycling it. An estimate: if the
+/// shell still decides to delete a file, its keep link preserves it (`settle_keep_links`).
+pub fn exceeds_recycle_capacity(root: &WideCStr, size: u64) -> bool {
+    volume_recycle_capacity_bytes(root).is_some_and(|cap| size > cap)
 }
 
 /// Checks whether a local drive root (e.g. `C:\`) has an active Recycle Bin (§3.2).
@@ -225,6 +233,18 @@ pub struct ShellDeleteEvent {
     pub newly_created_path: Option<Vec<u16>>,
 }
 
+/// What happened to an item that was replaced after `PreDeleteItem` approved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedRecycleItem {
+    /// Path the user selected.
+    pub path: Vec<u16>,
+    /// Where the shell put the object it took (the replacement), if it was recycled; `None`
+    /// means the replacement was deleted permanently.
+    pub recycled_as: Option<Vec<u16>>,
+    /// Where the verified original is now, read through the pinned handle (`None` if unknown).
+    pub original_now_at: Option<Vec<u16>>,
+}
+
 /// Raw result returned by `recycle_bin_delete_items`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellRecycleResult {
@@ -237,7 +257,11 @@ pub struct ShellRecycleResult {
     pub identity_mismatches: Vec<Vec<u16>>,
     /// Items the shell reported as deleted although the pinned object was not the one it moved
     /// to the Recycle Bin or deleted (it was replaced after `PreDeleteItem`).
-    pub replaced_after_check: Vec<Vec<u16>>,
+    pub replaced_after_check: Vec<ReplacedRecycleItem>,
+    /// Items the shell did not recycle and that were left as they were instead of deleted
+    /// permanently: a file restored from its keep link (or one that could not get a keep link),
+    /// or a folder whose permanent-delete walk `PreDeleteItem` refused.
+    pub refused_not_recyclable: Vec<Vec<u16>>,
     /// True if `GetAnyOperationsAborted` returned TRUE or user cancelled.
     pub aborted: bool,
     /// Overall HRESULT of `PerformOperations` (0 on success).
@@ -268,10 +292,13 @@ pub type RecycleProgressFn = Box<dyn FnMut(u32, u32) + Send>;
 struct PinnedSlot {
     plain_path: Vec<u16>,
     item_handle: WinHandle,
+    parent_handle: WinHandle,
+    leaf: Vec<u16>,
+    /// Temporary second name of a non-directory item for the shell call (`settle_keep_links`).
+    keep_link: Option<Vec<u16>>,
     expected_item_id: (u64, [u8; 16]),
     expected_is_dir: bool,
     expected_is_surrogate: bool,
-    authorized: bool,
 }
 
 #[cfg(test)]
@@ -280,7 +307,8 @@ type AfterPreDeleteHook = Box<dyn Fn(&[u16]) + Send + Sync>;
 struct OwnedSinkState {
     events: Mutex<Vec<ShellDeleteEvent>>,
     identity_mismatches: Mutex<Vec<Vec<u16>>>,
-    replaced_after_check: Mutex<Vec<Vec<u16>>>,
+    replaced_after_check: Mutex<Vec<ReplacedRecycleItem>>,
+    refused_not_recyclable: Mutex<Vec<Vec<u16>>>,
     pinned: Mutex<Vec<PinnedSlot>>,
     #[cfg(test)]
     after_pre_delete: Option<AfterPreDeleteHook>,
@@ -382,7 +410,7 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         };
         let norm_path = strip_extended_prefix(&raw_path);
 
-        let mut pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
         let verify = |slot: &PinnedSlot| {
             verify_pinned_handle(
                 &slot.item_handle,
@@ -392,25 +420,28 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
                 slot.expected_is_surrogate,
             )
         };
-        // The selected item itself, or a child of a selected folder that is still the verified
-        // folder at its path (the shell walks children when it deletes a folder permanently).
-        let ok = if let Some(slot) = pinned
-            .iter_mut()
+        // The shell walks a folder's children only when it deletes the folder permanently
+        // (recycling moves it as one item): refuse, so nothing of it is deleted.
+        if let Some(dir) = pinned.iter().find(|s| {
+            s.expected_is_dir
+                && norm_path.len() > s.plain_path.len()
+                && equals_ignore_case(&norm_path[..s.plain_path.len()], &s.plain_path)
+                && norm_path[s.plain_path.len()] == b'\\' as u16
+        }) {
+            let mut refused = self
+                .state
+                .refused_not_recyclable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !refused.iter().any(|r| r == &dir.plain_path) {
+                refused.push(dir.plain_path.clone());
+            }
+            return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
+        }
+        let ok = pinned
+            .iter()
             .find(|s| equals_ignore_case(&s.plain_path, norm_path))
-        {
-            let ok = verify(slot);
-            slot.authorized |= ok;
-            ok
-        } else {
-            pinned.iter().any(|s| {
-                s.expected_is_dir
-                    && s.authorized
-                    && norm_path.len() > s.plain_path.len()
-                    && equals_ignore_case(&norm_path[..s.plain_path.len()], &s.plain_path)
-                    && norm_path[s.plain_path.len()] == b'\\' as u16
-                    && verify(s)
-            })
-        };
+            .is_some_and(verify);
         drop(pinned);
         if !ok {
             self.state
@@ -440,6 +471,19 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
             return Ok(());
         }
         let item_path = psiitem.as_ref().and_then(read_shell_item_path);
+        // Refused in `PreDeleteItem`: already reported, nothing happened to it.
+        if hrdelete.0 < 0
+            && let Some(ref ip) = item_path
+            && self
+                .state
+                .refused_not_recyclable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r == ip)
+        {
+            return Ok(());
+        }
         let newly_created_present = psinewlycreated.is_some();
         let newly_created_path = psinewlycreated.as_ref().and_then(read_shell_item_path);
         // Check through the pinned handle that the object the shell acted on is ours: a recycled
@@ -457,17 +501,29 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
                     Some(ref np) => final_path_of(&slot.item_handle).is_ok_and(|fp| {
                         equals_ignore_case(strip_extended_prefix(&fp), strip_extended_prefix(np))
                     }),
+                    // A file with a keep link is never gone; `settle_keep_links` handles it.
+                    None if !newly_created_present && slot.keep_link.is_some() => true,
                     None if !newly_created_present => {
                         query_is_deleted(&slot.item_handle).unwrap_or(false)
                     }
                     None => false,
                 };
                 if !ours {
+                    let original_now_at = match query_is_deleted(&slot.item_handle) {
+                        Ok(false) => final_path_of(&slot.item_handle)
+                            .ok()
+                            .map(|p| strip_extended_prefix(&p).to_vec()),
+                        _ => None,
+                    };
                     self.state
                         .replaced_after_check
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push(ip.clone());
+                        .push(ReplacedRecycleItem {
+                            path: ip.clone(),
+                            recycled_as: newly_created_path.clone(),
+                            original_now_at,
+                        });
                 }
             }
         }
@@ -550,7 +606,7 @@ fn run_single_delete_batch(
 
     for item in batch {
         if state.cancel.load(Ordering::Acquire) {
-            return Ok((true, 0));
+            break;
         }
         let plain_slice = item.plain_path.as_slice_without_nul();
         if !verify_pinned_handle(
@@ -603,14 +659,40 @@ fn run_single_delete_batch(
                             .push(plain_slice.to_vec());
                         continue;
                     }
+                    let leaf = plain_slice
+                        .rsplit(|&c| c == b'\\' as u16)
+                        .next()
+                        .unwrap_or_default()
+                        .to_vec();
+                    // A file gets a second name first: if the shell deletes the selected name
+                    // instead of recycling it, the data is still there (see `settle_keep_links`).
+                    // A file that cannot get one is not handed to the shell at all.
+                    let keep_link = if item.expected_is_dir {
+                        None
+                    } else {
+                        let name = keep_link_name();
+                        if create_hard_link_by_handle(&item.item_handle, &item.parent_handle, &name)
+                            .is_err()
+                        {
+                            state
+                                .refused_not_recyclable
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(plain_slice.to_vec());
+                            continue;
+                        }
+                        Some(name)
+                    };
                     pidls.push(p);
                     slots.push(PinnedSlot {
                         plain_path: plain_slice.to_vec(),
                         item_handle: item.item_handle,
+                        parent_handle: item.parent_handle,
+                        leaf,
+                        keep_link,
                         expected_item_id: item.expected_item_id,
                         expected_is_dir: item.expected_is_dir,
                         expected_is_surrogate: item.expected_is_surrogate,
-                        authorized: false,
                     });
                 } else {
                     parse_failures.push((plain_slice.to_vec(), 2));
@@ -622,18 +704,22 @@ fn run_single_delete_batch(
         }
     }
 
-    if pidls.is_empty() || state.cancel.load(Ordering::Acquire) {
-        return Ok((state.cancel.load(Ordering::Acquire), 0));
-    }
-
+    // From here on the slots (and the keep links they own) always go through
+    // `settle_keep_links`, whatever happens to the shell call.
     *state.pinned.lock().unwrap_or_else(|e| e.into_inner()) = slots;
 
     let batch_result = (|| -> Result<(bool, i32), WinError> {
+        if pidls.is_empty() || state.cancel.load(Ordering::Acquire) {
+            return Ok((state.cancel.load(Ordering::Acquire), 0));
+        }
         // SAFETY: Caller holds `ComInit::sta()` on this thread.
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
             .map_err(|e| WinError::from_windows(&e))?;
 
-        let flags = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+        // No `FOF_WANTNUKEWARNING`: the shell never offers a permanent delete. If it does one
+        // anyway, a file survives under its keep link and a folder walk is refused;
+        // `FOF_NOERRORUI` keeps errors in the report instead of shell dialogs.
+        let flags = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI;
         // SAFETY: Valid COM object on its STA thread.
         unsafe { op.SetOperationFlags(flags) }.map_err(|e| WinError::from_windows(&e))?;
 
@@ -689,6 +775,7 @@ fn run_single_delete_batch(
         Ok((aborted, overall_hr))
     })();
 
+    settle_keep_links(state);
     state
         .pinned
         .lock()
@@ -698,8 +785,75 @@ fn run_single_delete_batch(
     batch_result
 }
 
+fn keep_link_name() -> Vec<u16> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("~qx-keep-{}-{n}.tmp", std::process::id())
+        .encode_utf16()
+        .collect()
+}
+
+/// After the shell call, removes each file's keep link, or, if the keep link is the file's only
+/// name left (the shell deleted the selected name instead of recycling it), renames it back to
+/// the selected name and reports the item as refused instead of deleted.
+fn settle_keep_links(state: &OwnedSinkState) {
+    let pinned = state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in pinned.iter() {
+        let Some(ref keep) = slot.keep_link else {
+            continue;
+        };
+        let Ok(keep_h) = open_relative_existing(
+            &slot.parent_handle,
+            keep,
+            OpenAccess::FileDeleteOnly,
+            ShareMode::All,
+            false,
+        ) else {
+            continue;
+        };
+        if !query_file_identity(&keep_h)
+            .is_ok_and(|id| (id.volume_serial, id.file_id) == slot.expected_item_id)
+        {
+            continue;
+        }
+        if query_link_count(&keep_h).is_ok_and(|n| n >= 2) {
+            // Still recycled, untouched, or moved aside: the keep link is not needed. If it cannot
+            // be removed it stays as an extra name of the same file; nothing is lost.
+            let _ = delete_by_handle_posix(&keep_h);
+            continue;
+        }
+        let restored =
+            rename_by_handle_relative(&keep_h, &slot.parent_handle, &slot.leaf, false, false)
+                .is_ok();
+        let mut reported = slot.plain_path.clone();
+        if !restored {
+            // The selected name is taken now: the data stays under the keep link, reported there.
+            let cut = reported.len() - slot.leaf.len();
+            reported.truncate(cut);
+            reported.extend_from_slice(keep);
+        }
+        // The shell's callbacks for the selected name described a delete that did not stick.
+        state
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| {
+                !e.item_path
+                    .as_deref()
+                    .is_some_and(|p| equals_ignore_case(strip_extended_prefix(p), &slot.plain_path))
+            });
+        state
+            .refused_not_recyclable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(reported);
+    }
+}
+
 /// Calls `IFileOperation::DeleteItems` with `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO |
-/// FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING` on the calling STA thread (§3.2).
+/// FOF_NOCONFIRMATION | FOF_NOERRORUI` on the calling STA thread (§3.2). Nothing is lost to a
+/// permanent delete by the shell: files carry a keep link through the call and folders' delete
+/// walks are refused (`refused_not_recyclable`).
 ///
 /// Each item's handle (read + delete sharing, no write sharing) stays open through PIDL parsing,
 /// `PreDeleteItem` verification and the shell's delete; `PostDeleteItem` then confirms through it
@@ -749,6 +903,7 @@ fn recycle_items(
         events: Mutex::new(Vec::new()),
         identity_mismatches: Mutex::new(Vec::new()),
         replaced_after_check: Mutex::new(Vec::new()),
+        refused_not_recyclable: Mutex::new(Vec::new()),
         pinned: Mutex::new(Vec::new()),
         #[cfg(test)]
         after_pre_delete,
@@ -759,21 +914,30 @@ fn recycle_items(
     let mut aborted = false;
     let mut overall_hr = 0i32;
 
+    // A batch stopped only because `PreDeleteItem` refused a non-recyclable item is not a user
+    // abort: its other items count as not reached and later batches still run.
+    let refused = || {
+        state
+            .refused_not_recyclable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    };
+    let mut batches: Vec<Vec<PinnedRecycleItem>> = Vec::with_capacity(1 + oversized.len());
     if !normal.is_empty() {
-        let (a, hr) = run_single_delete_batch(owner_hwnd, normal, &state, &mut parse_failures)?;
-        aborted |= a;
-        if hr != 0 {
-            overall_hr = hr;
-        }
+        batches.push(normal);
     }
-    for big in oversized {
+    batches.extend(oversized.into_iter().map(|big| vec![big]));
+    for batch in batches {
         if aborted || cancel.load(Ordering::Acquire) {
             aborted = true;
             break;
         }
-        let (a, hr) = run_single_delete_batch(owner_hwnd, vec![big], &state, &mut parse_failures)?;
-        aborted |= a;
-        if hr != 0 && overall_hr == 0 {
+        let refused_before = refused();
+        let (a, hr) = run_single_delete_batch(owner_hwnd, batch, &state, &mut parse_failures)?;
+        let refusal_only = refused() > refused_before && !cancel.load(Ordering::Acquire);
+        aborted |= a && !refusal_only;
+        if hr != 0 && overall_hr == 0 && !refusal_only {
             overall_hr = hr;
         }
     }
@@ -782,6 +946,33 @@ fn recycle_items(
     // SAFETY: Caller holds `ComInit::sta()` on this thread.
     unsafe { CoFreeUnusedLibrariesEx(0, None) };
 
+    // A refused item (and anything inside a refused folder) was left as it was: drop the shell's
+    // interim callbacks for it so it is reported once, as refused.
+    {
+        let refused = state
+            .refused_not_recyclable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_refused = |p: &[u16]| {
+            let p = strip_extended_prefix(p);
+            refused.iter().any(|r| {
+                equals_ignore_case(p, r)
+                    || (p.len() > r.len()
+                        && equals_ignore_case(&p[..r.len()], r)
+                        && p[r.len()] == b'\\' as u16)
+            })
+        };
+        state
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| !e.item_path.as_deref().is_some_and(is_refused));
+        state
+            .replaced_after_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| !is_refused(&r.path));
+    }
     let events = std::mem::take(&mut *state.events.lock().unwrap_or_else(|e| e.into_inner()));
     let identity_mismatches = std::mem::take(
         &mut *state
@@ -795,11 +986,18 @@ fn recycle_items(
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     );
+    let refused_not_recyclable = std::mem::take(
+        &mut *state
+            .refused_not_recyclable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     Ok(ShellRecycleResult {
         events,
         parse_failures,
         identity_mismatches,
         replaced_after_check,
+        refused_not_recyclable,
         aborted,
         overall_hr,
     })
@@ -1260,6 +1458,7 @@ mod tests {
         PinnedRecycleItem {
             plain_path: plain,
             item_handle: item_h,
+            parent_handle: parent_h,
             expected_item_id: (id.volume_serial, id.file_id),
             expected_is_dir: tag.is_dir(),
             expected_is_surrogate: tag.reparse_kind().is_name_surrogate(),
@@ -1413,10 +1612,24 @@ mod tests {
             "the verified original must survive"
         );
         assert_eq!(res.replaced_after_check.len(), 1, "{res:?}");
-        // Whatever the shell took is the replacement, and it is restorable.
+        // Exactly one restorable item, and it is the replacement.
+        assert_eq!(recycled, vec![b"REPLACEMENT".to_vec()], "{res:?}");
+        let replaced = &res.replaced_after_check[0];
+        let bin_path = res
+            .events
+            .iter()
+            .find_map(|e| e.newly_created_path.clone())
+            .expect("the shell reported where it recycled the item");
+        assert_eq!(replaced.recycled_as.as_ref(), Some(&bin_path), "{res:?}");
+        let original = String::from_utf16_lossy(replaced.original_now_at.as_ref().unwrap());
+        assert!(original.ends_with("aside.txt"), "{original}");
         assert!(
-            recycled.iter().all(|b| b.as_slice() == b"REPLACEMENT"),
-            "{recycled:?}"
+            !std::fs::read_dir(&root).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("~qx-keep-")),
+            "keep link must be removed"
         );
 
         let _ = std::fs::remove_dir_all(&root);

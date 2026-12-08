@@ -19,8 +19,9 @@ use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NO_INTERMEDIATE_BUFFERING, FILE_NON_DIRECTORY_FILE,
     FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileRenameInformation, FileRenameInformationEx, NTCREATEFILE_CREATE_DISPOSITION,
-    NTCREATEFILE_CREATE_OPTIONS, NtCreateFile, NtSetInformationFile,
+    FileLinkInformation, FileRenameInformation, FileRenameInformationEx,
+    NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
@@ -901,6 +902,23 @@ pub fn query_is_deleted(handle: &WinHandle) -> Result<bool, WinError> {
     Ok(info.DeletePending != 0 || info.NumberOfLinks == 0)
 }
 
+/// Number of names (hard links) the object open as `handle` currently has.
+pub fn query_link_count(handle: &WinHandle) -> Result<u32, WinError> {
+    use windows::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo};
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: `handle` is valid; `info` matches `FileStandardInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))?;
+    Ok(info.NumberOfLinks)
+}
+
 /// Sets the logical end-of-file position via `FileEndOfFileInfo` (works even on `NO_BUFFERING` handles).
 pub fn set_end_of_file(handle: &WinHandle, size: u64) -> Result<(), WinError> {
     let info = FILE_END_OF_FILE_INFO {
@@ -1380,6 +1398,48 @@ pub fn rename_by_handle_relative(
         }
     } else {
         Err(code)
+    }
+}
+
+/// Adds a hard link named `new_name` in `dst_parent` to the object open as `handle`
+/// (`FileLinkInformation`, never replacing an existing name). The link is made to exactly the
+/// object behind `handle`; no path is resolved.
+pub fn create_hard_link_by_handle(
+    handle: &WinHandle,
+    dst_parent: &WinHandle,
+    new_name: &[u16],
+) -> Result<(), WinError> {
+    validate_single_child_name(new_name)?;
+    // `FILE_LINK_INFORMATION` has the same layout as `FILE_RENAME_INFO`.
+    let name_off = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = new_name.len() * 2;
+    let total_bytes = name_off + name_bytes + 2;
+    let mut buf = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
+    // SAFETY: `buf` is 8-byte aligned and sized for the header + `new_name` + NUL.
+    unsafe {
+        let info = &mut *(buf.as_mut_ptr().cast::<FILE_RENAME_INFO>());
+        info.Anonymous.ReplaceIfExists = 0;
+        info.RootDirectory = dst_parent.as_raw();
+        info.FileNameLength = name_bytes as u32;
+        let dst_name = (buf.as_mut_ptr().cast::<u8>()).add(name_off).cast::<u16>();
+        std::ptr::copy_nonoverlapping(new_name.as_ptr(), dst_name, new_name.len());
+        *dst_name.add(new_name.len()) = 0;
+    }
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: Valid handles; `buf` matches `FILE_LINK_INFORMATION`.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle.as_raw(),
+            &mut iosb,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+            FileLinkInformation,
+        )
+    };
+    if status.0 >= 0 {
+        Ok(())
+    } else {
+        Err(ntstatus_to_win_error(status))
     }
 }
 

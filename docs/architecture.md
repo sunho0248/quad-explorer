@@ -359,34 +359,57 @@ detaches it like a stuck I/O worker.
    drawn with the folder/generic icon, and the shell thread posts `WM_APP` when results are in.
    A test runs 20 cache fill/evict/thread-exit cycles and checks HICON, GDI and USER counts
    return exactly to baseline.
-2. **Recycle Bin delete.** Rule: **a Recycle Bin delete never turns into a permanent delete
-   without the user choosing it.**
-   - Before calling the shell we check each item's volume. Network shares, and drives whose
-     Recycle Bin is turned off (`SHQueryRecycleBinW` fails for the root), cannot recycle. Those
-     items are taken out of the request and listed in our dialog: "These 3 items cannot go to the
-     Recycle Bin. Delete them permanently / Skip them". Skip is the default.
+2. **Recycle Bin delete.** Rule: **the shell never deletes anything permanently during a
+   Recycle Bin operation.** A permanent delete happens only through our own verified delete,
+   after the user chose it in our dialog.
+   - Before calling the shell we check each item. Network shares, drives whose Recycle Bin is
+     turned off (`SHQueryRecycleBinW` fails for the root, or `NukeOnDelete` is set), and files
+     larger than the volume's Recycle Bin can hold (its `MaxCapacity`, or Windows' default
+     quota) cannot recycle. Those items are taken out of the request and listed in our dialog:
+     "These 3 items cannot go to the Recycle Bin. Delete them permanently / Skip them". Skip is
+     the default. An approved item is deleted by our own permanent delete, bound to the file ID
+     shown in the dialog: if it was replaced while the dialog was open, the replacement is
+     skipped.
    - The rest goes to `IFileOperation::DeleteItems` on the shell thread with
-     `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING`.
-     `FOF_NOCONFIRMATION` only skips the "move to Recycle Bin?" question we already asked.
-     `FOF_WANTNUKEWARNING` overrides it whenever the shell decides on its own that an item
-     cannot be recycled, for example when it is larger than the bin. In that case the shell
-     still asks, and its "No" keeps the file.
+     `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI`. There is no
+     `FOF_WANTNUKEWARNING`: the shell never offers a permanent delete. `FOF_NOERRORUI` keeps
+     its errors in our report instead of shell dialogs.
+   - The shell can still decide on its own, at delete time, to delete an item permanently
+     instead of recycling it (the bin was turned off after our check, a folder is larger than
+     the bin, or its size rule differs from ours). `PreDeleteItem`'s flags do not tell (measured:
+     the same `0x282` for a recycled and a nuked file), so:
+     - **Files** get a second name first: a hard link `~qx-keep-<pid>-<n>.tmp` in the same
+       folder, created through the verified handle (`FileLinkInformation`). Recycling moves the
+       selected name into the bin; a permanent delete removes only that name, and the data stays
+       under the keep link. After the shell call the keep link is removed if the file still has
+       another name (recycled, untouched, or moved aside); if it is the only name left, it is
+       renamed back to the selected name and the item is reported as skipped (not recyclable)
+       instead of deleted. A file that cannot get a keep link (a file system without hard
+       links) is not handed to the shell and is reported as skipped.
+     - **Folders:** the shell walks a folder's children only when it deletes the folder
+       permanently (recycling moves it as one item). `PreDeleteItem` refuses any child of a
+       selected folder, which stops the operation before anything in it is deleted. The folder
+       is reported as skipped; items after it in the same shell call are reported as not
+       touched. A stop caused by such a refusal is not reported as a user cancel.
+     - **Residual:** an empty folder (no children to walk) and a folder link (junction or
+       directory symlink, which is deleted as one item) are still deleted permanently if the
+       shell decides so at delete time, after our check said the volume can recycle. Both carry
+       no file data. Such a result is reported as "deleted permanently", never as recycled.
    - Each item is bound to the object the user selected: its file ID is checked, and a handle to
      it (read + delete sharing, no write sharing) stays open from that check through the shell's
      delete, so the object can be moved or deleted but not rewritten. `PreDeleteItem` checks
      through that handle that the object is still at the path, and `PostDeleteItem` checks that
      the object the shell acted on was ours: a recycled item must now be at the new Recycle Bin
-     path, a nuked one must be deleted. Otherwise the item is reported as replaced. **Residual:**
+     path. Otherwise the item is reported as replaced, with what happened: where the shell put
+     the replacement (restorable from the bin) and where the selected item is now. **Residual:**
      the shell offers no handle-based delete, so an object swapped in between `PreDeleteItem` and
-     the shell's own delete is what the shell acts on. If it recycles it, the replacement is
-     restorable and the original stays untouched under its new name; if it nukes it (the item
-     exceeds the bin and the user accepted the shell's warning), the replacement is deleted
-     permanently. Both cases are detected and reported, not prevented.
+     the shell's own delete is what the shell acts on. It is recycled (restorable) and the
+     original stays untouched under its new name; this is detected and shown, not prevented.
    - Results are reported as they really happened. An `IFileOperationProgressSink` classifies
      every `PostDeleteItem(flags, item, hrDelete, psiNewlyCreated)` call:
      - success with `psiNewlyCreated` **not NULL**: **recycled**, which is restorable;
-     - success with `psiNewlyCreated` **NULL**: **deleted permanently** by the shell, for example
-       after the user accepted its nuke warning, which is not restorable;
+     - success with `psiNewlyCreated` **NULL**: the shell deleted the name; a file is restored
+       from its keep link and reported as skipped, anything else is **deleted permanently**;
      - failure: **failed**, with its HRESULT.
 
      Items with no `PostDeleteItem` call were **not reached**. Items taken out by our pre-check
@@ -401,12 +424,13 @@ detaches it like a stuck I/O worker.
        calls and an abort, and checks each count.
      - An integration test deletes one batch that mixes: files that are recycled; one file
        deleted permanently by choice in our pre-check dialog (from a volume with the Recycle Bin
-       turned off); one file skipped in that dialog; and one file the shell nukes. A test hook
-       answers "Yes" to the shell's nuke warning, which forces the `psiNewlyCreated == NULL` path.
-       Expected: the restorable count equals the number of items whose
-       `psiNewlyCreated` was not NULL, and equals the increase in `SHQueryRecycleBinW`'s item
-       count. The skipped file still exists, and the permanently deleted ones are gone and are
-       not counted as restorable.
+       turned off); one file skipped in that dialog; and a sparse file larger than the bin, which
+       goes to our dialog too and never to the shell. Expected: the restorable count equals the
+       number of items whose `psiNewlyCreated` was not NULL, and equals the increase in
+       `SHQueryRecycleBinW`'s item count; no shell nuke dialog appears.
+     - The shell's own permanent delete at delete time is simulated by letting an oversized
+       file and an oversized folder past the pre-check: both are left intact and reported as
+       skipped, and no keep link is left behind.
    - Shift+Delete is the explicit permanent delete. It is native and uses no shell (below).
 3. **"Windows menu" (optional).** Our own right-click menu is native. It has an entry, also
    reachable with Shift+right-click, that shows the shell context menu:
@@ -559,7 +583,10 @@ sees exactly what happened, for example "Cancelled: 120 of 300 items moved to D:
 at the source", with a choice to remove destination copies of items that were not moved. That
 removes only items this operation recorded as created, never anything that was already in the
 destination, and only while each one is unchanged (same file ID, same content hash of every stream,
-no added stream); a copy whose state cannot be verified is left in place.
+no added stream); a copy whose state cannot be verified is left in place. Each copy is checked,
+marked delete-pending, and checked again through the held handle; if the second check fails and
+the mark cannot be cleared (after one retry), the copy may still go when the handle closes, so
+it is reported with its path as uncertain, never as kept.
 
 Acceptance tests (PR 4):
 - Cancel in the middle of a cross-volume move of a tree. Every source file that was not moved is

@@ -1547,6 +1547,7 @@ fn recycle_bin_accounting_unit_test_every_combination() {
         parse_failures: vec![(w(r"C:\tmp\bad"), 2)],
         identity_mismatches: Vec::new(),
         replaced_after_check: Vec::new(),
+        refused_not_recyclable: Vec::new(),
         aborted: true,
         overall_hr: -2144927744,
     };
@@ -1568,6 +1569,32 @@ fn recycle_bin_accounting_unit_test_every_combination() {
     );
 }
 
+/// Creates `name` in `dir` as a sparse file with a 2 TiB logical size (0 bytes on disk), larger
+/// than any Recycle Bin. Returns false when the volume cannot make one.
+fn make_oversized_sparse(dir: &Path, name: &str) -> bool {
+    let Ok(dir_h) = open_existing_dir_follow(
+        &ext_cstr(dir),
+        OpenAccess::DirCreateWrite,
+        ShareMode::ReadWrite,
+    ) else {
+        return false;
+    };
+    let Ok(fh) = create_relative_file_exclusive(
+        &dir_h,
+        &w(name),
+        OpenAccess::FileReadWriteDelete,
+        ShareMode::All,
+        false,
+    ) else {
+        return false;
+    };
+    set_sparse_file_size(&fh, 2 * 1024 * 1024 * 1024 * 1024).is_ok()
+}
+
+/// Real-shell Recycle Bin batch. Rule: the shell never deletes anything permanently during a
+/// Recycle Bin operation. An item too large for the bin is found in the precheck and goes through
+/// the app's own non-recyclable dialog; approved, the app deletes it with its own verified
+/// permanent delete, and no shell nuke dialog ever appears.
 #[test]
 fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
     let root = TempRoot::create("recycle-int");
@@ -1581,12 +1608,10 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
         return;
     }
 
-    // Create batch files:
     // - `rec1.txt`, `rec2.txt`: normal recyclable files -> Recycle Bin (psiNewlyCreated != NULL).
-    // - `no_rb_perm.txt`: simulated Recycle-Bin-off volume -> deleted permanently by pre-check choice.
-    // - `no_rb_skip.txt`: simulated Recycle-Bin-off volume -> skipped in pre-check dialog.
-    // - `too_big_nuke.bin`: sparse file exceeding Recycle Bin capacity -> triggers real Shell nuke
-    //   warning dialog, answered "Yes" by `NukeDialogAutoClicker` -> `psiNewlyCreated == NULL`.
+    // - `no_rb_perm.txt`: simulated Recycle-Bin-off volume -> deleted permanently by our dialog.
+    // - `no_rb_skip.txt`: simulated Recycle-Bin-off volume -> skipped in our dialog.
+    // - `too_big_nuke.bin`: sparse file larger than the bin -> our dialog, never the shell's.
     let rec1 = root.path().join("rec1.txt");
     let rec2 = root.path().join("rec2.txt");
     let no_rb_perm = root.path().join("no_rb_perm.txt");
@@ -1597,26 +1622,8 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
     fs::write(&rec2, b"recycle-two").unwrap();
     fs::write(&no_rb_perm, b"perm-precheck").unwrap();
     fs::write(&no_rb_skip, b"skip-precheck").unwrap();
+    let created_sparse = make_oversized_sparse(root.path(), "too_big_nuke.bin");
 
-    // Create sparse file with huge logical size (2 TiB logical, 0 bytes on disk) so Windows Shell
-    // always exceeds Recycle Bin MaxCapacity and triggers its real nuke warning!
-    let mut created_sparse = false;
-    if let Ok(dir_h) = open_existing_dir_follow(
-        &ext_cstr(root.path()),
-        OpenAccess::DirCreateWrite,
-        ShareMode::ReadWrite,
-    ) && let Ok(fh) = create_relative_file_exclusive(
-        &dir_h,
-        &w("too_big_nuke.bin"),
-        OpenAccess::FileReadWriteDelete,
-        ShareMode::All,
-        false,
-    ) && set_sparse_file_size(&fh, 2 * 1024 * 1024 * 1024 * 1024).is_ok()
-    {
-        created_sparse = true;
-    }
-
-    // Batch 1: rec1 + rec2 + no_rb_perm (DeletePermanently) + too_big (shell nuke via auto-clicker).
     let no_rb_perm_wp = wp(&no_rb_perm);
     let opts_perm = FileOpOptions {
         hooks: FileOpTestHooks {
@@ -1631,18 +1638,33 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
         (wp(root.path()), w("rec2.txt")),
         (wp(root.path()), w("no_rb_perm.txt")),
     ];
-    if created_sparse {
+    // The override answers only the volume question, so let the real size check decide here.
+    let opts_perm = if created_sparse {
         batch1.push((wp(root.path()), w("too_big_nuke.bin")));
-    }
-
-    let clicker = if created_sparse {
-        Some(NukeDialogAutoClicker::start().unwrap())
+        let no_rb_perm_wp = wp(&no_rb_perm);
+        let too_big_wp = wp(&too_big);
+        FileOpOptions {
+            hooks: FileOpTestHooks {
+                can_recycle_override: Some(Arc::new(move |p| {
+                    p != &no_rb_perm_wp && p != &too_big_wp
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     } else {
-        None
+        opts_perm
     };
 
-    let mut cb_perm = SimpleCallbacks::new(|p| match p {
-        FileOpPrompt::NonRecyclable { .. } => {
+    let clicker = NukeDialogAutoClicker::start().unwrap();
+    let prompted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let prompted_c = Arc::clone(&prompted);
+    let mut cb_perm = SimpleCallbacks::new(move |p| match p {
+        FileOpPrompt::NonRecyclable { items } => {
+            prompted_c
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|i| String::from_utf16_lossy(i)));
             PromptReply::NonRecyclable(NonRecyclableDecision::DeletePermanently)
         }
         _ => default_prompt(p),
@@ -1655,7 +1677,7 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
         &mut cb_perm,
         0,
     );
-    let nuke_dialog_seen = clicker.as_ref().is_some_and(|c| c.clicked_dialog());
+    let nuke_dialog_seen = clicker.clicked_dialog();
     drop(clicker);
 
     // Batch 2: no_rb_skip (simulated Recycle-Bin-off volume, user chooses SkipAll).
@@ -1708,9 +1730,26 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
         rb_before.num_items,
         rb_after.num_items
     );
+    assert!(
+        !nuke_dialog_seen,
+        "the shell must never offer a permanent delete"
+    );
 
-    let expected_perm = if created_sparse && !too_big.exists() {
-        2 // 1 pre-check permanent + 1 shell nuke
+    let prompted = prompted.lock().unwrap().clone();
+    assert!(
+        prompted.iter().any(|p| p.ends_with("no_rb_perm.txt")),
+        "{prompted:?}"
+    );
+    let expected_perm = if created_sparse {
+        assert!(
+            prompted.iter().any(|p| p.ends_with("too_big_nuke.bin")),
+            "an oversized file must go through our own dialog: {prompted:?}"
+        );
+        assert!(
+            !too_big.exists(),
+            "approved oversized file is deleted by the app"
+        );
+        2
     } else {
         1
     };
@@ -1722,20 +1761,207 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
     assert!(!no_rb_perm.exists());
     assert!(
         !rep1.failed.iter().any(|f| f.op == "recycle_item_replaced"),
-        "recycled and nuked items must be confirmed as the pinned objects: {rep1:?}"
+        "recycled items must be confirmed as the pinned objects: {rep1:?}"
     );
-    if created_sparse {
-        assert!(
-            nuke_dialog_seen,
-            "expected real Windows Shell nuke warning dialog"
-        );
-        assert!(!too_big.exists(), "shell-nuked sparse file must be gone");
-    }
 
     assert_eq!(acc2.skipped, 1);
     assert_eq!(acc2.recycled, 0);
     assert_eq!(acc2.deleted_permanently, 0);
     assert!(no_rb_skip.exists(), "skipped file must stay intact!");
+}
+
+/// Round 4: an oversized file skipped in our dialog is left exactly as it was.
+#[test]
+fn oversized_item_skipped_in_dialog_is_preserved() {
+    let root = TempRoot::create("r4-oversized-skip");
+    let drive_root = wp(root.path()).drive_root_cstr().unwrap();
+    if !qx_win::shell_ops::can_volume_recycle(&drive_root)
+        || !make_oversized_sparse(root.path(), "big.bin")
+    {
+        return;
+    }
+    let big = root.path().join("big.bin");
+    let len_before = fs::metadata(&big).unwrap().len();
+    let clicker = NukeDialogAutoClicker::start().unwrap();
+    let mut cb = SimpleCallbacks::new(|p| match p {
+        FileOpPrompt::NonRecyclable { .. } => {
+            PromptReply::NonRecyclable(NonRecyclableDecision::SkipAll)
+        }
+        _ => default_prompt(p),
+    });
+    let rep = recycle_bin_delete(
+        alloc_op_id(),
+        &[(wp(root.path()), w("big.bin"))],
+        Arc::new(AtomicBool::new(false)),
+        &FileOpOptions::default(),
+        &mut cb,
+        0,
+    );
+    assert!(!clicker.clicked_dialog());
+    drop(clicker);
+    let acc = rep.recycle.as_ref().unwrap();
+    assert_eq!(
+        (acc.recycled, acc.deleted_permanently, acc.skipped),
+        (0, 0, 1),
+        "{rep:?}"
+    );
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::NotRecyclable)
+    );
+    assert_eq!(
+        fs::metadata(&big).unwrap().len(),
+        len_before,
+        "skipped file must be intact"
+    );
+}
+
+/// Round 4: approving the permanent delete of a non-recyclable item is bound to the object that
+/// was shown. If it is replaced while the dialog is open, the replacement is skipped, and both
+/// it and the original survive.
+#[test]
+fn non_recyclable_approval_does_not_carry_over_to_replacement() {
+    let root = TempRoot::create("r4-approval-replaced");
+    let target = root.path().join("victim.txt");
+    let aside = root.path().join("aside.txt");
+    fs::write(&target, b"ORIGINAL").unwrap();
+    let target_wp = wp(&target);
+    let opts = FileOpOptions {
+        hooks: FileOpTestHooks {
+            can_recycle_override: Some(Arc::new(move |p| p != &target_wp)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (t, a) = (target.clone(), aside.clone());
+    let mut cb = SimpleCallbacks::new(move |p| match p {
+        FileOpPrompt::NonRecyclable { .. } => {
+            fs::rename(&t, &a).unwrap();
+            fs::write(&t, b"REPLACEMENT").unwrap();
+            PromptReply::NonRecyclable(NonRecyclableDecision::DeletePermanently)
+        }
+        _ => default_prompt(p),
+    });
+    let rep = recycle_bin_delete(
+        alloc_op_id(),
+        &[(wp(root.path()), w("victim.txt"))],
+        Arc::new(AtomicBool::new(false)),
+        &opts,
+        &mut cb,
+        0,
+    );
+    let acc = rep.recycle.as_ref().unwrap();
+    assert_eq!(acc.deleted_permanently, 0, "{rep:?}");
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::ParentSwappedOrIdChanged),
+        "{rep:?}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"REPLACEMENT");
+    assert_eq!(fs::read(&aside).unwrap(), b"ORIGINAL");
+}
+
+/// Round 4: when the shell itself decides at delete time to delete an item permanently instead
+/// of recycling it (conditions changed after our precheck; simulated by letting oversized items
+/// past it), nothing is lost. A file survives under its keep link and gets its name back; a
+/// folder is protected by refusing the shell's walk of its children. Both are reported as
+/// skipped and left intact, and the other items are still recycled.
+#[test]
+fn shell_nuke_at_delete_time_is_refused_and_reported_as_skipped() {
+    let root = TempRoot::create("r4-shell-nuke-refused");
+    let drive_root = wp(root.path()).drive_root_cstr().unwrap();
+    if !qx_win::shell_ops::can_volume_recycle(&drive_root)
+        || !make_oversized_sparse(root.path(), "big.bin")
+    {
+        return;
+    }
+    let big = root.path().join("big.bin");
+    let small = root.path().join("small.txt");
+    fs::write(&small, b"small").unwrap();
+    let len_before = fs::metadata(&big).unwrap().len();
+    let big_dir = root.path().join("bigdir");
+    fs::create_dir(&big_dir).unwrap();
+    fs::write(big_dir.join("note.txt"), b"keep me").unwrap();
+    assert!(make_oversized_sparse(&big_dir, "inner.bin"));
+    let opts = FileOpOptions {
+        hooks: FileOpTestHooks {
+            can_recycle_override: Some(Arc::new(|_| true)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let clicker = NukeDialogAutoClicker::start().unwrap();
+    let mut cb = SimpleCallbacks::new(default_prompt);
+    let rep = recycle_bin_delete(
+        alloc_op_id(),
+        &[
+            (wp(root.path()), w("small.txt")),
+            (wp(root.path()), w("bigdir")),
+            (wp(root.path()), w("big.bin")),
+        ],
+        Arc::new(AtomicBool::new(false)),
+        &opts,
+        &mut cb,
+        0,
+    );
+    let dialog = clicker.clicked_dialog();
+    drop(clicker);
+    let acc = rep.recycle.clone().unwrap();
+    for rp in &acc.recycled_paths {
+        cleanup_recycled_test_item(rp);
+    }
+    assert!(!dialog, "the shell must not offer a permanent delete");
+    assert_eq!(
+        fs::metadata(&big).unwrap().len(),
+        len_before,
+        "refused item must be intact"
+    );
+    assert_eq!(acc.deleted_permanently, 0, "{rep:?}");
+    // The shell may also delete (not recycle) a sibling in the same batch as an oversized
+    // folder: then it is preserved and reported like the folder.
+    if small.exists() {
+        assert_eq!(acc.recycled, 0, "{rep:?}");
+        assert_eq!(fs::read(&small).unwrap(), b"small");
+        assert!(
+            rep.skipped.iter().any(|s| s.path.ends_with("small.txt")),
+            "{rep:?}"
+        );
+    } else {
+        assert_eq!(acc.recycled, 1, "{rep:?}");
+    }
+    assert!(rep.failed.is_empty(), "{rep:?}");
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::NotRecyclable && s.path.ends_with("big.bin")),
+        "{rep:?}"
+    );
+    assert_eq!(
+        fs::read(big_dir.join("note.txt")).unwrap(),
+        b"keep me",
+        "{rep:?}"
+    );
+    assert!(big_dir.join("inner.bin").exists(), "{rep:?}");
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::NotRecyclable && s.path.ends_with("bigdir")),
+        "{rep:?}"
+    );
+    let names: Vec<String> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.starts_with("~qx-keep-")),
+        "keep links must be gone: {names:?}"
+    );
+    assert!(
+        !acc.aborted && !rep.cancelled,
+        "a refusal is not a cancel: {rep:?}"
+    );
 }
 
 // =================================================================================================
@@ -3514,17 +3740,78 @@ fn cleanup_keeps_copy_when_stream_added_after_first_check() {
     assert_eq!(rep.unmoved_created_copies.len(), 1, "{rep:?}");
     let copy = dst.join("copy.txt");
     let copy_c = copy.clone();
-    let (removed, refused, cancelled) = crate::file_ops::cleanup_with_hook(
+    let out = crate::file_ops::cleanup_with_hook(
         &rep.unmoved_created_copies,
         &AtomicBool::new(false),
         &move |_| write_ads(&copy_c, ":late:$DATA", b"USER_DATA"),
+        None,
     );
-    assert_eq!((removed, refused, cancelled), (0, 1, false));
+    assert_eq!((out.removed, out.failed, out.cancelled), (0, 1, false));
+    assert!(out.uncertain.is_empty(), "{out:?}");
     assert_eq!(fs::read(&copy).unwrap(), b"BODY");
     assert_eq!(
         read_ads(&copy, ":late:$DATA").as_deref(),
         Some(b"USER_DATA".as_slice())
     );
+}
+
+/// Round 4, item 2: cleanup refuses a copy that gained a stream, and clearing its delete mark
+/// fails. A single failure is retried; a lasting one means the copy may go when the handle
+/// closes, so it is reported as uncertain with its path, never silently counted as kept.
+#[test]
+fn cleanup_clear_mark_failure_is_reported_as_uncertain() {
+    for fail_times in [1u32, u32::MAX] {
+        let root = TempRoot::create("r4-cleanup-clear-fail");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("copy.txt"), b"BODY").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_hook = Arc::clone(&cancel);
+        let mut cb = SimpleCallbacks::new(default_prompt);
+        let rep = move_items(
+            alloc_op_id(),
+            &[(wp(&src), w("copy.txt"))],
+            &wp(&dst),
+            cancel,
+            &cross_volume_opts(FileOpTestHooks {
+                after_verify_before_delete: Some(Arc::new(move |_| {
+                    c_hook.store(true, Ordering::Release);
+                })),
+                ..Default::default()
+            }),
+            &mut cb,
+            0,
+        );
+        assert_eq!(rep.unmoved_created_copies.len(), 1, "{rep:?}");
+        let copy = dst.join("copy.txt");
+        let copy_c = copy.clone();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let inject = |p: &[u16]| {
+            (path_ends_with(p, "copy.txt") && calls.fetch_add(1, Ordering::AcqRel) < fail_times)
+                .then_some(5)
+        };
+        let out = crate::file_ops::cleanup_with_hook(
+            &rep.unmoved_created_copies,
+            &AtomicBool::new(false),
+            &move |_| write_ads(&copy_c, ":late:$DATA", b"USER_DATA"),
+            Some(&inject),
+        );
+        assert_eq!((out.removed, out.failed, out.cancelled), (0, 1, false));
+        if fail_times == 1 {
+            // The retry cleared the mark: the copy and its new stream are kept.
+            assert!(out.uncertain.is_empty(), "{out:?}");
+            assert_eq!(fs::read(&copy).unwrap(), b"BODY");
+            assert_eq!(
+                read_ads(&copy, ":late:$DATA").as_deref(),
+                Some(b"USER_DATA".as_slice())
+            );
+        } else {
+            assert_eq!(out.uncertain.len(), 1, "{out:?}");
+            assert!(out.uncertain[0].ends_with("copy.txt"), "{out:?}");
+        }
+    }
 }
 
 /// Blocker 3: a folder whose stream capability is Unknown is never removed after a move (same

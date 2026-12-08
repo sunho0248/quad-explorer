@@ -18,7 +18,7 @@ use crate::file_ops::{
     ConflictChoice, ConflictDecision, CreatedDestRecord, FileOpCallbacks, FileOpOptions,
     FileOpPrompt, FileOpReport, NonRecyclableDecision, OpKind, ProgressUpdate, PromptReply,
     ReadOnlyDecision, SkipReason, SkippedItem, alloc_op_id,
-    cleanup_unmoved_destination_copies_cancellable, copy_items, create_new_folder_cancellable,
+    cleanup_unmoved_destination_copies_reporting, copy_items, create_new_folder_cancellable,
     move_items, permanent_delete, recycle_bin_delete, rename_entry_verified_cancellable,
 };
 
@@ -634,8 +634,12 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn,
             }
             FileOpRequest::CleanupUnmovedCopies { records } => {
                 let total = records.len() as u64;
-                let (removed, failed, cancelled) =
-                    cleanup_unmoved_destination_copies_cancellable(&records, &cancel_for_op);
+                let crate::file_ops::CleanupOutcome {
+                    removed,
+                    failed,
+                    cancelled,
+                    uncertain,
+                } = cleanup_unmoved_destination_copies_reporting(&records, &cancel_for_op);
                 let mut rep = FileOpReport {
                     op_id: job.op_id,
                     kind: OpKind::PermanentDelete,
@@ -649,10 +653,18 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn,
                     unmoved_created_copies: Vec::new(),
                     dst_display: None,
                 };
-                if failed > 0 {
+                let kept = failed - uncertain.len() as u64;
+                if kept > 0 {
                     rep.failed.push(crate::file_ops::FailedItem {
-                        path: format!("{failed} destination copy item(s)"),
+                        path: format!("{kept} destination copy item(s)"),
                         op: "cleanup_unmoved",
+                        code: 5,
+                    });
+                }
+                for path in uncertain {
+                    rep.failed.push(crate::file_ops::FailedItem {
+                        path,
+                        op: crate::file_ops::CLEANUP_UNCERTAIN_OP,
                         code: 5,
                     });
                 }

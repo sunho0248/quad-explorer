@@ -421,13 +421,14 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
             || acc.failed > 0
             || acc.not_reached > 0
             || acc.aborted
+            || !acc.replaced.is_empty()
             || report.cancelled;
         if !interesting {
             return FileOpBanner::Hidden;
         }
         return FileOpBanner::Summary {
             text: acc.format_summary().encode_utf16().collect(),
-            is_warning: acc.failed > 0 || acc.deleted_permanently > 0,
+            is_warning: acc.failed > 0 || acc.deleted_permanently > 0 || !acc.replaced.is_empty(),
             unmoved_created_copies: Vec::new(),
         };
     }
@@ -455,6 +456,19 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
             report.succeeded
         ));
     }
+    let cleanup_uncertain: Vec<&str> = report
+        .failed
+        .iter()
+        .filter(|f| f.op == qx_core::file_ops::CLEANUP_UNCERTAIN_OP)
+        .map(|f| f.path.as_str())
+        .collect();
+    if !cleanup_uncertain.is_empty() {
+        parts.push(format!(
+            "{} copy(ies) changed after the check and were not removed, but the delete mark could not be cleared, so they may still disappear: {}",
+            cleanup_uncertain.len(),
+            cleanup_uncertain.join(", ")
+        ));
+    }
     if uncertain > 0 {
         parts.push(format!(
             "{uncertain} source(s) may already be gone: the copy is kept and is not offered for removal"
@@ -475,12 +489,15 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
     if other_skipped > 0 {
         parts.push(format!("Skipped: {other_skipped}"));
     }
-    if !report.failed.is_empty()
-        && let Some(first) = report.failed.first()
-    {
+    let other_failed: Vec<_> = report
+        .failed
+        .iter()
+        .filter(|f| f.op != qx_core::file_ops::CLEANUP_UNCERTAIN_OP)
+        .collect();
+    if let Some(first) = other_failed.first() {
         parts.push(format!(
             "Failed: {} (first: {}, error {})",
-            report.failed.len(),
+            other_failed.len(),
             first.path,
             first.code
         ));
@@ -1160,4 +1177,89 @@ pub fn show_new_folder_dialog(owner: HWND, dpi: u32, initial_name: &[u16]) -> Op
     }
     let text = get_window_text_utf16(edit_h);
     if text.is_empty() { None } else { Some(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qx_core::file_ops::{
+        CLEANUP_UNCERTAIN_OP, FailedItem, FileOpReport, OpKind, classify_recycle_results,
+    };
+    use qx_win::shell_ops::{ReplacedRecycleItem, ShellDeleteEvent, ShellRecycleResult};
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn report(kind: OpKind) -> FileOpReport {
+        FileOpReport {
+            op_id: 1,
+            kind,
+            cancelled: false,
+            succeeded: 0,
+            items_total: 1,
+            skipped: Vec::new(),
+            partial_moves: Vec::new(),
+            failed: Vec::new(),
+            recycle: None,
+            unmoved_created_copies: Vec::new(),
+            dst_display: None,
+        }
+    }
+
+    fn summary_text(b: &FileOpBanner) -> String {
+        match b {
+            FileOpBanner::Summary {
+                text, is_warning, ..
+            } => {
+                assert!(*is_warning);
+                String::from_utf16_lossy(text)
+            }
+            _ => panic!("expected a visible warning summary"),
+        }
+    }
+
+    /// A replacement the shell recycled stays on screen with what happened and where both are.
+    #[test]
+    fn banner_shows_recycled_replacement_and_where_the_original_is() {
+        let shell = ShellRecycleResult {
+            events: vec![ShellDeleteEvent {
+                item_path: Some(w(r"C:\d\victim.txt")),
+                hr: 0,
+                newly_created_present: true,
+                newly_created_path: Some(w(r"C:\$Recycle.Bin\S-1\$RAB12.txt")),
+            }],
+            parse_failures: Vec::new(),
+            identity_mismatches: Vec::new(),
+            replaced_after_check: vec![ReplacedRecycleItem {
+                path: w(r"C:\d\victim.txt"),
+                recycled_as: Some(w(r"C:\$Recycle.Bin\S-1\$RAB12.txt")),
+                original_now_at: Some(w(r"C:\d\aside.txt")),
+            }],
+            refused_not_recyclable: Vec::new(),
+            aborted: false,
+            overall_hr: 0,
+        };
+        let mut rep = report(OpKind::RecycleBinDelete);
+        rep.recycle = Some(classify_recycle_results(1, 0, 0, 0, &shell));
+        let text = summary_text(&banner_from_report(rep));
+        assert!(text.contains(r"C:\d\victim.txt was replaced"), "{text}");
+        assert!(text.contains(r"$RAB12.txt"), "{text}");
+        assert!(text.contains(r"now at C:\d\aside.txt"), "{text}");
+    }
+
+    /// A cleanup copy whose delete mark could not be cleared is named in the banner.
+    #[test]
+    fn banner_names_uncertain_cleanup_copy() {
+        let mut rep = report(OpKind::PermanentDelete);
+        rep.failed.push(FailedItem {
+            path: r"D:\dst\copy.txt".to_string(),
+            op: CLEANUP_UNCERTAIN_OP,
+            code: 5,
+        });
+        let text = summary_text(&banner_from_report(rep));
+        assert!(text.contains(r"D:\dst\copy.txt"), "{text}");
+        assert!(text.contains("may still disappear"), "{text}");
+        assert!(!text.contains("Failed:"), "{text}");
+    }
 }

@@ -35,7 +35,8 @@ use qx_win::file_ops::{
 };
 use qx_win::fs::final_path_of;
 use qx_win::shell_ops::{
-    PinnedRecycleItem, ShellRecycleResult, can_volume_recycle, recycle_bin_delete_items,
+    PinnedRecycleItem, ReplacedRecycleItem, ShellRecycleResult, can_volume_recycle,
+    exceeds_recycle_capacity, recycle_bin_delete_items,
 };
 use qx_win::text::equals_ignore_case;
 use qx_win::{ComInit, WideCString, WinError, WinHandle};
@@ -437,6 +438,8 @@ pub struct RecycleAccounting {
     pub aborted: bool,
     /// Captured `$Recycle.Bin` paths of recycled items (non-NULL `psiNewlyCreated`).
     pub recycled_paths: Vec<Vec<u16>>,
+    /// Items replaced after the shell's last check: what the shell took is not what was selected.
+    pub replaced: Vec<ReplacedRecycleItem>,
 }
 
 impl RecycleAccounting {
@@ -462,6 +465,26 @@ impl RecycleAccounting {
         if self.not_reached > 0 {
             parts.push(format!("Not touched: {}.", self.not_reached));
         }
+        for r in &self.replaced {
+            let what = match r.recycled_as {
+                Some(ref bin) => format!(
+                    "the Recycle Bin holds the replacement ({}), restore it from there",
+                    String::from_utf16_lossy(bin)
+                ),
+                None => "the replacement was deleted permanently".to_string(),
+            };
+            let original = match r.original_now_at {
+                Some(ref p) => format!(
+                    "the item you selected is now at {}",
+                    String::from_utf16_lossy(p)
+                ),
+                None => "where the item you selected went is unknown".to_string(),
+            };
+            parts.push(format!(
+                "{} was replaced before the shell deleted it: {what}; {original}.",
+                String::from_utf16_lossy(&r.path)
+            ));
+        }
         parts.join(" ")
     }
 }
@@ -475,7 +498,10 @@ pub fn classify_recycle_results(
     shell_res: &ShellRecycleResult,
 ) -> RecycleAccounting {
     let mut acc = RecycleAccounting {
-        skipped: precheck_skipped + shell_res.identity_mismatches.len() as u64,
+        skipped: precheck_skipped
+            + shell_res.identity_mismatches.len() as u64
+            + shell_res.refused_not_recyclable.len() as u64,
+        replaced: shell_res.replaced_after_check.clone(),
         deleted_permanently: precheck_perm_ok,
         failed: precheck_perm_failed + shell_res.parse_failures.len() as u64,
         aborted: shell_res.aborted,
@@ -500,7 +526,8 @@ pub fn classify_recycle_results(
 
     let accounted = shell_res.events.len()
         + shell_res.parse_failures.len()
-        + shell_res.identity_mismatches.len();
+        + shell_res.identity_mismatches.len()
+        + shell_res.refused_not_recyclable.len();
     acc.not_reached = shell_batch_count.saturating_sub(accounted) as u64;
     acc
 }
@@ -1747,11 +1774,13 @@ fn verified_plain_shell_child(parent_final: &[u16], leaf_name: &[u16]) -> Option
 }
 
 /// Checks whether a verified resolved `(parent_final, leaf_name)` can safely be sent to the
-/// Windows Recycle Bin (§3.2).
+/// Windows Recycle Bin (§3.2): a local volume with a Recycle Bin, and (for a file of
+/// `file_size`) not larger than that bin can hold.
 fn can_verified_item_recycle(
     full_path: &WidePath,
     parent_final: &[u16],
     verified_plain: Option<&WideCString>,
+    file_size: Option<u64>,
     options: &FileOpOptions,
 ) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1772,6 +1801,7 @@ fn can_verified_item_recycle(
         return false;
     };
     can_volume_recycle(&root_cstr)
+        && !file_size.is_some_and(|size| exceeds_recycle_capacity(&root_cstr, size))
 }
 
 /// Verified candidate bound to its resolved parent/item File IDs.
@@ -1831,7 +1861,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
 
         // Open and verify parent + child handles right now so both recyclable and non-recyclable
         // paths are bound to exact File IDs and resolved final paths.
-        let verified_snapshot = (|| -> Option<(VerifiedIdentity, Vec<u16>)> {
+        let verified_snapshot = (|| -> Option<(VerifiedIdentity, Vec<u16>, Option<u64>)> {
             let parent_cstr = parent.extended_cstr().ok()?;
             let parent_h =
                 open_existing_dir_follow(&parent_cstr, OpenAccess::DirHold, ShareMode::ReadWrite)
@@ -1851,16 +1881,23 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 return None;
             }
             let item_tag = query_attribute_tag(&item_h).ok()?;
+            // Folders are not sized here; the shell's own decision is checked in `PreDeleteItem`.
+            let file_size = if item_tag.is_dir() || item_tag.reparse_kind().is_name_surrogate() {
+                None
+            } else {
+                Some(query_file_size(&item_h).ok()?)
+            };
             Some((
                 VerifiedIdentity::from_handles(parent_id, item_id, item_tag),
                 parent_final,
+                file_size,
             ))
         })();
 
         if let Some(exp) = expected_from_caller {
             let matches = verified_snapshot
                 .as_ref()
-                .is_some_and(|(actual, _)| *actual == exp);
+                .is_some_and(|(actual, _, _)| *actual == exp);
             if !matches {
                 precheck_skipped += 1;
                 run.report.skipped.push(SkippedItem {
@@ -1871,10 +1908,15 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             }
         }
 
-        if let Some((verified_id, parent_final)) = verified_snapshot {
+        if let Some((verified_id, parent_final, file_size)) = verified_snapshot {
             let verified_plain = verified_plain_shell_child(&parent_final, name);
-            if can_verified_item_recycle(&full, &parent_final, verified_plain.as_ref(), options)
-                && verified_plain.is_some()
+            if can_verified_item_recycle(
+                &full,
+                &parent_final,
+                verified_plain.as_ref(),
+                file_size,
+                options,
+            ) && verified_plain.is_some()
             {
                 recyclable.push(VerifiedRecycleCandidate {
                     orig_parent: parent.clone(),
@@ -1978,7 +2020,6 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     // NO `FILE_SHARE_DELETE`) across PIDL parsing and into `PreDeleteItem` so external code cannot
     // delete, rename, or replace the verified target before shell handoff!
     let mut pinned_items: Vec<PinnedRecycleItem> = Vec::with_capacity(recyclable.len());
-    let mut pinned_parents: Vec<WinHandle> = Vec::with_capacity(recyclable.len());
     let mut unreached_due_to_cancel = 0usize;
 
     if !recyclable.is_empty() && !run.is_cancelled() {
@@ -2087,10 +2128,10 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 continue;
             }
 
-            pinned_parents.push(parent_h);
             pinned_items.push(PinnedRecycleItem {
                 plain_path: verified_plain,
                 item_handle: item_h,
+                parent_handle: parent_h,
                 expected_item_id: cand.expected_id.item_id,
                 expected_is_dir: cand.expected_id.is_dir,
                 expected_is_surrogate: cand.expected_id.is_name_surrogate,
@@ -2119,6 +2160,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             parse_failures: Vec::new(),
             identity_mismatches: Vec::new(),
             replaced_after_check: Vec::new(),
+            refused_not_recyclable: Vec::new(),
             aborted: was_cancelled,
             overall_hr: 0,
         }
@@ -2153,6 +2195,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                         parse_failures: Vec::new(),
                         identity_mismatches: Vec::new(),
                         replaced_after_check: Vec::new(),
+                        refused_not_recyclable: Vec::new(),
                         aborted: run.is_cancelled(),
                         overall_hr: e.code() as i32,
                     }
@@ -2165,18 +2208,24 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 parse_failures: Vec::new(),
                 identity_mismatches: Vec::new(),
                 replaced_after_check: Vec::new(),
+                refused_not_recyclable: Vec::new(),
                 aborted: false,
                 overall_hr: -1,
             }
         }
     };
-    drop(pinned_parents);
 
     for replaced in &shell_res.replaced_after_check {
         run.report.failed.push(FailedItem {
-            path: String::from_utf16_lossy(replaced),
+            path: String::from_utf16_lossy(&replaced.path),
             op: "recycle_item_replaced",
             code: 13, // ERROR_INVALID_DATA
+        });
+    }
+    for refused in &shell_res.refused_not_recyclable {
+        run.report.skipped.push(SkippedItem {
+            path: String::from_utf16_lossy(refused),
+            reason: SkipReason::NotRecyclable,
         });
     }
     for mismatched in &shell_res.identity_mismatches {
@@ -5531,28 +5580,55 @@ pub fn cleanup_unmoved_destination_copies_cancellable(
     records: &[CreatedDestRecord],
     cancel: &AtomicBool,
 ) -> (u64, u64, bool) {
-    cleanup_records(records, cancel, &|_| {})
+    let o = cleanup_unmoved_destination_copies_reporting(records, cancel);
+    (o.removed, o.failed, o.cancelled)
+}
+
+/// `FailedItem::op` of a copy that cleanup refused but whose delete mark could not be cleared.
+pub const CLEANUP_UNCERTAIN_OP: &str = "cleanup_clear_delete_pending";
+
+/// Result of removing recorded destination copies.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CleanupOutcome {
+    pub removed: u64,
+    /// Refused or failed, including `uncertain`.
+    pub failed: u64,
+    pub cancelled: bool,
+    /// Copies whose delete mark could not be cleared after the re-check refused them: they may
+    /// still disappear when the handle closes.
+    pub uncertain: Vec<String>,
+}
+
+/// Same as `cleanup_unmoved_destination_copies_cancellable`, also naming uncertain copies.
+pub fn cleanup_unmoved_destination_copies_reporting(
+    records: &[CreatedDestRecord],
+    cancel: &AtomicBool,
+) -> CleanupOutcome {
+    cleanup_records(records, cancel, &|_| {}, None)
 }
 
 /// Test entry point: `after_first_check` runs after an item's first verification, right before
-/// it is marked delete-pending.
+/// it is marked delete-pending; `inject_clear` fails clearing the delete mark.
 #[cfg(test)]
 pub(crate) fn cleanup_with_hook(
     records: &[CreatedDestRecord],
     cancel: &AtomicBool,
     after_first_check: &dyn Fn(&CreatedDestRecord),
-) -> (u64, u64, bool) {
-    cleanup_records(records, cancel, after_first_check)
+    inject_clear: ClearMarkInject<'_>,
+) -> CleanupOutcome {
+    cleanup_records(records, cancel, after_first_check, inject_clear)
 }
 
 fn cleanup_records(
     records: &[CreatedDestRecord],
     cancel: &AtomicBool,
     after_first_check: &dyn Fn(&CreatedDestRecord),
-) -> (u64, u64, bool) {
+    inject_clear: ClearMarkInject<'_>,
+) -> CleanupOutcome {
     let mut removed = 0u64;
     let mut failed = 0u64;
     let mut cancelled = false;
+    let mut uncertain = Vec::new();
     let mut dirs_with_deleted_children: HashSet<(u64, [u8; 16])> = HashSet::new();
 
     // Remove files first, then newly created directories in reverse order (deepest first).
@@ -5561,12 +5637,16 @@ fn cleanup_records(
             cancelled = true;
             break;
         }
-        match remove_single_recorded_copy(rec, false, cancel, after_first_check) {
+        match remove_single_recorded_copy(rec, false, cancel, after_first_check, inject_clear) {
             CleanupItemResult::Removed => {
                 removed += 1;
                 dirs_with_deleted_children.insert(rec.parent_identity);
             }
             CleanupItemResult::RefusedOrFailed => failed += 1,
+            CleanupItemResult::Uncertain(path) => {
+                failed += 1;
+                uncertain.push(path);
+            }
             CleanupItemResult::Cancelled => {
                 cancelled = true;
                 break;
@@ -5585,12 +5665,17 @@ fn cleanup_records(
                 children_removed_by_us,
                 cancel,
                 after_first_check,
+                inject_clear,
             ) {
                 CleanupItemResult::Removed => {
                     removed += 1;
                     dirs_with_deleted_children.insert(rec.parent_identity);
                 }
                 CleanupItemResult::RefusedOrFailed => failed += 1,
+                CleanupItemResult::Uncertain(path) => {
+                    failed += 1;
+                    uncertain.push(path);
+                }
                 CleanupItemResult::Cancelled => {
                     cancelled = true;
                     break;
@@ -5598,13 +5683,23 @@ fn cleanup_records(
             }
         }
     }
-    (removed, failed, cancelled)
+    CleanupOutcome {
+        removed,
+        failed,
+        cancelled,
+        uncertain,
+    }
 }
+
+/// Test-only failure injection for clearing a cleanup delete mark (always `None` in release).
+type ClearMarkInject<'a> = Option<&'a dyn Fn(&[u16]) -> Option<u32>>;
 
 enum CleanupItemResult {
     Removed,
     RefusedOrFailed,
     Cancelled,
+    /// Not removed on purpose, but its delete mark could not be cleared (path for the report).
+    Uncertain(String),
 }
 
 /// Safely deletes ONE recorded destination copy ONLY IF:
@@ -5623,6 +5718,7 @@ fn remove_single_recorded_copy(
     children_removed_by_us: bool,
     cancel: &AtomicBool,
     after_first_check: &dyn Fn(&CreatedDestRecord),
+    inject_clear: ClearMarkInject<'_>,
 ) -> CleanupItemResult {
     if cancel.load(Ordering::Acquire) {
         return CleanupItemResult::Cancelled;
@@ -5755,12 +5851,18 @@ fn remove_single_recorded_copy(
         }
         Err(r) => r,
     };
-    if set_delete_pending_classic(&item_h, false).is_err() {
-        // The copy may still go when its handle closes; it is counted as not removed.
-        log::warn!(
-            "could not clear delete mark on '{}'",
-            rec.parent.join_child(&rec.leaf_name).to_lossy_utf8()
-        );
+    let path = rec.parent.join_child(&rec.leaf_name).to_lossy_utf8();
+    let clear = || match inject_clear
+        .and_then(|h| h(&rec.parent.join_child(&rec.leaf_name).display_utf16()))
+    {
+        Some(code) => Err(WinError(code)),
+        None => set_delete_pending_classic(&item_h, false),
+    };
+    // One retry; if the mark still cannot be cleared, the copy (with whatever was added to it)
+    // may go when the handle closes, so it is reported as uncertain, never as kept.
+    if clear().is_err() && clear().is_err() {
+        log::warn!("could not clear delete mark on '{path}'");
+        return CleanupItemResult::Uncertain(path);
     }
     verdict
 }
