@@ -1,0 +1,5 @@
+/target/
+/spikes/**/target/
+crash-*.txt
+*.log
+*.log.1

@@ -1,0 +1,26 @@
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "windows::Win32::Foundation::CloseHandle", reason = "Use qx_win::WinHandle instead of raw CloseHandle" },
+    { path = "windows::Win32::Graphics::Gdi::DeleteObject", reason = "Use qx_win::GdiObj wrappers instead of raw DeleteObject" },
+    { path = "windows::Win32::Graphics::Gdi::DeleteDC", reason = "Use qx_win::MemDc instead of raw DeleteDC" },
+    { path = "windows::Win32::Graphics::Gdi::ReleaseDC", reason = "Use qx_win::WindowDc instead of raw ReleaseDC" },
+    { path = "windows::Win32::Graphics::Gdi::EndPaint", reason = "Use qx_win::PaintDc instead of raw EndPaint" },
+    { path = "windows::Win32::Storage::FileSystem::FindClose", reason = "Use qx_win::FindHandle instead of raw FindClose" },
+    { path = "windows::Win32::UI::WindowsAndMessaging::DestroyIcon", reason = "Use qx_win::Icon instead of raw DestroyIcon" },
+    { path = "windows::Win32::UI::WindowsAndMessaging::DestroyMenu", reason = "Use qx_win::Menu instead of raw DestroyMenu" },
+    { path = "windows::Win32::UI::WindowsAndMessaging::DestroyWindow", reason = "Use qx_win::OwnedWindow instead of raw DestroyWindow" },
+    { path = "windows::Win32::System::Com::CoTaskMemFree", reason = "Use qx_win::Pidl instead of raw CoTaskMemFree" },
+    { path = "windows::Win32::System::Com::CoUninitialize", reason = "Use qx_win::ComInit instead of raw CoUninitialize" },
+    { path = "windows_sys::Win32::Foundation::CloseHandle", reason = "Use qx_win::WinHandle instead of raw CloseHandle" },
+    { path = "windows_sys::Win32::Graphics::Gdi::DeleteObject", reason = "Use qx_win::GdiObj wrappers instead of raw DeleteObject" },
+    { path = "windows_sys::Win32::Graphics::Gdi::DeleteDC", reason = "Use qx_win::MemDc instead of raw DeleteDC" },
+    { path = "windows_sys::Win32::Graphics::Gdi::ReleaseDC", reason = "Use qx_win::WindowDc instead of raw ReleaseDC" },
+    { path = "windows_sys::Win32::Graphics::Gdi::EndPaint", reason = "Use qx_win::PaintDc instead of raw EndPaint" },
+    { path = "windows_sys::Win32::Storage::FileSystem::FindClose", reason = "Use qx_win::FindHandle instead of raw FindClose" },
+    { path = "windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon", reason = "Use qx_win::Icon instead of raw DestroyIcon" },
+    { path = "windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu", reason = "Use qx_win::Menu instead of raw DestroyMenu" },
+    { path = "windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow", reason = "Use qx_win::OwnedWindow instead of raw DestroyWindow" },
+    { path = "windows_sys::Win32::System::Com::CoTaskMemFree", reason = "Use qx_win::Pidl instead of raw CoTaskMemFree" },
+    { path = "windows_sys::Win32::System::Com::CoUninitialize", reason = "Use qx_win::ComInit instead of raw CoUninitialize" },
+]

@@ -1,0 +1,358 @@
+//! Normalized absolute UTF-16 paths with Win32 extended-length (`\\?\`) support.
+//!
+//! Paths remain UTF-16 end-to-end (OS -> `WidePath` -> Win32/GDI) so unpaired surrogates
+//! permitted by NTFS are preserved without lossy UTF-8 round-trips.
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+
+use qx_win::WideCString;
+
+use crate::Error;
+
+const BACKSLASH: u16 = b'\\' as u16;
+const SLASH: u16 = b'/' as u16;
+const COLON: u16 = b':' as u16;
+const QUESTION: u16 = b'?' as u16;
+
+/// `\\?\`
+const EXT_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH];
+/// `\\?\UNC\`
+const EXT_UNC_PREFIX: [u16; 8] = [
+    BACKSLASH,
+    BACKSLASH,
+    QUESTION,
+    BACKSLASH,
+    b'U' as u16,
+    b'N' as u16,
+    b'C' as u16,
+    BACKSLASH,
+];
+
+/// An absolute, normalized UTF-16 path (no trailing NUL stored internally).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WidePath {
+    /// Display/canonical form without `\\?\` prefix unless the path was already extended verbatim
+    /// with components that require `\\?\` (e.g. trailing dot/space).
+    /// Always stores the extended Win32 form (`\\?\C:\...` or `\\?\UNC\server\share\...`).
+    extended: Vec<u16>,
+}
+
+impl WidePath {
+    /// Normalizes a UTF-16 path string (relative, local, UNC, or already `\\?\...`) into a `WidePath`.
+    pub fn from_utf16(raw: &[u16]) -> Result<Self, Error> {
+        let trimmed_len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+        let slice = &raw[..trimmed_len];
+        if slice.is_empty() {
+            return Err(Error::io("normalize_path", "", 123));
+        }
+
+        // Preserve already-extended verbatim paths (`\\?\...`) without running `GetFullPathNameW`
+        // so trailing spaces/dots stay intact (docs/architecture.md §2.5).
+        if slice.starts_with(&EXT_PREFIX) {
+            return Ok(Self {
+                extended: normalize_trailing_sep(slice.to_vec()),
+            });
+        }
+
+        let mut normalized = Vec::with_capacity(slice.len());
+        for &c in slice {
+            normalized.push(if c == SLASH { BACKSLASH } else { c });
+        }
+        let input_cstr = WideCString::from_utf16(&normalized)
+            .map_err(|e| Error::io("normalize_path", String::from_utf16_lossy(slice), e.code()))?;
+
+        let full = qx_win::fs::get_full_path_name(&input_cstr)
+            .map_err(|e| Error::io("normalize_path", String::from_utf16_lossy(slice), e.code()))?;
+
+        let extended = to_extended(&full);
+        Ok(Self {
+            extended: normalize_trailing_sep(extended),
+        })
+    }
+
+    /// Normalizes an OS string (e.g. CLI argument or environment variable) into a `WidePath`.
+    pub fn from_os_str(s: &OsStr) -> Result<Self, Error> {
+        let wide: Vec<u16> = s.encode_wide().collect();
+        Self::from_utf16(&wide)
+    }
+
+    /// Normalizes a Rust string slice into a `WidePath`.
+    pub fn from_str_path(s: &str) -> Result<Self, Error> {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        Self::from_utf16(&wide)
+    }
+
+    /// Returns the default starting directory (`%USERPROFILE%`, falling back to `C:\`).
+    pub fn default_start_dir() -> Self {
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && let Ok(p) = Self::from_os_str(&profile)
+        {
+            return p;
+        }
+        Self {
+            extended: "\\\\?\\C:\\".encode_utf16().collect(),
+        }
+    }
+
+    /// Returns the extended Win32 path as a validated NUL-terminated `WideCString`.
+    pub fn extended_cstr(&self) -> Result<WideCString, Error> {
+        WideCString::from_utf16(&self.extended)
+            .map_err(|e| Error::io("encode_path", self.to_lossy_utf8(), e.code()))
+    }
+
+    /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`).
+    pub fn display_utf16(&self) -> Vec<u16> {
+        if let Some(rest) = self.extended.strip_prefix(&EXT_UNC_PREFIX) {
+            let mut out = Vec::with_capacity(rest.len() + 2);
+            out.push(BACKSLASH);
+            out.push(BACKSLASH);
+            out.extend_from_slice(rest);
+            out
+        } else if let Some(rest) = self.extended.strip_prefix(&EXT_PREFIX) {
+            rest.to_vec()
+        } else {
+            self.extended.clone()
+        }
+    }
+
+    /// Lossy UTF-8 string strictly for logging and error messages (never passed back to OS APIs).
+    pub fn to_lossy_utf8(&self) -> String {
+        String::from_utf16_lossy(&self.display_utf16())
+    }
+
+    /// Joins a single child name (UTF-16) onto this directory path.
+    pub fn join_child(&self, child_name: &[u16]) -> Self {
+        let mut out = Vec::with_capacity(self.extended.len() + 1 + child_name.len());
+        out.extend_from_slice(&self.extended);
+        if !out.ends_with(&[BACKSLASH]) {
+            out.push(BACKSLASH);
+        }
+        out.extend_from_slice(child_name);
+        Self {
+            extended: normalize_trailing_sep(out),
+        }
+    }
+
+    /// Returns the parent directory if not already at a drive or share root.
+    pub fn parent(&self) -> Option<Self> {
+        let root_len = root_prefix_len(&self.extended);
+        if self.extended.len() <= root_len {
+            return None;
+        }
+        let body = &self.extended[root_len..];
+        let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parent_ext = match trimmed.iter().rposition(|&c| c == BACKSLASH) {
+            Some(pos) => self.extended[..root_len + pos].to_vec(),
+            None => self.extended[..root_len].to_vec(),
+        };
+        Some(Self {
+            extended: normalize_trailing_sep(parent_ext),
+        })
+    }
+
+    /// True if this path points to a UNC network share (`\\?\UNC\...`).
+    pub fn is_unc(&self) -> bool {
+        self.extended.starts_with(&EXT_UNC_PREFIX)
+    }
+
+    /// True if this path is on a network location: either a UNC share (`\\server\share`) or a
+    /// mapped network drive letter (`GetDriveTypeW == DRIVE_REMOTE`, queried locally without
+    /// network I/O).
+    pub fn is_network(&self) -> bool {
+        self.network_server_key().is_some()
+    }
+
+    /// Returns the normalized per-server admission key for network paths, or `None` for local paths.
+    ///
+    /// - For UNC paths (`\\?\UNC\server\share\...`): returns the server name (ASCII-lowercased),
+    ///   so all shares/folders on the same server share one network worker slot.
+    /// - For mapped network drives (`\\?\Z:\...` with `GetDriveTypeW == DRIVE_REMOTE`): returns
+    ///   the normalized drive key (`"DRIVE:Z"`).
+    pub fn network_server_key(&self) -> Option<Vec<u16>> {
+        if let Some(rest) = self.extended.strip_prefix(&EXT_UNC_PREFIX) {
+            let end = rest
+                .iter()
+                .position(|&c| c == BACKSLASH)
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            let mut key = Vec::with_capacity(end);
+            for &c in &rest[..end] {
+                let lower = if (b'A' as u16..=b'Z' as u16).contains(&c) {
+                    c + 32
+                } else {
+                    c
+                };
+                key.push(lower);
+            }
+            return Some(key);
+        }
+        // Check drive-letter root `\\?\X:\...` -> query `X:\` via `GetDriveTypeW`.
+        if self.extended.starts_with(&EXT_PREFIX)
+            && self.extended.len() >= EXT_PREFIX.len() + 2
+            && self.extended[EXT_PREFIX.len() + 1] == COLON
+        {
+            let drive = self.extended[EXT_PREFIX.len()];
+            let root = [drive, COLON, BACKSLASH];
+            if let Ok(root_cstr) = WideCString::from_utf16(&root)
+                && qx_win::fs::is_remote_drive_root(&root_cstr)
+            {
+                let upper = if (b'a' as u16..=b'z' as u16).contains(&drive) {
+                    drive - 32
+                } else {
+                    drive
+                };
+                return Some(vec![
+                    b'D' as u16,
+                    b'R' as u16,
+                    b'I' as u16,
+                    b'V' as u16,
+                    b'E' as u16,
+                    COLON,
+                    upper,
+                ]);
+            }
+        }
+        None
+    }
+}
+
+fn to_extended(full: &[u16]) -> Vec<u16> {
+    if full.starts_with(&EXT_PREFIX) {
+        return full.to_vec();
+    }
+    // UNC path: `\\server\share...` -> `\\?\UNC\server\share...`
+    if full.len() >= 2 && full[0] == BACKSLASH && full[1] == BACKSLASH {
+        let mut out = Vec::with_capacity(EXT_UNC_PREFIX.len() + full.len() - 2);
+        out.extend_from_slice(&EXT_UNC_PREFIX);
+        out.extend_from_slice(&full[2..]);
+        return out;
+    }
+    let mut out = Vec::with_capacity(EXT_PREFIX.len() + full.len());
+    out.extend_from_slice(&EXT_PREFIX);
+    out.extend_from_slice(full);
+    out
+}
+
+/// Computes the length of the non-removable root prefix (`\\?\C:\` or `\\?\UNC\server\share\`).
+fn root_prefix_len(ext: &[u16]) -> usize {
+    if let Some(rest) = ext.strip_prefix(&EXT_UNC_PREFIX) {
+        // Need `server\share` (or `server\share\`).
+        let mut seps = 0usize;
+        for (i, &c) in rest.iter().enumerate() {
+            if c == BACKSLASH {
+                seps += 1;
+                if seps == 2 {
+                    return EXT_UNC_PREFIX.len() + i + 1;
+                }
+            }
+        }
+        ext.len()
+    } else if ext.starts_with(&EXT_PREFIX)
+        && ext.len() >= EXT_PREFIX.len() + 2
+        && ext[EXT_PREFIX.len() + 1] == COLON
+    {
+        if ext.get(EXT_PREFIX.len() + 2) == Some(&BACKSLASH) {
+            EXT_PREFIX.len() + 3
+        } else {
+            EXT_PREFIX.len() + 2
+        }
+    } else {
+        ext.len()
+    }
+}
+
+/// Strips redundant trailing backslashes except for drive roots (`\\?\C:\`) and UNC share roots.
+fn normalize_trailing_sep(mut ext: Vec<u16>) -> Vec<u16> {
+    // Ensure drive root `\\?\C:` has a trailing backslash `\\?\C:\`.
+    if ext.starts_with(&EXT_PREFIX)
+        && ext.len() == EXT_PREFIX.len() + 2
+        && ext[EXT_PREFIX.len() + 1] == COLON
+    {
+        ext.push(BACKSLASH);
+        return ext;
+    }
+    // Ensure UNC share root `\\?\UNC\server\share` has a trailing backslash so `CreateFileW`
+    // opens the share root reliably across SMB redirectors.
+    if let Some(rest) = ext.strip_prefix(&EXT_UNC_PREFIX) {
+        let sep_count = rest.iter().filter(|&&c| c == BACKSLASH).count();
+        if sep_count == 1 && !rest.ends_with(&[BACKSLASH]) {
+            ext.push(BACKSLASH);
+            return ext;
+        }
+    }
+    let root_len = root_prefix_len(&ext);
+    while ext.len() > root_len && ext.last() == Some(&BACKSLASH) {
+        ext.pop();
+    }
+    ext
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_local_and_unc_paths_to_extended_and_display() {
+        let local = WidePath::from_str_path("C:\\Windows\\System32\\").unwrap();
+        assert_eq!(local.to_lossy_utf8(), "C:\\Windows\\System32");
+        assert!(!local.is_unc());
+        assert_eq!(
+            String::from_utf16_lossy(&local.extended),
+            "\\\\?\\C:\\Windows\\System32"
+        );
+
+        let parent = local.parent().unwrap();
+        assert_eq!(parent.to_lossy_utf8(), "C:\\Windows");
+        let root = parent.parent().unwrap();
+        assert_eq!(root.to_lossy_utf8(), "C:\\");
+        assert!(root.parent().is_none());
+
+        let joined = root.join_child(&"Temp".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(joined.to_lossy_utf8(), "C:\\Temp");
+    }
+
+    #[test]
+    fn handles_unc_paths_and_parent() {
+        let unc = WidePath::from_str_path("\\\\server\\share\\folder\\sub").unwrap();
+        assert!(unc.is_unc());
+        assert_eq!(unc.to_lossy_utf8(), "\\\\server\\share\\folder\\sub");
+        assert_eq!(
+            String::from_utf16_lossy(&unc.extended),
+            "\\\\?\\UNC\\server\\share\\folder\\sub"
+        );
+        let p1 = unc.parent().unwrap();
+        assert_eq!(p1.to_lossy_utf8(), "\\\\server\\share\\folder");
+        let p2 = p1.parent().unwrap();
+        assert_eq!(p2.to_lossy_utf8(), "\\\\server\\share\\");
+        assert!(p2.parent().is_none());
+
+        let share_root = WidePath::from_str_path("\\\\server\\share").unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&share_root.extended),
+            "\\\\?\\UNC\\server\\share\\"
+        );
+
+        let same_a = WidePath::from_str_path("\\\\ServerA\\share1\\x").unwrap();
+        let same_b = WidePath::from_str_path("\\\\servera\\share2\\y").unwrap();
+        let other = WidePath::from_str_path("\\\\ServerB\\share1\\x").unwrap();
+        assert_eq!(same_a.network_server_key(), same_b.network_server_key());
+        assert_ne!(same_a.network_server_key(), other.network_server_key());
+    }
+
+    #[test]
+    fn preserves_verbatim_extended_trailing_dot_and_surrogates() {
+        // Contains a lone high surrogate 0xD800 and a trailing dot.
+        let raw: Vec<u16> = "\\\\?\\C:\\dir\\"
+            .encode_utf16()
+            .chain([0xD800u16, b'.' as u16])
+            .collect();
+        let p = WidePath::from_utf16(&raw).unwrap();
+        assert_eq!(p.extended, raw);
+    }
+}

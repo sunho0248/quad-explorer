@@ -217,10 +217,17 @@ At 10,000 entries the two Win32 calls are within noise of each other (an earlier
   thread, so the list is always sorted and the selection does not jump.
 - A call that blocks inside the kernel (an offline SMB server can block `CreateFileW` for
   20+ s) cannot see the cancel flag. The worker registers its thread handle before every
-  blocking call, and cancel also calls `CancelSynchronousIo` on it. If the call still does not
-  return within 2 s the pane shows "connecting to \\server…" with a cancel button, and the
-  thread is left to finish on its own. It is counted against the cap above; when the cap is
-  reached new requests to that server fail fast with "server not responding".
+  blocking call, and cancel calls `CancelSynchronousIo` on it, retrying with backoff until the
+  job leaves its blocking call so a cancel that lands right before a kernel call is never lost.
+  At most one outstanding worker is admitted per network server (UNC server name or
+  `DRIVE_REMOTE` mapped drive), capped at 4 distinct servers total; additional requests to a
+  server whose worker is already active or stalled are queued per pane on that server's worker
+  (replacing only the same pane's superseded pending request, while serving distinct panes in
+  order), so one unresponsive server can occupy at most 1 of the 4 network slots while healthy
+  servers proceed. When all 4 slots are occupied by distinct slow servers,
+  new requests to a 5th server fail fast with "server not responding". If a call still does not
+  return within 2 s the pane shows "connecting to \\server…" with a cancel button, and on
+  shutdown workers still stuck past a bounded grace period are detached rather than hanging exit.
 
 ### 2.3 Sorting
 
@@ -597,6 +604,11 @@ How a target is checked:
 | B8 | scrolling 4 panes: ≥ 99 % of display refresh, **≤ 1 % janky frames** (≤ 7 of 750), **≤ 25 %** of one core | 75.0 fps, 0 janky, 17 % at 20 % background load; a QA run at 84–100 % load got 71.7 fps and 33 late frames | `--scroll` mode, as in `bench`, under the load guard |
 | B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design estimate in §2.1 | debug counter of listing bytes, checked in a unit test |
 | B10 | soak: flat private bytes, handles, GDI, USER and threads (§4.6) | not measured | `xtask soak` |
+
+Note on B6 counts and OS IME/Text Services injection (measured on PR 1 release build, 4 panes x 10,000 synthetic files, 3 s settle + 10 s idle):
+- **App-owned share (idle):** 3 threads (1 UI + 2 fixed `IoPool` workers), 2 kernel handles (worker thread handles for `CancelSynchronousIo`), 19 GDI objects (11 in `Theme` + 8 across four pane `BackBuffer`s when painted; 11 before paint), and 8 USER objects (1 main window + 4 pane child windows + 3 menu handles).
+- **Without foreground OS IME injection (minimized, 19 loaded DLLs):** 0.00 ms idle CPU, 5.67 MB private, 11.34 MB working set, 95 handles, 14 GDI, 12 USER, 6 threads (3 app + 3 OS threadpool) — all within B6/B7.
+- **With Windows 11 Korean IME / Language Bar active in the foreground (visible, 56 loaded DLLs):** activating the top-level window causes Windows TSF/Cicero to inject `msctfmonitor.dll`, `MSUTB.dll`, `InputSwitch.dll`, `textinputframework.dll`, `CoreMessaging.dll`, `DUI70.dll`, `SHELL32.dll`, `d3d11.dll`, `D3D10Warp.dll`, and `dcomp.dll` into the process, bringing totals to 0.00 ms idle CPU, 9.05 MB private, 28.84 MB working set, 62 GDI, 54 USER, 375 handles (+280 OS), and 15 threads (+9 OS). Those extra handles and threads belong to Windows's IME/Language Bar stack outside app control; B6 handle/thread limits apply to the app + standard Win32 baseline (no IME bar injection, such as CI runners and non-IME sessions).
 
 ## 6. MVP scope and implementation PRs
 

@@ -1,0 +1,629 @@
+//! RAII wrappers for USER handles (`OwnedWindow`, `Menu`, `Icon`, `TimerGuard`) and safe Win32 UI helpers.
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{NMHDR, SetScrollInfo};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, BeginDeferWindowPos, CheckMenuRadioItem, CreateMenu, CreatePopupMenu,
+    CreateWindowExW, DeferWindowPos, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    EndDeferWindowPos, GetClientRect, GetMenu, GetMessageW, GetScrollInfo, HCURSOR, HICON, HMENU,
+    IDC_ARROW, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IsWindow, KillTimer, LoadCursorW, MF_BYCOMMAND,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SB_VERT,
+    SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetMenu, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WNDCLASSW, WNDPROC,
+};
+use windows::core::PCWSTR;
+
+use crate::{WideCStr, WinError};
+
+/// Shared system cursor (never owned, never destroyed).
+#[derive(Debug, Clone, Copy)]
+pub struct SharedCursor(HCURSOR);
+
+impl SharedCursor {
+    pub fn arrow() -> Result<Self, WinError> {
+        // SAFETY: `LoadCursorW` with `None` loads a standard shared cursor.
+        let h = unsafe { LoadCursorW(None, IDC_ARROW) }.map_err(|e| WinError::from_windows(&e))?;
+        Ok(Self(h))
+    }
+
+    pub fn size_we() -> Result<Self, WinError> {
+        let h = unsafe { LoadCursorW(None, IDC_SIZEWE) }.map_err(|e| WinError::from_windows(&e))?;
+        Ok(Self(h))
+    }
+
+    pub fn size_ns() -> Result<Self, WinError> {
+        let h = unsafe { LoadCursorW(None, IDC_SIZENS) }.map_err(|e| WinError::from_windows(&e))?;
+        Ok(Self(h))
+    }
+
+    pub fn size_all() -> Result<Self, WinError> {
+        let h =
+            unsafe { LoadCursorW(None, IDC_SIZEALL) }.map_err(|e| WinError::from_windows(&e))?;
+        Ok(Self(h))
+    }
+
+    pub fn as_raw(self) -> HCURSOR {
+        self.0
+    }
+
+    pub fn activate(self) {
+        // SAFETY: `self.0` is a valid shared system cursor.
+        unsafe {
+            SetCursor(Some(self.0));
+        }
+    }
+}
+
+/// Owning wrapper for a Win32 `HICON` (`DestroyIcon`).
+pub struct Icon {
+    raw: HICON,
+}
+
+impl Icon {
+    /// # Safety
+    /// `raw` must be a valid, non-shared `HICON` created by the caller.
+    pub unsafe fn from_raw(raw: HICON) -> Result<Self, WinError> {
+        if raw.is_invalid() {
+            return Err(WinError::last());
+        }
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::ICONS);
+        Ok(Self { raw })
+    }
+
+    pub fn as_raw(&self) -> HICON {
+        self.raw
+    }
+}
+
+impl Drop for Icon {
+    #[allow(clippy::disallowed_methods)] // Icon is the sole owner of DestroyIcon.
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is exclusively owned.
+        let _ = unsafe { DestroyIcon(self.raw) };
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::ICONS);
+    }
+}
+
+/// Owning wrapper for a Win32 `HMENU` (`DestroyMenu`).
+///
+/// Tracks attached submenus so every `HMENU` in the tree is accounted for by debug counters
+/// while calling `DestroyMenu` only on unattached roots (Win32 destroys attached submenus and
+/// window-attached menu bars automatically).
+pub struct Menu {
+    raw: HMENU,
+    owned_by_parent: bool,
+    children: Vec<Menu>,
+}
+
+impl Menu {
+    pub fn new_bar() -> Result<Self, WinError> {
+        // SAFETY: `CreateMenu` has no preconditions.
+        let raw = unsafe { CreateMenu() }.map_err(|e| WinError::from_windows(&e))?;
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::MENUS);
+        Ok(Self {
+            raw,
+            owned_by_parent: false,
+            children: Vec::new(),
+        })
+    }
+
+    pub fn new_popup() -> Result<Self, WinError> {
+        // SAFETY: `CreatePopupMenu` has no preconditions.
+        let raw = unsafe { CreatePopupMenu() }.map_err(|e| WinError::from_windows(&e))?;
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::MENUS);
+        Ok(Self {
+            raw,
+            owned_by_parent: false,
+            children: Vec::new(),
+        })
+    }
+
+    pub fn append_string(&mut self, id: usize, label: &WideCStr) -> Result<(), WinError> {
+        // SAFETY: `self.raw` is valid and `label` is validated NUL-terminated UTF-16.
+        unsafe { AppendMenuW(self.raw, MF_STRING, id, label.as_pcwstr()) }
+            .map_err(|e| WinError::from_windows(&e))
+    }
+
+    pub fn append_separator(&mut self) -> Result<(), WinError> {
+        // SAFETY: `self.raw` is valid.
+        unsafe { AppendMenuW(self.raw, MF_SEPARATOR, 0, PCWSTR::null()) }
+            .map_err(|e| WinError::from_windows(&e))
+    }
+
+    pub fn append_popup(&mut self, mut submenu: Menu, label: &WideCStr) -> Result<(), WinError> {
+        // SAFETY: Both `self.raw` and `submenu.raw` are valid menus; `label` is validated NUL-terminated.
+        unsafe {
+            AppendMenuW(
+                self.raw,
+                MF_POPUP,
+                submenu.raw.0 as usize,
+                label.as_pcwstr(),
+            )
+        }
+        .map_err(|e| WinError::from_windows(&e))?;
+        // Parent menu now owns the Win32 destruction of `submenu`.
+        submenu.owned_by_parent = true;
+        self.children.push(submenu);
+        Ok(())
+    }
+
+    pub fn check_radio_item(&self, first_id: u32, last_id: u32, check_id: u32) {
+        // SAFETY: `self.raw` is valid.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::CheckMenuRadioItem(
+                self.raw,
+                first_id,
+                last_id,
+                check_id,
+                MF_BYCOMMAND.0,
+            )
+        };
+    }
+
+    pub fn as_raw(&self) -> HMENU {
+        self.raw
+    }
+
+    fn mark_owned_by_window(&mut self) {
+        self.owned_by_parent = true;
+    }
+
+    fn mark_detached_from_window(&mut self) {
+        self.owned_by_parent = false;
+    }
+}
+
+impl Drop for Menu {
+    #[allow(clippy::disallowed_methods)] // Menu is the sole owner of DestroyMenu.
+    fn drop(&mut self) {
+        if !self.owned_by_parent {
+            // SAFETY: `self.raw` is an unattached menu root exclusively owned by `self`.
+            let _ = unsafe { DestroyMenu(self.raw) };
+        }
+        // Children drop automatically after `self.raw` is destroyed (their `owned_by_parent` is true,
+        // so they only decrement the debug counter without double-destroying).
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::MENUS);
+    }
+}
+
+/// Parameters for creating a Win32 window wrapped in `OwnedWindow`.
+pub struct WindowSpec<'a> {
+    pub ex_style: WINDOW_EX_STYLE,
+    pub class_name: &'a WideCStr,
+    pub title: &'a WideCStr,
+    pub style: WINDOW_STYLE,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub parent: Option<HWND>,
+    pub child_id: Option<usize>,
+    pub create_param: Option<*const core::ffi::c_void>,
+}
+
+/// Owning wrapper for a Win32 `HWND` (`DestroyWindow` on drop if still alive).
+pub struct OwnedWindow {
+    hwnd: HWND,
+    attached_menu: Option<Menu>,
+}
+
+impl OwnedWindow {
+    /// Creates a Win32 window and tracks it with debug live counters.
+    pub fn create(spec: &WindowSpec<'_>) -> Result<Self, WinError> {
+        // SAFETY: `GetModuleHandleW(None)` returns the current executable's HINSTANCE.
+        let inst = unsafe { GetModuleHandleW(None) }.map_err(|e| WinError::from_windows(&e))?;
+        let menu_or_id = spec.child_id.map(|id| HMENU(id as *mut core::ffi::c_void));
+        // SAFETY: `spec.class_name` and `spec.title` are validated NUL-terminated UTF-16.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                spec.ex_style,
+                spec.class_name.as_pcwstr(),
+                spec.title.as_pcwstr(),
+                spec.style,
+                spec.x,
+                spec.y,
+                spec.width,
+                spec.height,
+                spec.parent,
+                menu_or_id,
+                Some(inst.into()),
+                spec.create_param,
+            )
+        }
+        .map_err(|e| WinError::from_windows(&e))?;
+
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::WINDOWS);
+
+        Ok(Self {
+            hwnd,
+            attached_menu: None,
+        })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Attaches a menu bar to this top-level window.
+    ///
+    /// Win32 `SetMenu` detaches any previous menu without destroying it; after `SetMenu` succeeds,
+    /// we reclaim ownership of the detached previous menu and immediately destroy it via `Drop`.
+    pub fn set_menu(&mut self, mut menu: Menu) -> Result<(), WinError> {
+        // SAFETY: `self.hwnd` and `menu.as_raw()` are valid.
+        unsafe { SetMenu(self.hwnd, Some(menu.as_raw())) }
+            .map_err(|e| WinError::from_windows(&e))?;
+        menu.mark_owned_by_window();
+        if let Some(mut old) = self.attached_menu.replace(menu) {
+            old.mark_detached_from_window();
+            drop(old);
+        }
+        Ok(())
+    }
+
+    pub fn attached_menu(&self) -> Option<&Menu> {
+        self.attached_menu.as_ref()
+    }
+
+    pub fn show(&self) {
+        // SAFETY: `self.hwnd` is valid.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
+    }
+
+    pub fn set_bounds(&self, rc: RECT) {
+        let w = (rc.right - rc.left).max(0);
+        let h = (rc.bottom - rc.top).max(0);
+        // SAFETY: `self.hwnd` is valid.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                rc.left,
+                rc.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    pub fn invalidate(&self) {
+        invalidate_rect(self.hwnd, None);
+    }
+}
+
+impl Drop for OwnedWindow {
+    #[allow(clippy::disallowed_methods)] // OwnedWindow is the sole owner of DestroyWindow.
+    fn drop(&mut self) {
+        // SAFETY: Check `IsWindow` in case Windows already destroyed this HWND (e.g. parent closed).
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+        // `self.attached_menu` drops now (its `owned_by_parent` is true, so it only decrements
+        // the menu counter without double-destroying the menu already destroyed by `DestroyWindow`).
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::WINDOWS);
+    }
+}
+
+/// RAII guard for a Win32 window timer (`SetTimer` / `KillTimer`).
+pub struct TimerGuard {
+    hwnd: HWND,
+    id: usize,
+}
+
+impl TimerGuard {
+    pub fn start(hwnd: HWND, id: usize, interval_ms: u32) -> Result<Self, WinError> {
+        // SAFETY: `hwnd` is valid and no callback proc is used (WM_TIMER goes to wndproc).
+        let res = unsafe { SetTimer(Some(hwnd), id, interval_ms, None) };
+        if res == 0 {
+            return Err(WinError::last());
+        }
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::TIMERS);
+        Ok(Self { hwnd, id })
+    }
+}
+
+impl Drop for TimerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Safe even if window was already destroyed; `KillTimer` simply returns false.
+        let _ = unsafe { KillTimer(Some(self.hwnd), self.id) };
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::TIMERS);
+    }
+}
+
+/// Enables Per-Monitor-V2 DPI awareness for the process (best-effort fallback if manifest sets it).
+pub fn set_process_dpi_aware_v2() {
+    // SAFETY: Standard process-wide DPI configuration call.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Registers a Win32 window class. Succeeds cleanly if the class is already registered.
+pub fn register_window_class(
+    class_name: &WideCStr,
+    wndproc: WNDPROC,
+    style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES,
+    cursor: SharedCursor,
+) -> Result<(), WinError> {
+    // SAFETY: `GetModuleHandleW(None)` returns current HINSTANCE.
+    let inst = unsafe { GetModuleHandleW(None) }.map_err(|e| WinError::from_windows(&e))?;
+    let wc = WNDCLASSW {
+        style,
+        lpfnWndProc: wndproc,
+        hInstance: inst.into(),
+        hCursor: cursor.as_raw(),
+        lpszClassName: class_name.as_pcwstr(),
+        ..Default::default()
+    };
+    // SAFETY: `class_name` is validated NUL-terminated UTF-16.
+    let atom = unsafe { RegisterClassW(&wc) };
+    if atom == 0 {
+        let err = WinError::last();
+        // ERROR_CLASS_ALREADY_EXISTS (1410) is benign in tests/repeated init.
+        if err.code() != 1410 {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn get_dpi_for_window(hwnd: HWND) -> u32 {
+    // SAFETY: `GetDpiForWindow` returns 0 on failure; fallback to 96.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+/// Scales a 96-DPI pixel measurement to `dpi` with proper rounding.
+#[inline]
+pub const fn scale_for_dpi(px_at_96: i32, dpi: u32) -> i32 {
+    ((px_at_96 as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+pub fn adjust_window_rect_for_dpi(
+    client_w: i32,
+    client_h: i32,
+    style: WINDOW_STYLE,
+    has_menu: bool,
+    ex_style: WINDOW_EX_STYLE,
+    dpi: u32,
+) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    // SAFETY: `rc` is a valid mutable stack RECT.
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut rc, style, has_menu, ex_style, dpi) };
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+pub fn get_client_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid mutable stack RECT.
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    rc
+}
+
+pub fn invalidate_rect(hwnd: HWND, rc: Option<&RECT>) {
+    // SAFETY: `hwnd` is a window handle; `rc` is either `None` or a valid RECT reference.
+    let _ = unsafe { InvalidateRect(Some(hwnd), rc.map(|r| r as *const RECT), false) };
+}
+
+pub fn post_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    // SAFETY: Posting an asynchronous message to `hwnd` does not re-enter `wndproc`.
+    unsafe { PostMessageW(Some(hwnd), msg, wp, lp) }.is_ok()
+}
+
+pub fn post_quit_message(exit_code: i32) {
+    // SAFETY: Standard Win32 quit signal for the current thread's message loop.
+    unsafe { PostQuitMessage(exit_code) };
+}
+
+/// Safely reads ONLY the leading `NMHDR` from a `WM_NOTIFY` `lParam`, returning `None` if null.
+///
+/// Follows docs/architecture.md §1.3: callers must inspect `hwndFrom` and `code` before casting
+/// `lParam` to any larger notification struct.
+///
+/// # Safety
+/// `lparam` must be either 0 or a valid pointer to a Win32 `WM_NOTIFY` `NMHDR` struct for the
+/// duration of this call.
+pub unsafe fn decode_nmhdr(lparam: LPARAM) -> Option<NMHDR> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let ptr = lparam.0 as *const NMHDR;
+    // SAFETY: Caller guarantees non-zero `lparam` comes from `WM_NOTIFY` and points to an `NMHDR`.
+    Some(unsafe { *ptr })
+}
+
+/// Sends a `WM_NOTIFY` message synchronously to `parent` with a `#[repr(C)]` struct whose first
+/// field is `NMHDR`.
+///
+/// # Safety
+/// `T` must be `#[repr(C)]` with `NMHDR` as its first field. Caller must not hold any `RefCell`
+/// borrow of parent/child window state across this call.
+pub unsafe fn send_notify<T>(parent: HWND, id_from: usize, payload: &mut T) -> LRESULT {
+    // SAFETY: `payload` points to a valid `T` starting with `NMHDR` for the duration of `SendMessageW`.
+    unsafe {
+        SendMessageW(
+            parent,
+            WM_NOTIFY,
+            Some(WPARAM(id_from)),
+            Some(LPARAM(payload as *mut T as isize)),
+        )
+    }
+}
+
+/// Updates a window's vertical scrollbar range, page size, and position.
+pub fn set_vscroll_info(hwnd: HWND, max_pos: i32, page: u32, pos: i32) {
+    let si = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: max_pos.max(0),
+        nPage: page,
+        nPos: pos.max(0),
+        nTrackPos: 0,
+    };
+    // SAFETY: `si` is properly initialized with `cbSize`.
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &si, true);
+    }
+}
+
+/// Reads the live thumb-track position (`nTrackPos`) during `SB_THUMBTRACK` / `SB_THUMBPOSITION`.
+pub fn get_vscroll_track_pos(hwnd: HWND) -> i32 {
+    let mut si = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_TRACKPOS | SIF_POS,
+        ..Default::default()
+    };
+    // SAFETY: `si` is properly initialized with `cbSize`.
+    if unsafe { GetScrollInfo(hwnd, SB_VERT, &mut si) }.is_ok() {
+        si.nTrackPos
+    } else {
+        0
+    }
+}
+
+/// Repositions multiple child windows in one atomic DWM batch to prevent flicker.
+pub fn defer_window_positions(items: &[(HWND, RECT)]) {
+    if items.is_empty() {
+        return;
+    }
+    // SAFETY: `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` are balanced.
+    unsafe {
+        if let Ok(mut hdwp) = BeginDeferWindowPos(items.len() as i32) {
+            for &(hwnd, rc) in items {
+                let w = (rc.right - rc.left).max(0);
+                let h = (rc.bottom - rc.top).max(0);
+                match DeferWindowPos(
+                    hdwp,
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                ) {
+                    Ok(next) => hdwp = next,
+                    Err(_) => return,
+                }
+            }
+            let _ = EndDeferWindowPos(hdwp);
+        }
+    }
+}
+
+pub fn set_capture(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid window handle.
+    unsafe {
+        SetCapture(hwnd);
+    }
+}
+
+pub fn release_capture() {
+    // SAFETY: Releasing mouse capture has no preconditions.
+    let _ = unsafe { ReleaseCapture() };
+}
+
+pub fn set_focus(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid window handle.
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+pub fn set_window_bounds(hwnd: HWND, rc: RECT) {
+    // SAFETY: `hwnd` is a valid window handle.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(0),
+            (rc.bottom - rc.top).max(0),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Checks a radio item inside the menu bar attached to `hwnd` (searches submenus by command ID).
+pub fn check_window_menu_radio(hwnd: HWND, first_id: u32, last_id: u32, check_id: u32) {
+    // SAFETY: `GetMenu` returns a non-owning reference to the window's menu bar.
+    unsafe {
+        let hmenu = GetMenu(hwnd);
+        if !hmenu.is_invalid() {
+            let _ = CheckMenuRadioItem(hmenu, first_id, last_id, check_id, MF_BYCOMMAND.0);
+        }
+    }
+}
+
+/// Returns `true` if virtual key `vk` is currently pressed on the UI thread.
+pub fn is_key_down(vk: u16) -> bool {
+    // SAFETY: `GetKeyState` reads synchronous keyboard state on the current thread.
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+/// Converts screen coordinates to client coordinates of `hwnd`.
+pub fn screen_to_client(hwnd: HWND, mut pt: POINT) -> POINT {
+    // SAFETY: `pt` is a valid mutable stack POINT.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
+    pt
+}
+
+pub fn dwm_flush() {
+    // SAFETY: Standard compositor sync call.
+    let _ = unsafe { DwmFlush() };
+}
+
+/// Extracts signed `(x, y)` coordinates from a mouse message `LPARAM`.
+#[inline]
+pub const fn lparam_point(lp: LPARAM) -> POINT {
+    let raw = lp.0 as u32;
+    POINT {
+        x: (raw & 0xFFFF) as i16 as i32,
+        y: ((raw >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+/// Extracts signed wheel delta from `WM_MOUSEWHEEL` `WPARAM`.
+#[inline]
+pub const fn wparam_wheel_delta(wp: WPARAM) -> i16 {
+    ((wp.0 >> 16) & 0xFFFF) as u16 as i16
+}
+
+/// Standard blocking Win32 message loop (`GetMessageW` sleeps with 0% CPU when idle).
+pub fn run_message_loop() {
+    let mut msg = MSG::default();
+    // SAFETY: Standard Win32 message pump.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
