@@ -37,8 +37,8 @@ pub struct Listing {
     entries: Vec<Entry>,
     names: Vec<u16>,
     keys: Vec<u8>,
-    /// The folder's final path (links resolved on the opened handle, plain `X:` form) when it
-    /// was verified to be on a local volume; `None` if remote or unknown. Per-file icon lookups
+    /// The folder's final path (links resolved on the opened handle, verbatim `\\?\X:\...`) when
+    /// it was verified to be on a local volume; `None` if remote or unknown. Per-file icon lookups
     /// are built from this path only, never from the address-bar path.
     pub local_dir: Option<Vec<u16>>,
 }

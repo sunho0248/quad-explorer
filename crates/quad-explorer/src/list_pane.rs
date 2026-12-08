@@ -1614,7 +1614,9 @@ pub(crate) fn per_file_icon_path<'a>(
         buf.push(u16::from(b'\\'));
     }
     buf.extend_from_slice(name);
-    Some(buf.as_slice())
+    // Shell form only if dropping `\\?\` keeps the meaning of the whole path; else type icon.
+    let buf: &'a Vec<u16> = buf;
+    qx_core::path::plain_drive_path(buf)
 }
 
 fn remap_selection(tab: &mut Tab) {

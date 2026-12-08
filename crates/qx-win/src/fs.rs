@@ -13,8 +13,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetDriveTypeW, GetFileAttributesExW, GetFileExInfoStandard, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetFullPathNameW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    GetFinalPathNameByHandleW, GetFullPathNameW, MOVE_FILE_FLAGS, MoveFileExW, OPEN_EXISTING,
+    VOLUME_NAME_DOS, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
@@ -63,6 +63,14 @@ fn drive_type_is_local(drive_type: u32) -> Option<bool> {
         DRIVE_REMOTE => Some(false),
         _ => Some(true),
     }
+}
+
+/// Renames `from` to `to` and fails if `to` already exists (`MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING`): never replaces anything.
+pub fn rename_no_replace(from: &WideCStr, to: &WideCStr) -> Result<(), WinError> {
+    // SAFETY: both paths are validated NUL-terminated UTF-16.
+    unsafe { MoveFileExW(from.as_pcwstr(), to.as_pcwstr(), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| WinError::from_windows(&e))
 }
 
 /// The path an open `handle` really refers to, links and junctions resolved (`GetFinalPathNameByHandleW`),
@@ -407,13 +415,15 @@ mod tests {
         for local in [2, 3, 5, 6] {
             assert_eq!(drive_type_is_local(local), Some(true), "{local}");
         }
-        // A letter with nothing mounted is DRIVE_NO_ROOT_DIR from the real call.
-        let free = (b'A'..=b'Z')
+        // A letter with nothing mounted is DRIVE_NO_ROOT_DIR from the real call (skipped when
+        // every letter is in use).
+        if let Some(free) = (b'A'..=b'Z')
             .rev()
             .map(char::from)
             .find(|d| !std::path::Path::new(&format!("{d}:\\")).exists())
-            .unwrap();
-        let root = WideCString::new(&format!("{free}:\\")).unwrap();
-        assert_eq!(drive_root_is_local(&root), None, "{free}:");
+        {
+            let root = WideCString::new(&format!("{free}:\\")).unwrap();
+            assert_eq!(drive_root_is_local(&root), None, "{free}:");
+        }
     }
 }

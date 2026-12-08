@@ -350,7 +350,10 @@ detaches it like a stuck I/O worker.
    a `\\?\UNC\` target or a remote drive is not local; a drive of unknown type or without a
    root is unknown). A verified local final path is stored on the listing, and per-file lookups
    are built from it, never from the address-bar path, so a link retargeted after the folder
-   was opened cannot redirect them. Without a verified local path, the type icon is used.
+   was opened cannot redirect them. The shell gets the plain `X:\...` form only when dropping
+   `\\?\` keeps the meaning of the whole lookup path (no trailing dot or space, `.`/`..` or DOS
+   device component; `reports.` must not become `reports`). Otherwise, or without a verified
+   local path, the type icon is used.
    A per-file request the bounded queue drops is forgotten, so revisiting its row asks again. The same `SHGetFileInfoW` call returns the type name for the Type column.
    Paint never waits: a missing icon is queued (at most 256 pending per-file jobs), the row is
    drawn with the folder/generic icon, and the shell thread posts `WM_APP` when results are in.
@@ -675,10 +678,11 @@ during the measured cycles. Measured:
 
 How `xtask perf` measures (PR 3). `cargo xtask fixtures` makes `target/qx-fixtures/{f1k,f10k,f100k,ficons}`
 (names from `qx_core::listing::fixture_name`, 1 in 50 a folder, files under 600 bytes so they
-stay in the MFT). It never deletes or rebuilds a folder it did not create: each one is built in a
-fresh, exclusively created temp folder, renamed into place and marked with a sibling
-`<name>.qx-fixture` file; an existing name without that marker (or with a changed entry count)
-stops `fixtures` and `perf` with an error and is left as it is. `cargo xtask perf [--ci]` builds the release app and launches it with
+stay in the MFT). It never writes or deletes anything by name outside its own temp folders: each
+fixture is built in a uniquely named `<name>.partial-<pid>-<time>` folder it creates exclusively,
+with a `.qx-fixture` marker inside, and published by one rename that never replaces an existing
+path; on failure only that temp folder is removed. An existing name without the marker inside
+(or with a changed entry count) stops `fixtures` and `perf` with an error and is left as it is. `cargo xtask perf [--ci]` builds the release app and launches it with
 `QX_PERF_OUT=<file>`; only then does the app append `key=value` marks (Unix µs) to that file, so
 the shipped binary pays nothing. The app is started with `SW_SHOWNOACTIVATE`: it paints, but never
 becomes the foreground window, so the IME / Language Bar stack described in the B6 note is not

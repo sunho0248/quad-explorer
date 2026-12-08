@@ -113,27 +113,25 @@ fn cmd_fixtures(args: &[String]) -> Res<()> {
     ensure_fixtures(&root)
 }
 
-/// Sibling file that marks `root/<name>` as a complete fixture this tool created.
-fn fixture_marker(root: &Path, name: &str) -> PathBuf {
-    root.join(format!("{name}.qx-fixture"))
-}
+/// Ownership marker INSIDE a fixture folder: written while the folder is still this run's
+/// exclusive temp folder, so it is never created, written or deleted anywhere else.
+const MARKER: &str = ".qx-fixture";
 
 /// Creates the standard set under `root`, reusing folders this tool completed before.
 ///
-/// Never deletes anything it did not create in this run: if a fixture name already exists
-/// without our completion marker (or no longer has the expected entry count), it stops with an
-/// error before creating anything. Each folder is built in a fresh, exclusively created temp
-/// folder and renamed into place; only that temp folder is removed on failure.
+/// Nothing outside the run's own temp folders is ever written or deleted by name. A fixture name
+/// that exists without our marker inside (or with a changed entry count) stops the run before
+/// anything is created, and the folder is kept. Each folder is built in a temp folder this run
+/// creates exclusively, the marker is written inside it, and one rename that never replaces
+/// publishes it; on failure only that temp folder is removed.
 fn ensure_fixtures(root: &Path) -> Res<()> {
     std::fs::create_dir_all(root)?;
     let mut conflicts = Vec::new();
     for (name, count, _) in FIXTURES {
         let dir = root.join(name);
-        let marker = fixture_marker(root, name);
-        let owned = marker.is_file() && dir.is_dir() && std::fs::read_dir(&dir)?.count() == count;
-        // Either path existing without the other (or with a changed count) is not provably ours.
-        if (dir.exists() || marker.exists()) && !owned {
-            conflicts.push(format!("{} / {}", dir.display(), marker.display()));
+        let owned = dir.join(MARKER).is_file() && std::fs::read_dir(&dir)?.count() == count + 1;
+        if dir.exists() && !owned {
+            conflicts.push(dir.display().to_string());
         }
     }
     if !conflicts.is_empty() {
@@ -144,30 +142,14 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         )
         .into());
     }
-    let unique = now_us();
+    let unique = format!("{}-{}", std::process::id(), now_us());
     for (name, count, entries) in FIXTURES {
         let dir = root.join(name);
         if dir.exists() {
             continue; // owned and complete (checked above)
         }
         let t = Instant::now();
-        let tmp = root.join(format!(".{name}.building-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&tmp)?; // fails if it exists: the folder is ours alone
-        let marker = fixture_marker(root, name);
-        let mut marker_ours = false;
-        let built = make_fixture_in(&tmp, count, entries)
-            .and_then(|()| {
-                write_marker(&marker, &mut marker_ours)?;
-                Ok(())
-            })
-            .and_then(|()| Ok(std::fs::rename(&tmp, &dir)?));
-        if let Err(e) = built {
-            let _ = std::fs::remove_dir_all(&tmp);
-            if marker_ours {
-                let _ = std::fs::remove_file(&marker);
-            }
-            return Err(e);
-        }
+        publish_fixture(root, name, count, entries, &unique)?;
         println!(
             "Created {} ({count} entries) in {:.1} s",
             dir.display(),
@@ -177,14 +159,35 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Creates the marker exclusively and writes it through that same handle, so a marker that
-/// appeared after the preflight is never opened, truncated or overwritten. Sets `ours` as soon as
-/// this run created the file (error cleanup may remove it only then).
-fn write_marker(marker: &Path, ours: &mut bool) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create_new(marker)?;
-    *ours = true;
-    f.write_all(b"created by cargo xtask fixtures\n")
+/// Builds `root/<name>.partial-<unique>` (created exclusively: fails if it exists), writes the
+/// marker inside, then renames it to `root/<name>` without replacing anything. On any failure
+/// removes only that temp folder; the final name and every sibling are never touched.
+fn publish_fixture(
+    root: &Path,
+    name: &str,
+    count: usize,
+    entries: Entries,
+    unique: &str,
+) -> Res<()> {
+    let tmp = root.join(format!("{name}.partial-{unique}"));
+    std::fs::create_dir(&tmp)?; // fails if it exists: the folder is ours alone
+    let built = make_fixture_in(&tmp, count, entries)
+        .and_then(|()| {
+            std::fs::File::create_new(tmp.join(MARKER))?;
+            Ok(())
+        })
+        .and_then(|()| {
+            let wide = |p: &Path| {
+                use std::os::windows::ffi::OsStrExt;
+                qx_win::WideCString::from_utf16(&p.as_os_str().encode_wide().collect::<Vec<_>>())
+            };
+            qx_win::fs::rename_no_replace(&wide(&tmp)?, &wide(&root.join(name))?)
+                .map_err(|e| format!("publishing {name}: {e}").into())
+        });
+    if built.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    built
 }
 
 fn now_us() -> u128 {
@@ -747,8 +750,8 @@ fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     Ok(())
 }
 
-/// Entries in the `ficons` fixture.
-const FICONS_ROWS: f64 = 1_000.0;
+/// Rows the app lists for the `ficons` fixture: its entries plus the ownership marker.
+const FICONS_ROWS: f64 = 1_001.0;
 /// Churn cycles the app runs (`perf.rs` `CHURN_CYCLES`): warm-up + 5 measured.
 const CHURN_CYCLES: usize = 6;
 
@@ -1002,15 +1005,17 @@ mod tests {
         root
     }
 
-    /// A same-name folder holding a user file and a stale `.partial` folder are both kept by
-    /// `fixtures` and `perf --fixtures`, and nothing is created next to them.
+    /// Paths that are not provably ours survive both `fixtures` and `perf --fixtures`: a
+    /// same-name folder without the marker inside, a file at the old sibling-marker name, and
+    /// a partial folder with another run's name. Nothing is created next to them.
     #[test]
-    fn fixtures_and_perf_keep_existing_user_folders() {
+    fn fixtures_and_perf_keep_existing_user_paths() {
         let root = temp_root("keep");
-        let user = root.join("f10k");
+        let user = root.join("f1k");
         std::fs::create_dir(&user).unwrap();
         std::fs::write(user.join("mine.txt"), b"user data").unwrap();
-        let partial = root.join("f1k.partial");
+        std::fs::write(root.join("f1k.qx-fixture"), b"user notes").unwrap();
+        let partial = root.join("f10k.partial-1-2");
         std::fs::create_dir(&partial).unwrap();
         std::fs::write(partial.join("mine.txt"), b"user data").unwrap();
         let root_s = root.to_str().unwrap().to_string();
@@ -1031,71 +1036,64 @@ mod tests {
 
         assert_eq!(std::fs::read(user.join("mine.txt")).unwrap(), b"user data");
         assert_eq!(
+            std::fs::read(root.join("f1k.qx-fixture")).unwrap(),
+            b"user notes"
+        );
+        assert_eq!(
             std::fs::read(partial.join("mine.txt")).unwrap(),
             b"user data"
         );
-        let mut names: Vec<String> = std::fs::read_dir(&root)
+        assert_eq!(
+            names_in(&root),
+            ["f10k.partial-1-2", "f1k", "f1k.qx-fixture"]
+        );
+        assert_eq!(names_in(&user), ["mine.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Publication fails when the final name appeared after the preflight (here: created before
+    /// calling `publish_fixture` directly). The rename does not replace it, only this run's temp
+    /// folder is removed, and every pre-existing path is left as it was.
+    #[test]
+    fn failed_publication_leaves_existing_paths_untouched() {
+        let root = temp_root("publish");
+        let user = root.join("ficons");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(user.join("mine.txt"), b"user data").unwrap();
+        std::fs::write(root.join("ficons.qx-fixture"), b"user notes").unwrap();
+        let other = root.join("ficons.partial-other");
+        std::fs::create_dir(&other).unwrap();
+
+        let (name, count, entries) = FIXTURES[3];
+        assert_eq!(name, "ficons");
+        let err = publish_fixture(&root, name, count, entries, "test")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("publishing ficons"), "{err}");
+
+        assert_eq!(names_in(&user), ["mine.txt"]);
+        assert_eq!(std::fs::read(user.join("mine.txt")).unwrap(), b"user data");
+        assert_eq!(
+            std::fs::read(root.join("ficons.qx-fixture")).unwrap(),
+            b"user notes"
+        );
+        assert_eq!(
+            names_in(&root),
+            ["ficons", "ficons.partial-other", "ficons.qx-fixture"]
+        );
+        // An existing temp name (another run's) is refused before anything is written into it.
+        assert!(publish_fixture(&root, name, count, entries, "other").is_err());
+        assert!(names_in(&other).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["f10k", "f1k.partial"]);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// A user file at a marker path (`f1k.qx-fixture` without `f1k`) is a collision: both
-    /// commands stop before building anything, and the file's bytes survive.
-    #[test]
-    fn existing_marker_file_is_never_overwritten() {
-        let root = temp_root("marker");
-        let marker = root.join("f1k.qx-fixture");
-        std::fs::write(&marker, b"user notes").unwrap();
-        let root_s = root.to_str().unwrap().to_string();
-
-        let err = cmd_fixtures(std::slice::from_ref(&root_s))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("f1k.qx-fixture"), "{err}");
-        let err = cmd_perf(&[
-            "--exe".into(),
-            "unused.exe".into(),
-            "--fixtures".into(),
-            root_s,
-        ])
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("refusing"), "{err}");
-
-        assert_eq!(std::fs::read(&marker).unwrap(), b"user notes");
-        let names: Vec<String> = std::fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["f1k.qx-fixture"], "nothing may be built next to it");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The marker is written once, through the exclusive handle: a file already at the path
-    /// (e.g. swapped in after the preflight) is refused with its bytes intact and not claimed as
-    /// ours, so cleanup leaves it alone; a fresh marker gets the content and is ours.
-    #[test]
-    fn marker_is_written_only_through_the_exclusive_handle() {
-        let root = temp_root("marker-once");
-        let marker = root.join("f1k.qx-fixture");
-        std::fs::write(&marker, b"swapped in").unwrap();
-        let mut ours = false;
-        assert!(write_marker(&marker, &mut ours).is_err());
-        assert!(!ours);
-        assert_eq!(std::fs::read(&marker).unwrap(), b"swapped in");
-
-        let fresh = root.join("f10k.qx-fixture");
-        write_marker(&fresh, &mut ours).unwrap();
-        assert!(ours);
-        assert_eq!(
-            std::fs::read(&fresh).unwrap(),
-            b"created by cargo xtask fixtures\n"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
+        names
     }
 
     /// A folder this tool completed (marker + expected count) is reused; one that was changed
@@ -1109,8 +1107,7 @@ mod tests {
             if count > 1_000 {
                 continue;
             }
-            make_fixture(&root.join(name), count, entries).unwrap();
-            std::fs::write(fixture_marker(&root, name), b"x").unwrap();
+            publish_fixture(&root, name, count, entries, "test").unwrap();
         }
         std::fs::write(root.join("f1k").join("extra.txt"), b"user").unwrap();
         let err = ensure_fixtures(&root).unwrap_err().to_string();

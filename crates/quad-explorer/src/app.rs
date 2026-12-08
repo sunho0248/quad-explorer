@@ -4282,7 +4282,8 @@ mod tests {
 
     /// A folder opened through a link is classified by where the opened handle really points:
     /// the local-volume check sees the junction's TARGET (here faked as remote by the hook), and
-    /// then .exe/.ico rows take the type-icon path. A plain local folder keeps per-file icons.
+    /// then .exe/.ico rows take the type-icon path. A plain local folder keeps per-file icons; a
+    /// local trailing-dot folder (`reports.`, next to `reports`) takes the type-icon path too.
     #[test]
     fn folder_behind_link_to_non_local_target_uses_type_icons() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4306,6 +4307,14 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
+        // `reports.` only exists verbatim; without `\\?\` the shell would read its sibling.
+        let dotted = PathBuf::from(format!(r"\\?\{}", root.0.join("reports.").display()));
+        for d in [&dotted, &root.0.join("reports")] {
+            std::fs::create_dir(d).unwrap();
+            for f in ["a.exe", "b.ico"] {
+                std::fs::write(d.join(f), b"x").unwrap();
+            }
+        }
 
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_hook = seen.clone();
@@ -4325,8 +4334,8 @@ mod tests {
         let wide = |p: &PathBuf| WidePath::from_os_str(p.as_os_str()).unwrap();
         let main_win = create_main_window(
             StartupConfig {
-                layout: LayoutMode::TwoSideBySide,
-                paths: vec![wide(&link), wide(&local)],
+                layout: LayoutMode::Three,
+                paths: vec![wide(&link), wide(&local), wide(&dotted)],
                 slow_net_ms: 2_000,
                 io_hooks: hooks,
             },
@@ -4336,7 +4345,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || {
             APP.with_borrow(|s| {
                 s.as_ref().is_some_and(|a| {
-                    a.panes[..2]
+                    a.panes[..3]
                         .iter()
                         .all(|p| !p.loading && p.view().len() == 2)
                 })
@@ -4349,13 +4358,16 @@ mod tests {
         APP.with_borrow(|s| {
             let app = s.as_ref().unwrap();
             let mut buf = Vec::new();
-            for (pane, want_local) in [(&app.panes[0], false), (&app.panes[1], true)] {
-                let tab = pane.active_tab();
-                assert_eq!(tab.listing.local_dir.is_some(), want_local);
+            // (pane, verified local, per-file icon): the trailing-dot folder is local, but its
+            // lookup path cannot drop `\\?\` without naming `reports`, so it uses the type icon.
+            for (i, want_local, want_file) in [(0, false, false), (1, true, true), (2, true, false)]
+            {
+                let tab = app.panes[i].active_tab();
+                assert_eq!(tab.listing.local_dir.is_some(), want_local, "pane {i}");
                 for f in ["a.exe", "b.ico"] {
                     let name: Vec<u16> = f.encode_utf16().collect();
                     let path = crate::list_pane::per_file_icon_path(tab, &name, 0x20, &mut buf);
-                    assert_eq!(path.is_some(), want_local, "{f} local={want_local}");
+                    assert_eq!(path.is_some(), want_file, "pane {i} {f}");
                 }
             }
         });

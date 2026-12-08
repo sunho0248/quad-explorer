@@ -1299,7 +1299,7 @@ fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHa
     open_directory_for_watch(&ext_cstr)
 }
 
-/// The opened folder's final path (links resolved) in plain `X:` form when it is verified to be
+/// The opened folder's final path (links resolved, `\\?\X:\...` form) when it is verified to be
 /// on a local volume; `None` if remote, unknown, or the check failed.
 fn verified_local_dir(dir: &WinHandle, hooks: &TestHooks) -> Option<Vec<u16>> {
     let final_path = final_path_of(dir).ok()?;
@@ -1313,8 +1313,7 @@ fn verified_local_dir(dir: &WinHandle, hooks: &TestHooks) -> Option<Vec<u16>> {
         let _ = hooks;
         crate::path::final_path_is_local(&final_path)
     };
-    (local == Some(true)).then_some(())?;
-    crate::path::plain_drive_path(&final_path)
+    (local == Some(true)).then_some(final_path)
 }
 
 fn open_dir_with_hooks(
