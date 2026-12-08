@@ -150,6 +150,10 @@ pub struct Pane {
     pub window: OwnedWindow,
     pub tabs: PaneTabs,
     pub generation: u64,
+    pub delta_seq: u64,
+    pub delta_in_flight: bool,
+    #[cfg(test)]
+    pub dropped_stale_deltas: usize,
     pub loading: bool,
     pub refresh_in_background: bool,
     pub pending_watch_names: Vec<Vec<u16>>,
@@ -251,6 +255,10 @@ impl Pane {
             window,
             tabs: PaneTabs::new(first_tab),
             generation: 0,
+            delta_seq: 0,
+            delta_in_flight: false,
+            #[cfg(test)]
+            dropped_stale_deltas: 0,
             loading: false,
             refresh_in_background: false,
             pending_watch_names: Vec::new(),
@@ -322,12 +330,22 @@ impl Pane {
     pub fn hide_resources(&mut self) {
         self.cancel_load();
         self.watch = None;
+        self.delta_in_flight = false;
+        self.delta_seq = self.delta_seq.wrapping_add(1);
         self.pending_watch_names.clear();
         self.pending_watch_full_refresh = false;
         self.back_buffer = None;
         self.visible = false;
         self.last_painted_scroll_y = None;
         self.full_repaint = true;
+    }
+
+    /// Marks a new serialized delta-stat job as in flight for the current generation and returns
+    /// its monotonic `delta_seq` token.
+    pub fn begin_delta(&mut self) -> u64 {
+        self.delta_seq = self.delta_seq.wrapping_add(1);
+        self.delta_in_flight = true;
+        self.delta_seq
     }
 
     /// Attaches a pre-enumeration `Watch` handle if it matches the current generation and visibility.
@@ -381,6 +399,8 @@ impl Pane {
     pub fn begin_navigate(&mut self, path: WidePath, record_history: bool) -> u64 {
         self.cancel_load();
         self.watch = None;
+        self.delta_in_flight = false;
+        self.delta_seq = self.delta_seq.wrapping_add(1);
         self.pending_watch_names.clear();
         self.pending_watch_full_refresh = false;
         self.type_to_find.clear();
@@ -410,6 +430,8 @@ impl Pane {
     pub fn begin_background_refresh(&mut self) -> u64 {
         self.cancel_load();
         self.watch = None;
+        self.delta_in_flight = false;
+        self.delta_seq = self.delta_seq.wrapping_add(1);
         self.pending_watch_names.clear();
         self.pending_watch_full_refresh = false;
         self.generation = self.generation.wrapping_add(1);
@@ -522,26 +544,36 @@ impl Pane {
         Some(self.scroll_sync(theme))
     }
 
-    /// Applies a watcher-driven delta stat batch if `generation` matches.
+    /// Applies a watcher-driven delta stat batch if both `generation` and `delta_seq` match the
+    /// currently in-flight serialized delta job.
+    ///
+    /// Returns `(accepted, Option<ScrollSync>)` so the caller can dispatch any buffered follow-up
+    /// watch changes once the in-flight delta finishes, even if the batch made no visible row diff.
     pub fn apply_delta(
         &mut self,
         generation: u64,
+        delta_seq: u64,
         updates: &[DeltaUpdate],
         theme: &Theme,
-    ) -> Option<ScrollSync> {
-        if generation != self.generation {
-            return None;
+    ) -> (bool, Option<ScrollSync>) {
+        if generation != self.generation || delta_seq != self.delta_seq {
+            #[cfg(test)]
+            {
+                self.dropped_stale_deltas += 1;
+            }
+            return (false, None);
         }
+        self.delta_in_flight = false;
         let tab = self.tabs.active_tab_mut();
         if !tab.listing.apply_delta(updates) {
-            return None;
+            return (true, None);
         }
         tab.view = View::identity(tab.listing.len());
         remap_selection(tab);
         let max_y = self.max_scroll_y(theme);
         self.tabs.active_tab_mut().scroll_y = self.tabs.active_tab().scroll_y.clamp(0, max_y);
         self.full_repaint = true;
-        Some(self.scroll_sync(theme))
+        (true, Some(self.scroll_sync(theme)))
     }
 
     /// Applies a load error if `generation` matches.

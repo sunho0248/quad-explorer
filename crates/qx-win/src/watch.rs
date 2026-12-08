@@ -274,6 +274,8 @@ impl Drop for WatchSlot {
 pub struct WatchPort {
     iocp: Arc<IocpHandle>,
     slots: HashMap<usize, WatchSlot>,
+    #[cfg(test)]
+    last_batch_events: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // SAFETY: `WatchPort` has exclusive ownership of its IOCP and every heap-pinned `Box<WatchSlotInner>`;
@@ -287,7 +289,16 @@ impl WatchPort {
         Ok(Self {
             iocp: Arc::new(IocpHandle::new()?),
             slots: HashMap::new(),
+            #[cfg(test)]
+            last_batch_events: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_batch_events_counter(
+        &self,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.last_batch_events)
     }
 
     /// Returns a weak, thread-safe waker for this port.
@@ -343,13 +354,14 @@ impl WatchPort {
     }
 
     /// Dequeues completion packets from the IOCP (blocking at most `timeout_ms`; use `u32::MAX` for
-    /// `INFINITE`), consuming each packet once, updating/freeing/re-arming slots safely, and
-    /// invoking `on_event` for each logical outcome.
+    /// `INFINITE`), accounting for EVERY dequeued packet in the batch BEFORE invoking `on_event`
+    /// so a panicking callback can never leave already-dequeued slots stuck in `read_pending = true`
+    /// and hang `WatchPort::drop`.
     pub fn poll_completions(
         &mut self,
         timeout_ms: u32,
         mut on_event: impl FnMut(WatchPortEvent),
-    ) -> Result<(), WinError> {
+    ) -> Result<usize, WinError> {
         let mut entries = [OVERLAPPED_ENTRY::default(); 32];
         let mut removed = 0u32;
         // SAFETY: `self.iocp.handle` is valid; `entries` and `removed` are valid stack outputs.
@@ -365,12 +377,16 @@ impl WatchPort {
         if let Err(err) = res {
             let code = WinError::from_windows(&err);
             if code.code() == WAIT_TIMEOUT.0 {
-                return Ok(());
+                return Ok(0);
             }
             return Err(code);
         }
 
         let count = (removed as usize).min(entries.len());
+        let mut events: Vec<WatchPortEvent> = Vec::with_capacity(count);
+
+        // Phase 1: Account for EVERY dequeued packet in this batch (clearing `read_pending`,
+        // freeing closing/errored slots, and re-arming active slots) BEFORE any user callback runs.
         for entry in &entries[..count] {
             let key = entry.lpCompletionKey;
             if key == WAKE_COMPLETION_KEY {
@@ -396,7 +412,7 @@ impl WatchPort {
             if slot.closing {
                 // Final completion packet dequeued for closing slot: drop immediately, never re-arm.
                 self.slots.remove(&key);
-                on_event(WatchPortEvent::Closed { id: key });
+                events.push(WatchPortEvent::Closed { id: key });
                 continue;
             }
 
@@ -404,7 +420,7 @@ impl WatchPort {
                 WatchPortEvent::Overflow { id: key }
             } else if status != STATUS_SUCCESS {
                 self.slots.remove(&key);
-                on_event(WatchPortEvent::Error {
+                events.push(WatchPortEvent::Error {
                     id: key,
                     status: status as u32,
                 });
@@ -416,22 +432,30 @@ impl WatchPort {
                 WatchPortEvent::Changes { id: key, names }
             };
 
-            // Re-arm immediately before emitting the event so `slot` never sits un-armed if
-            // `on_event` panics or closes the slot.
             if let Err(err) = slot.arm_read() {
                 self.slots.remove(&key);
-                on_event(event);
-                on_event(WatchPortEvent::Error {
+                events.push(event);
+                events.push(WatchPortEvent::Error {
                     id: key,
                     status: err.code(),
                 });
                 continue;
             }
 
-            on_event(event);
+            events.push(event);
         }
 
-        Ok(())
+        // Phase 2: Deliver all logical events; even if a callback panics on the first event, every
+        // other slot from this batch is already accounted for and cleanly cancellable in `Drop`.
+        let delivered = events.len();
+        #[cfg(test)]
+        self.last_batch_events
+            .store(delivered, std::sync::atomic::Ordering::Release);
+        for ev in events {
+            on_event(ev);
+        }
+
+        Ok(delivered)
     }
 }
 

@@ -101,10 +101,18 @@ impl WidePath {
             .map_err(|e| Error::io("encode_path", self.to_lossy_utf8(), e.code()))
     }
 
-    /// Returns `true` if stripping the `\\?\` verbatim prefix would lose semantics when passed
-    /// back through Win32 path normalization (`GetFullPathNameW`), e.g. any component with a
-    /// trailing space or dot, an empty/`.`/`..` component, or a reserved DOS device name.
+    /// Returns `true` if stripping the `\\?\` verbatim prefix would lose semantics or change the
+    /// resolved path when passed back through Win32 path normalization (`GetFullPathNameW`):
+    /// - Any extended form other than drive-letter (`\\?\C:\...`) or UNC (`\\?\UNC\...`), such as
+    ///   volume GUID paths (`\\?\Volume{GUID}\...`).
+    /// - Any path component with a trailing space or dot, an empty/`.`/`..` component, or a
+    ///   reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `COM¹`–`COM³`,
+    ///   `LPT1`–`LPT9`, `LPT¹`–`LPT³`).
     pub fn needs_verbatim_prefix(&self) -> bool {
+        if !self.extended.starts_with(&EXT_UNC_PREFIX) && !is_drive_letter_extended(&self.extended)
+        {
+            return true;
+        }
         let root_len = root_prefix_len(&self.extended);
         let body = &self.extended[root_len..];
         let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
@@ -126,7 +134,7 @@ impl WidePath {
 
     /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`),
     /// preserving the `\\?\` verbatim prefix whenever the path cannot safely round-trip in normal
-    /// form (such as folders with trailing spaces or dots).
+    /// form (such as volume GUID paths, folders with trailing spaces/dots, or DOS device names).
     pub fn display_utf16(&self) -> Vec<u16> {
         if self.needs_verbatim_prefix() {
             return self.extended.clone();
@@ -137,7 +145,9 @@ impl WidePath {
             out.push(BACKSLASH);
             out.extend_from_slice(rest);
             out
-        } else if let Some(rest) = self.extended.strip_prefix(&EXT_PREFIX) {
+        } else if is_drive_letter_extended(&self.extended)
+            && let Some(rest) = self.extended.strip_prefix(&EXT_PREFIX)
+        {
             rest.to_vec()
         } else {
             self.extended.clone()
@@ -297,25 +307,62 @@ impl WidePath {
     }
 }
 
-/// Returns `true` if `comp` is a Win32 reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1`..`COM9`, `LPT1`..`LPT9`), optionally followed by `.ext`.
-fn is_dos_device_name(comp: &[u16]) -> bool {
-    let stem = comp.split(|&c| c == b'.' as u16).next().unwrap_or(comp);
-    if !(3..=4).contains(&stem.len()) {
+/// Returns `true` if `ext` is an extended drive-letter path (`\\?\X:` or `\\?\X:\...`).
+fn is_drive_letter_extended(ext: &[u16]) -> bool {
+    if !ext.starts_with(&EXT_PREFIX) || ext.len() < EXT_PREFIX.len() + 2 {
         return false;
     }
-    let mut upper = [0u8; 4];
-    for (i, &c) in stem.iter().enumerate() {
-        if c > 0x7F {
-            return false;
-        }
-        upper[i] = (c as u8).to_ascii_uppercase();
+    let drive = ext[EXT_PREFIX.len()];
+    let is_ascii_alpha = (b'A' as u16..=b'Z' as u16).contains(&drive)
+        || (b'a' as u16..=b'z' as u16).contains(&drive);
+    is_ascii_alpha
+        && ext[EXT_PREFIX.len() + 1] == COLON
+        && (ext.len() == EXT_PREFIX.len() + 2 || ext[EXT_PREFIX.len() + 2] == BACKSLASH)
+}
+
+#[inline]
+fn ascii_upper_u16(c: u16) -> u8 {
+    if c <= 0x7F {
+        (c as u8).to_ascii_uppercase()
+    } else {
+        0
     }
-    let s = &upper[..stem.len()];
-    matches!(s, b"CON" | b"PRN" | b"AUX" | b"NUL")
-        || (s.len() == 4
-            && (s.starts_with(b"COM") || s.starts_with(b"LPT"))
-            && (b'1'..=b'9').contains(&s[3]))
+}
+
+/// Returns `true` if `comp` is a Win32 reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `COM¹`–`COM³`, `LPT1`–`LPT9`, `LPT¹`–`LPT³`), optionally followed by `.ext`.
+fn is_dos_device_name(comp: &[u16]) -> bool {
+    let raw_stem = comp.split(|&c| c == b'.' as u16).next().unwrap_or(comp);
+    let end = raw_stem
+        .iter()
+        .rposition(|&c| c != b' ' as u16)
+        .map_or(0, |p| p + 1);
+    let stem = &raw_stem[..end];
+    match stem.len() {
+        3 => matches!(
+            [
+                ascii_upper_u16(stem[0]),
+                ascii_upper_u16(stem[1]),
+                ascii_upper_u16(stem[2]),
+            ],
+            [b'C', b'O', b'N'] | [b'P', b'R', b'N'] | [b'A', b'U', b'X'] | [b'N', b'U', b'L']
+        ),
+        4 => {
+            let is_port = matches!(
+                [
+                    ascii_upper_u16(stem[0]),
+                    ascii_upper_u16(stem[1]),
+                    ascii_upper_u16(stem[2]),
+                ],
+                [b'C', b'O', b'M'] | [b'L', b'P', b'T']
+            );
+            let last = stem[3];
+            let is_digit = (b'1' as u16..=b'9' as u16).contains(&last)
+                || matches!(last, 0x00B9 | 0x00B2 | 0x00B3);
+            is_port && is_digit
+        }
+        _ => false,
+    }
 }
 
 fn to_extended(full: &[u16]) -> Vec<u16> {
@@ -335,7 +382,8 @@ fn to_extended(full: &[u16]) -> Vec<u16> {
     out
 }
 
-/// Computes the length of the non-removable root prefix (`\\?\C:\` or `\\?\UNC\server\share\`).
+/// Computes the length of the non-removable root prefix (`\\?\C:\`, `\\?\UNC\server\share\`, or
+/// `\\?\Volume{GUID}\`).
 fn root_prefix_len(ext: &[u16]) -> usize {
     if let Some(rest) = ext.strip_prefix(&EXT_UNC_PREFIX) {
         // Need `server\share` (or `server\share\`).
@@ -349,14 +397,17 @@ fn root_prefix_len(ext: &[u16]) -> usize {
             }
         }
         ext.len()
-    } else if ext.starts_with(&EXT_PREFIX)
-        && ext.len() >= EXT_PREFIX.len() + 2
-        && ext[EXT_PREFIX.len() + 1] == COLON
-    {
+    } else if is_drive_letter_extended(ext) {
         if ext.get(EXT_PREFIX.len() + 2) == Some(&BACKSLASH) {
             EXT_PREFIX.len() + 3
         } else {
             EXT_PREFIX.len() + 2
+        }
+    } else if let Some(rest) = ext.strip_prefix(&EXT_PREFIX) {
+        // Volume GUID or device root: `\\?\Volume{...}\...`
+        match rest.iter().position(|&c| c == BACKSLASH) {
+            Some(pos) => EXT_PREFIX.len() + pos + 1,
+            None => ext.len(),
         }
     } else {
         ext.len()
@@ -462,6 +513,40 @@ mod tests {
         assert_eq!(displayed, space_raw);
         let round_tripped = WidePath::from_utf16(&displayed).unwrap();
         assert_eq!(round_tripped, space_path);
+
+        // Volume GUID path must keep `\\?\` so it never resolves relative to CWD on resubmit.
+        let vol_str = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\docs";
+        let vol_path = WidePath::from_str_path(vol_str).unwrap();
+        assert!(vol_path.needs_verbatim_prefix());
+        assert_eq!(vol_path.to_lossy_utf8(), vol_str);
+        assert_eq!(
+            WidePath::from_utf16(&vol_path.display_utf16()).unwrap(),
+            vol_path
+        );
+        assert_eq!(
+            vol_path.parent().unwrap().to_lossy_utf8(),
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\"
+        );
+        assert!(vol_path.parent().unwrap().parent().is_none());
+
+        // Superscript reserved device names (COM¹-COM³, LPT¹-LPT³) must keep `\\?\`.
+        for dev in [
+            "COM\u{00B9}",
+            "COM\u{00B2}",
+            "COM\u{00B3}",
+            "LPT\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
+        ] {
+            let s = format!("\\\\?\\C:\\tmp\\{dev}");
+            let dp = WidePath::from_str_path(&s).unwrap();
+            assert!(
+                dp.needs_verbatim_prefix(),
+                "expected verbatim prefix for {dev}"
+            );
+            assert_eq!(dp.to_lossy_utf8(), s);
+            assert_eq!(WidePath::from_utf16(&dp.display_utf16()).unwrap(), dp);
+        }
     }
 
     #[test]

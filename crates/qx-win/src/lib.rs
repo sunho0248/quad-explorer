@@ -384,6 +384,75 @@ mod tests {
         assert_eq!(after, before);
     }
 
+    /// Fix 2 (round 2): When two watched slots complete in ONE `GetQueuedCompletionStatusEx` batch
+    /// and the callback panics on the first event, `WatchPort` must have already accounted for the
+    /// second slot so `WatchPort::drop` finishes cleanly during unwinding without hanging.
+    #[test]
+    fn watch_port_callback_panic_with_two_ready_slots_drops_cleanly() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let _guard = COUNTER_LOCK.lock().unwrap();
+        let before = LiveCounters::snapshot();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_a =
+            std::env::temp_dir().join(format!("qx-wp-panic-a-{}-{nanos}", std::process::id()));
+        let dir_b =
+            std::env::temp_dir().join(format!("qx-wp-panic-b-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        let ext_a = WideCString::new(&format!("\\\\?\\{}", dir_a.display())).unwrap();
+        let ext_b = WideCString::new(&format!("\\\\?\\{}", dir_b.display())).unwrap();
+
+        let batch_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batch_seen_c = std::sync::Arc::clone(&batch_seen);
+        let t0 = Instant::now();
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut port = watch::WatchPort::new().unwrap();
+            let batch_counter = port.last_batch_events_counter();
+            port.add_watch(1, fs::open_directory_for_watch(&ext_a).unwrap())
+                .unwrap();
+            port.add_watch(2, fs::open_directory_for_watch(&ext_b).unwrap())
+                .unwrap();
+
+            // Trigger synchronous NTFS changes in BOTH watched directories before polling so both
+            // completion packets sit in the IOCP queue and dequeue in a single batch.
+            let _ = std::fs::File::create_new(dir_a.join("a.txt")).unwrap();
+            let _ = std::fs::File::create_new(dir_b.join("b.txt")).unwrap();
+
+            // `poll_completions` accounts for BOTH slots before invoking the callback; panicking
+            // on the first event unwinds `port` and must complete `WatchPort::drop` without hanging.
+            let _ = port.poll_completions(2000, |_ev| {
+                batch_seen_c.store(
+                    batch_counter.load(std::sync::atomic::Ordering::Acquire),
+                    std::sync::atomic::Ordering::Release,
+                );
+                panic!("simulated callback panic on first packet of multi-slot batch");
+            });
+        }));
+        let elapsed = t0.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        assert!(panic_res.is_err(), "expected callback panic to unwind");
+        assert_eq!(
+            batch_seen.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "test must dequeue both slots in a single batch before panicking on the first"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "WatchPort::drop hung after callback panic: {elapsed:?}"
+        );
+        let after = LiveCounters::snapshot();
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn stat_entry_with_name_returns_exact_on_disk_casing() {
         use std::time::{SystemTime, UNIX_EPOCH};

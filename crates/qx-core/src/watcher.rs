@@ -105,6 +105,9 @@ enum WatchCmd {
         pane_id: usize,
         generation: u64,
         dir_handle: WinHandle,
+        /// Checked on the watcher thread BEFORE arming so a `Close(id)` arriving before `Attach`
+        /// (after `Watch` dropped) can never leave an ownerless watch armed until shutdown.
+        cancelled: Option<Arc<AtomicBool>>,
         ack: Option<AttachAck>,
     },
     Close(usize),
@@ -179,6 +182,7 @@ impl WatchRegistrar {
                 pane_id,
                 generation,
                 dir_handle,
+                cancelled: None,
                 ack: Some(ack),
             })
             .is_err()
@@ -309,6 +313,8 @@ pub struct Watcher {
     opener: Mutex<Option<(Arc<OpenerState>, OwnedThread<()>)>>,
     #[cfg(any(test, feature = "test-hooks"))]
     open_hook: Option<WatchOpenHook>,
+    #[cfg(test)]
+    before_attach_send: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Watcher {
@@ -317,6 +323,8 @@ impl Watcher {
         Self::build(
             Arc::new(notify_ui),
             #[cfg(any(test, feature = "test-hooks"))]
+            None,
+            #[cfg(test)]
             None,
         )
     }
@@ -327,12 +335,18 @@ impl Watcher {
         notify_ui: impl Fn() + Send + Sync + 'static,
         open_hook: WatchOpenHook,
     ) -> Result<Self, Error> {
-        Self::build(Arc::new(notify_ui), Some(open_hook))
+        Self::build(
+            Arc::new(notify_ui),
+            Some(open_hook),
+            #[cfg(test)]
+            None,
+        )
     }
 
     fn build(
         notify_ui: Arc<dyn Fn() + Send + Sync>,
         #[cfg(any(test, feature = "test-hooks"))] open_hook: Option<WatchOpenHook>,
+        #[cfg(test)] before_attach_send: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, Error> {
         let port = WatchPort::new().map_err(|e| Error::io("create_iocp", "watcher", e.code()))?;
         let waker = port.waker();
@@ -366,6 +380,8 @@ impl Watcher {
             opener: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             open_hook,
+            #[cfg(test)]
+            before_attach_send,
         })
     }
 
@@ -427,6 +443,8 @@ impl Watcher {
         let waker = self.waker.clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let open_hook = self.open_hook.clone();
+        #[cfg(test)]
+        let before_attach_send = self.before_attach_send.clone();
 
         match OwnedThread::spawn("qx-watch-open", move || {
             opener_loop(
@@ -435,6 +453,8 @@ impl Watcher {
                 &waker,
                 #[cfg(any(test, feature = "test-hooks"))]
                 open_hook.as_ref(),
+                #[cfg(test)]
+                before_attach_send.as_ref(),
             );
             let (lock, cvar) = &state_w.done;
             let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,6 +567,7 @@ fn opener_loop(
     cmd_tx: &mpsc::Sender<WatchCmd>,
     waker: &WatchWaker,
     #[cfg(any(test, feature = "test-hooks"))] open_hook: Option<&WatchOpenHook>,
+    #[cfg(test)] before_attach_send: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) {
     let self_thread = WinHandle::open_current_thread().ok().map(Arc::new);
     loop {
@@ -594,12 +615,18 @@ fn opener_loop(
             continue;
         }
 
+        #[cfg(test)]
+        if let Some(hook) = before_attach_send {
+            hook();
+        }
+
         if let Ok(dir_handle) = open_res {
             let _ = cmd_tx.send(WatchCmd::Attach {
                 id: req.id,
                 pane_id: req.pane_id,
                 generation: req.generation,
                 dir_handle,
+                cancelled: Some(req.cancelled),
                 ack: None,
             });
             waker.wake();
@@ -625,9 +652,14 @@ fn watcher_loop(
                     pane_id,
                     generation,
                     dir_handle,
+                    cancelled,
                     ack,
                 } => {
-                    if shutting_down {
+                    if shutting_down
+                        || cancelled
+                            .as_ref()
+                            .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
                         if let Some(a) = ack {
                             a.resolve(false);
                         }
@@ -918,6 +950,107 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 4 (round 2): Forces `Watch::drop` (sending `Close(id)`) to arrive and be processed by
+    /// `qx-watcher` strictly AFTER `opener_loop` passed its pre-send cancel check and BEFORE
+    /// `Attach` is sent, proving `Attach` checks `cancelled` on the watcher thread and never arms
+    /// an ownerless watch slot (zero sleeps).
+    #[test]
+    fn close_arriving_before_attach_never_arms_ownerless_watch() {
+        let _lock = lock_counters();
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::create("qx-close-before-attach");
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let ext = path.extended_cstr().unwrap();
+
+        let arrived1 = Arc::new(Barrier::new(2));
+        let resume1 = Arc::new(Barrier::new(2));
+        let arrived2 = Arc::new(Barrier::new(2));
+        let arrived1_h = Arc::clone(&arrived1);
+        let resume1_h = Arc::clone(&resume1);
+        let arrived2_h = Arc::clone(&arrived2);
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count_h = Arc::clone(&call_count);
+
+        {
+            let watcher = Watcher::build(
+                Arc::new(|| {}),
+                None,
+                Some(Arc::new(move || {
+                    match call_count_h.fetch_add(1, Ordering::AcqRel) {
+                        0 => {
+                            arrived1_h.wait();
+                            resume1_h.wait();
+                        }
+                        1 => {
+                            arrived2_h.wait();
+                        }
+                        _ => {}
+                    }
+                })),
+            )
+            .unwrap();
+
+            // 1. Start async open; pause opener AFTER `req.cancelled` check and BEFORE `Attach` send.
+            let w = watcher.watch(1, 1, path.clone());
+            arrived1.wait();
+
+            // 2. Drop `Watch` now: sets `cancelled = true` and sends `WatchCmd::Close(1)` FIRST!
+            drop(w);
+
+            // 3. Flush `qx-watcher` deterministically (no sleep!) via a synchronous registrar attach
+            //    + drop so `Close(1)` is guaranteed processed BEFORE `Attach(1)` is even sent.
+            {
+                let probe_h = open_directory_for_watch(&ext).unwrap();
+                let probe = watcher
+                    .registrar()
+                    .attach_opened_handle(99, 1, probe_h)
+                    .unwrap();
+                drop(probe);
+            }
+
+            // 4. Release opener so the late `Attach(1)` is sent AFTER `Close(1)` already ran,
+            //    then enqueue a second watch and wait for `opener_loop` (single-threaded FIFO) to
+            //    reach its hook — proving `Attach(1)` has already been sent on `cmd_tx`!
+            resume1.wait();
+            let w2 = watcher.watch(2, 1, path.clone());
+            arrived2.wait();
+
+            // 5. Drop `w2` and flush `qx-watcher` synchronously via registrar probes so `Attach(1)`
+            //    is guaranteed processed while `watcher` is still alive. Only `probe3` may remain
+            //    armed (`watch_slots == before + 1`).
+            drop(w2);
+            {
+                let probe_h = open_directory_for_watch(&ext).unwrap();
+                let probe = watcher
+                    .registrar()
+                    .attach_opened_handle(99, 2, probe_h)
+                    .unwrap();
+                drop(probe);
+            }
+            let probe_h3 = open_directory_for_watch(&ext).unwrap();
+            let probe3 = watcher
+                .registrar()
+                .attach_opened_handle(99, 3, probe_h3)
+                .unwrap();
+            #[cfg(debug_assertions)]
+            {
+                let mid = qx_win::LiveCounters::snapshot();
+                assert_eq!(
+                    mid.watch_slots,
+                    before.watch_slots + 1,
+                    "late Attach after Close armed an ownerless watch slot! mid={mid:?}, before={before:?}"
+                );
+            }
+            drop(probe3);
         }
 
         let after = qx_win::LiveCounters::snapshot();

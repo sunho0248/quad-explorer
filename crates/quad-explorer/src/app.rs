@@ -1068,9 +1068,10 @@ fn drain_io_events() {
                                     }
                                     PendingWatchReconcile::Delta(names) => {
                                         let path = app.panes[idx].path().clone();
+                                        let seq = app.panes[idx].begin_delta();
                                         let _tok = app
                                             .io_pool
-                                            .submit_delta(pane_id, generation, path, names);
+                                            .submit_delta(pane_id, generation, seq, path, names);
                                     }
                                 }
                             }
@@ -1080,12 +1081,34 @@ fn drain_io_events() {
                 LoadEvent::Delta {
                     pane_id,
                     generation,
+                    delta_seq,
                     updates,
                 } => {
-                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
-                        && let Some(s) = p.apply_delta(generation, &updates, &app.theme)
-                    {
-                        syncs.push(s);
+                    if let Some(idx) = app.panes.iter().position(|p| p.id == pane_id) {
+                        let (accepted, sync) =
+                            app.panes[idx].apply_delta(generation, delta_seq, &updates, &app.theme);
+                        if let Some(s) = sync {
+                            syncs.push(s);
+                        }
+                        if accepted
+                            && !app.panes[idx].loading
+                            && let Some(reconcile) = app.panes[idx].take_pending_watch_reconcile()
+                        {
+                            match reconcile {
+                                PendingWatchReconcile::FullRefresh => {
+                                    if let Some(u) = app.start_pane_background_refresh(idx) {
+                                        ui_syncs.push(u);
+                                    }
+                                }
+                                PendingWatchReconcile::Delta(names) => {
+                                    let path = app.panes[idx].path().clone();
+                                    let next_seq = app.panes[idx].begin_delta();
+                                    let _tok = app
+                                        .io_pool
+                                        .submit_delta(pane_id, generation, next_seq, path, names);
+                                }
+                            }
+                        }
                     }
                 }
                 LoadEvent::Error {
@@ -1139,14 +1162,18 @@ fn drain_watch_events() {
                         .iter()
                         .position(|p| p.id == pane_id && p.visible && p.generation == generation)
                     {
-                        if app.panes[idx].loading {
-                            // Baseline enumeration for this generation is still running; buffer
-                            // these changed names so `Complete` reconciles them instead of
-                            // overwriting an earlier delta with stale rows.
+                        if app.panes[idx].loading || app.panes[idx].delta_in_flight {
+                            // Baseline enumeration or an earlier delta batch for this generation is
+                            // still running; buffer and coalesce changed names so only one delta
+                            // batch runs at a time per pane and newer deletions cannot be
+                            // overwritten by an older batch.
                             app.panes[idx].buffer_watch_names(names);
                         } else {
                             let path = app.panes[idx].path().clone();
-                            let _tok = app.io_pool.submit_delta(pane_id, generation, path, names);
+                            let seq = app.panes[idx].begin_delta();
+                            let _tok = app
+                                .io_pool
+                                .submit_delta(pane_id, generation, seq, path, names);
                         }
                     }
                 }
@@ -3020,11 +3047,278 @@ mod tests {
                 })
             }));
 
+            // Fix 5 (round 2): superscript DOS device name (`COM¹`, U+00B9) must keep `\\?\` and
+            // round-trip back to the exact `COM¹` directory instead of resolving to a serial port.
+            let com1_ext_str = format!("\\\\?\\{}\\COM\u{00B9}", root.0.display());
+            std::fs::create_dir(&com1_ext_str).unwrap();
+            let _ = std::fs::File::create_new(format!("{com1_ext_str}\\from_com1.txt")).unwrap();
+            let com1_path = WidePath::from_str_path(&com1_ext_str).unwrap();
+            navigate_pane(0, com1_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_com1.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &com1_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+            let shown_com1_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_com1_str = String::from_utf16_lossy(&shown_com1_utf16);
+            assert!(
+                shown_com1_str.starts_with("\\\\?\\") && shown_com1_str.ends_with("COM\u{00B9}"),
+                "address bar must keep verbatim prefix for COM¹ folder, got '{shown_com1_str}'"
+            );
+            submit_address_bar_for_pane_id(pane0_id, &shown_com1_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_com1.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &com1_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+
+            // Fix 5 (round 2): Volume GUID path (`\\?\Volume{GUID}\docs`) must keep `\\?\` in the
+            // address bar and round-trip back to the exact same verbatim `WidePath` (NOT relative
+            // to the current working directory).
+            let vol_str = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\docs";
+            let vol_path = WidePath::from_str_path(vol_str).unwrap();
+            navigate_pane(0, vol_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &vol_path
+                })
+            }));
+            let shown_vol_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_vol_str = String::from_utf16_lossy(&shown_vol_utf16);
+            assert_eq!(
+                shown_vol_str, vol_str,
+                "address bar must preserve `\\\\?\\` on volume GUID paths"
+            );
+            submit_address_bar_for_pane_id(pane0_id, &shown_vol_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &vol_path
+                })
+            }));
+
             shutdown_main_window(main_win);
+            let _ = std::fs::remove_dir_all(&com1_ext_str);
         }
 
         // Clean up trailing-space folder via extended path before TempDir drops.
         let _ = std::fs::remove_dir_all(&space_ext_str);
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 3 (round 2): Deterministic zero-sleep test verifying BOTH:
+    /// 1. Watcher delta serialization: while Delta #1 is paused right AFTER statting `victim.txt`
+    ///    as present (`Some`), deleting `victim.txt` buffers in `pending_watch_names` while
+    ///    `delta_in_flight == true`, then runs serialized Delta #2 after Delta #1 so `victim.txt`
+    ///    ends deleted.
+    /// 2. Out-of-order `delta_seq` rejection: when an older `DeltaStat` job (`seq_old`, carrying
+    ///    `Some(stat)` for `victim2.txt`) is paused on worker 0 while a newer deletion (`seq_new`,
+    ///    carrying `None`) completes FIRST on the burst worker and deletes `victim2.txt`, releasing
+    ///    `seq_old` afterwards MUST drop the stale delta and keep `victim2.txt` deleted!
+    #[test]
+    fn older_delta_cannot_restore_deleted_row() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-delta-order", 0);
+        let victim1 = dir.0.join("victim1.txt");
+        let victim2 = dir.0.join("victim2.txt");
+        let keep = dir.0.join("keep.txt");
+        std::fs::write(&victim1, b"v1").unwrap();
+        std::fs::write(&victim2, b"v2").unwrap();
+        std::fs::write(&keep, b"ok").unwrap();
+        let dir_path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        let d1_seq_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let d1_seq_target_h = Arc::clone(&d1_seq_target);
+        let d1_entered = Arc::new(Barrier::new(2));
+        let d1_release = Arc::new(Barrier::new(2));
+        let d1_entered_h = Arc::clone(&d1_entered);
+        let d1_release_h = Arc::clone(&d1_release);
+
+        let old_seq_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let old_seq_target_h = Arc::clone(&old_seq_target);
+        let d_old_entered = Arc::new(Barrier::new(2));
+        let d_old_release = Arc::new(Barrier::new(2));
+        let d_old_entered_h = Arc::clone(&d_old_entered);
+        let d_old_release_h = Arc::clone(&d_old_release);
+
+        let delta_stat_hook: qx_core::io_pool::DeltaStatHook =
+            Arc::new(move |pane_id, _generation, delta_seq| {
+                if pane_id != 1 {
+                    return;
+                }
+                let t1 = d1_seq_target_h.load(Ordering::Acquire);
+                if t1 != 0 && delta_seq == t1 {
+                    d1_entered_h.wait();
+                    d1_release_h.wait();
+                    return;
+                }
+                let t2 = old_seq_target_h.load(Ordering::Acquire);
+                if t2 != 0 && delta_seq == t2 {
+                    d_old_entered_h.wait();
+                    d_old_release_h.wait();
+                }
+            });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![dir_path.clone()],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        delta_stat_hook: Some(delta_stat_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.watch.is_some() && p.listing().len() == 3
+                })
+            }));
+
+            // Part 1: Trigger Delta #1 by modifying `victim1.txt`, pausing Delta #1 AFTER it has
+            // already statted `victim1.txt` as `Some(stat)`.
+            let next_delta_seq =
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].delta_seq.wrapping_add(1));
+            d1_seq_target.store(next_delta_seq, Ordering::Release);
+            std::fs::write(&victim1, b"v1-modified").unwrap();
+            // Pump until `drain_watch_events` dispatches Delta #1 and worker hits `d1_entered`.
+            let d1_dispatched = wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].delta_in_flight)
+            });
+            assert!(d1_dispatched, "watcher must dispatch serialized Delta #1");
+            d1_entered.wait();
+
+            // Delete `victim1.txt` while Delta #1 is still in flight; watcher must buffer it in
+            // `pending_watch_names` rather than racing a second concurrent delta.
+            std::fs::remove_file(&victim1).unwrap();
+            let buffered = wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    p.delta_in_flight
+                        && p.pending_watch_names
+                            .iter()
+                            .any(|n| String::from_utf16_lossy(n) == "victim1.txt")
+                })
+            });
+            assert!(
+                buffered,
+                "delete arriving during in-flight delta must buffer until Delta #1 finishes"
+            );
+
+            // Release Delta #1; serialized Delta #2 must run next and leave `victim1.txt` deleted.
+            d1_release.wait();
+            let v1_w: Vec<u16> = "victim1.txt".encode_utf16().collect();
+            let keep_w: Vec<u16> = "keep.txt".encode_utf16().collect();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        !p.delta_in_flight
+                            && p.pending_watch_names.is_empty()
+                            && p.listing().find_index_by_name(&v1_w).is_none()
+                            && p.listing().find_index_by_name(&keep_w).is_some()
+                    })
+                }),
+                "serialized follow-up delta must remove victim1.txt"
+            );
+
+            // Part 2: Force a real out-of-order completion on `IoPool` where a newer deletion
+            // (`seq_new`) completes strictly BEFORE an older delta batch (`seq_old`, holding
+            // `Some(stat)` for `victim2.txt`) finishes.
+            // Drop the watch first so unrelated watcher deltas don't perturb `delta_seq`.
+            let (pane_id, generation, seq_old, path) = APP.with_borrow_mut(|s| {
+                let p = &mut s.as_mut().unwrap().panes[0];
+                p.watch = None;
+                let seq_old = p.begin_delta();
+                (p.id, p.generation, seq_old, p.path().clone())
+            });
+            old_seq_target.store(seq_old, Ordering::Release);
+
+            let v2_w: Vec<u16> = "victim2.txt".encode_utf16().collect();
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let _tok = app.io_pool.submit_delta(
+                    pane_id,
+                    generation,
+                    seq_old,
+                    path.clone(),
+                    vec![v2_w.clone()],
+                );
+            });
+            // Wait deterministically until worker 0 has statted `victim2.txt` as `Some` and paused.
+            d_old_entered.wait();
+
+            // Delete `victim2.txt` on disk and submit newer deletion `seq_new` while `seq_old` is
+            // STILL paused; burst worker completes `seq_new` FIRST and removes `victim2.txt`.
+            std::fs::remove_file(&victim2).unwrap();
+            let seq_new = APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                let seq_new = app.panes[0].begin_delta();
+                let _tok = app.io_pool.submit_delta(
+                    pane_id,
+                    generation,
+                    seq_new,
+                    path.clone(),
+                    vec![v2_w.clone()],
+                );
+                seq_new
+            });
+            assert!(seq_new > seq_old);
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        !p.delta_in_flight && p.listing().find_index_by_name(&v2_w).is_none()
+                    })
+                }),
+                "newer deletion (seq_new) must complete while older delta (seq_old) is paused"
+            );
+
+            // Now release the older `seq_old` batch (which holds `Some(stat)` for `victim2.txt`)
+            // and wait deterministically until `apply_delta` receives and drops it!
+            d_old_release.wait();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| s.as_ref().unwrap().panes[0].dropped_stale_deltas >= 1)
+                }),
+                "older delta batch must arrive and be rejected by delta_seq guard"
+            );
+            APP.with_borrow(|s| {
+                let p = &s.as_ref().unwrap().panes[0];
+                assert!(
+                    p.listing().find_index_by_name(&v2_w).is_none(),
+                    "older delta batch must NEVER restore deleted row victim2.txt"
+                );
+                assert!(
+                    p.listing().find_index_by_name(&keep_w).is_some(),
+                    "unrelated keep.txt must remain listed"
+                );
+            });
+
+            shutdown_main_window(main_win);
+        }
+
         let after = qx_win::LiveCounters::snapshot();
         assert_eq!(after.watch_slots, before.watch_slots);
         assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
