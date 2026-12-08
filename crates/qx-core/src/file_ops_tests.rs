@@ -4089,3 +4089,85 @@ fn folder_stream_added_during_dialog_needs_consent() {
         assert!(root.path().join("other.txt").exists());
     }
 }
+
+/// Round 7, item 1: each dialog is a wait. Folder `first` gains a stream during the first dialog
+/// (for another item) and goes to a second dialog; folder `second` gains one during that second
+/// dialog and goes to a third. Neither reaches the shell, and both streams survive.
+#[test]
+fn folder_stream_added_during_second_dialog_needs_consent() {
+    for decision in [
+        NonRecyclableDecision::SkipAll,
+        NonRecyclableDecision::Cancel,
+    ] {
+        let root = TempRoot::create("r7-dir-stream-loop");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(root.path().join("other.txt"), b"OTHER").unwrap();
+        let other_wp = wp(&root.path().join("other.txt"));
+        let opts = FileOpOptions {
+            hooks: FileOpTestHooks {
+                can_recycle_override: Some(Arc::new(move |p| p != &other_wp)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompts = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let (prompts_c, first_c, second_c) = (Arc::clone(&prompts), first.clone(), second.clone());
+        let mut cb = SimpleCallbacks::new(move |p| match p {
+            FileOpPrompt::NonRecyclable { items } => {
+                let mut seen = prompts_c.lock().unwrap();
+                match seen.len() {
+                    0 => write_ads(&first_c, ":tag:$DATA", b"FIRST"),
+                    1 => write_ads(&second_c, ":tag:$DATA", b"SECOND"),
+                    _ => {}
+                }
+                seen.push(items.iter().map(|i| String::from_utf16_lossy(i)).collect());
+                PromptReply::NonRecyclable(if seen.len() < 3 {
+                    NonRecyclableDecision::SkipAll
+                } else {
+                    decision
+                })
+            }
+            _ => default_prompt(p),
+        });
+        let rep = recycle_bin_delete(
+            alloc_op_id(),
+            &[
+                (wp(root.path()), w("other.txt")),
+                (wp(root.path()), w("first")),
+                (wp(root.path()), w("second")),
+            ],
+            Arc::new(AtomicBool::new(false)),
+            &opts,
+            &mut cb,
+            0,
+        );
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3, "{rep:?}");
+        assert!(
+            prompts[0].iter().all(|p| p.ends_with("other.txt")),
+            "{prompts:?}"
+        );
+        assert!(
+            prompts[1].len() == 1 && prompts[1][0].ends_with("first"),
+            "{prompts:?}"
+        );
+        assert!(
+            prompts[2].len() == 1 && prompts[2][0].ends_with("second"),
+            "{prompts:?}"
+        );
+        let acc = rep.recycle.as_ref().unwrap();
+        assert_eq!((acc.recycled, acc.deleted_permanently), (0, 0), "{rep:?}");
+        assert_eq!(
+            read_dir_ads(&first, ":tag:$DATA").as_deref(),
+            Some(b"FIRST".as_slice())
+        );
+        assert_eq!(
+            read_dir_ads(&second, ":tag:$DATA").as_deref(),
+            Some(b"SECOND".as_slice())
+        );
+        assert!(root.path().join("other.txt").exists());
+    }
+}

@@ -2105,6 +2105,8 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     // Folders that gained a named stream (or whose streams cannot be listed) since the pre-check.
     let mut late_non_recyclable: Vec<(WidePath, Vec<u16>)> = Vec::new();
     let mut late_ids: Vec<Option<VerifiedIdentity>> = Vec::new();
+    // `recyclable` index of each pinned item.
+    let mut pinned_cands: Vec<usize> = Vec::with_capacity(recyclable.len());
 
     if !recyclable.is_empty() && !run.is_cancelled() {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -2219,6 +2221,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 continue;
             }
 
+            pinned_cands.push(idx);
             pinned_items.push(PinnedRecycleItem {
                 plain_path: verified_plain,
                 item_handle: item_h,
@@ -2231,22 +2234,39 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     } else if !recyclable.is_empty() && run.is_cancelled() {
         unreached_due_to_cancel = recyclable.len();
     }
-    if !late_non_recyclable.is_empty()
-        && !consent_non_recyclable(
+    // A dialog is a wait too: after each one, every folder still pinned is checked again. The
+    // shell gets the items only after a check pass that opened no dialog.
+    while !late_non_recyclable.is_empty() {
+        if !consent_non_recyclable(
             &mut run,
             op_id,
             &late_non_recyclable,
-            late_ids,
+            std::mem::take(&mut late_ids),
             queued_ops,
             (
                 &mut precheck_skipped,
                 &mut precheck_perm_ok,
                 &mut precheck_perm_failed,
             ),
-        )
-    {
-        unreached_due_to_cancel += late_non_recyclable.len() + pinned_items.len();
-        pinned_items.clear();
+        ) {
+            unreached_due_to_cancel += late_non_recyclable.len() + pinned_items.len();
+            pinned_items.clear();
+            break;
+        }
+        late_non_recyclable.clear();
+        let mut i = 0;
+        while i < pinned_items.len() {
+            if pinned_items[i].expected_is_dir
+                && !has_no_named_streams(&pinned_items[i].item_handle)
+            {
+                pinned_items.remove(i);
+                let cand = &recyclable[pinned_cands.remove(i)];
+                late_non_recyclable.push((cand.orig_parent.clone(), cand.leaf_name.clone()));
+                late_ids.push(Some(cand.expected_id));
+            } else {
+                i += 1;
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

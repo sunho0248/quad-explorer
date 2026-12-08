@@ -373,7 +373,9 @@ detaches it like a stuck I/O worker.
      shown in the dialog: if it was replaced while the dialog was open, the replacement is
      skipped. Right before the shell call a folder's streams are checked again through its held
      handle; a folder that gained a stream while the dialog or the queue waited, or whose
-     streams cannot be read, goes to the same dialog instead of the shell.
+     streams cannot be read, goes to the same dialog instead of the shell. That dialog is a wait
+     too, so every folder still pinned is checked again after it; the shell gets the items only
+     after a check that opened no dialog.
    - The rest goes to `IFileOperation::DeleteItems` on the shell thread with
      `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI`. There is no
      `FOF_WANTNUKEWARNING`: the shell never offers a permanent delete. `FOF_NOERRORUI` keeps

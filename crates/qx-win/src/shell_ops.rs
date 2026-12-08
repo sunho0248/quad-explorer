@@ -952,15 +952,27 @@ fn settle_keep_links(state: &OwnedSinkState) {
                 .iter()
                 .any(|r| names(&r.path, &slot.plain_path))
         };
-        // Identity through an attributes-only open, which another holder's sharing cannot block.
-        let keep_verified = open_relative_existing(
+        // The identity is read on the handle that would remove or rename the keep link. Only if
+        // that open fails (another holder's sharing) is it read through an attributes-only open.
+        let keep_h = open_relative_existing(
             &slot.parent_handle,
             keep,
-            OpenAccess::ReparseRead,
+            OpenAccess::FileDeleteOnly,
             ShareMode::All,
             false,
         )
-        .is_ok_and(|h| is_ours(&h));
+        .ok();
+        let keep_verified = match keep_h {
+            Some(ref h) => is_ours(h),
+            None => open_relative_existing(
+                &slot.parent_handle,
+                keep,
+                OpenAccess::ReparseRead,
+                ShareMode::All,
+                false,
+            )
+            .is_ok_and(|h| is_ours(&h)),
+        };
         if !keep_verified {
             // Not openable, or the keep name holds something else now: not ours to touch, and
             // nothing confirms where the file is unless the selected name or the bin holds it.
@@ -970,15 +982,6 @@ fn settle_keep_links(state: &OwnedSinkState) {
             }
             continue;
         }
-        let keep_h = open_relative_existing(
-            &slot.parent_handle,
-            keep,
-            OpenAccess::FileDeleteOnly,
-            ShareMode::All,
-            false,
-        )
-        .ok()
-        .filter(|h| is_ours(h));
         if selected_ours || recycled_ours {
             if !keep_h.is_some_and(|h| delete_by_handle_posix(&h).is_ok()) {
                 lock(&state.guards_left).push(keep_full);
@@ -1024,6 +1027,8 @@ fn settle_keep_links(state: &OwnedSinkState) {
                         .as_deref()
                         .is_some_and(|p| names(p, &slot.plain_path))
                 });
+            // Confirmed left as it was: this replaces an earlier "unknown" for the item.
+            lock(&state.uncertain).retain(|p| !names(p, &slot.plain_path));
             lock(&state.refused_not_recyclable).push(slot.plain_path.clone());
         } else {
             // The data is safe under the keep link, but the selected name is gone.
@@ -2214,6 +2219,81 @@ mod tests {
         assert!(!root.join("small.txt").exists());
         assert!(root.join("big.bin").exists());
         assert!(keep_links_in(&root).is_empty(), "{res:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 7, item 2: after the shell call the keep name holds another file. The handle that
+    /// would remove it reads a different ID, so the name is reported as unverified (no delete
+    /// advice) and the other file is left alone.
+    #[test]
+    fn keep_name_holding_another_file_is_unverified_not_a_guard() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = temp_root("keep_swapped");
+        std::fs::write(root.join("file.txt"), b"DATA").unwrap();
+        let pinned = make_pinned(&root, "file.txt");
+        let root_c = root.clone();
+        let res = recycle_items(
+            0,
+            vec![pinned],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            SinkTestHooks {
+                before_settle: Some(Box::new(move |_| {
+                    let keep = keep_links_in(&root_c).pop().expect("keep link exists");
+                    std::fs::remove_file(&keep).unwrap();
+                    std::fs::write(&keep, b"SOMEONE_ELSE").unwrap();
+                })),
+                ..Default::default()
+            },
+        );
+        cleanup_recycled(&res.events);
+
+        assert!(res.guards_left.is_empty(), "{res:?}");
+        assert!(res.guards_only_copy.is_empty(), "{res:?}");
+        assert_eq!(res.unverified_names.len(), 1, "{res:?}");
+        let keeps = keep_links_in(&root);
+        assert_eq!(keeps.len(), 1);
+        assert_eq!(std::fs::read(&keeps[0]).unwrap(), b"SOMEONE_ELSE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 7, item 3: the shell reports a recycle whose bin path cannot be read (unknown), and
+    /// the selected name is then restored from the keep link. The item ends in exactly one
+    /// state: skipped (left as it was), no longer unknown.
+    #[test]
+    fn restored_item_after_unreadable_bin_path_is_counted_once() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = temp_root("restore_once");
+        std::fs::write(root.join("c.txt"), b"C").unwrap();
+        let pinned = make_pinned(&root, "c.txt");
+        let c_path = pinned.plain_path.as_slice_without_nul().to_vec();
+        let keep = keep_link_name();
+        create_hard_link_by_handle(&pinned.item_handle, &pinned.parent_handle, &keep).unwrap();
+        let item = shell_item(&c_path);
+        // The Recycle Bin folder itself: a shell item with no file-system path.
+        let no_path: Vec<u16> = "::{645FF040-5081-101B-9F08-00AA002F954E}"
+            .encode_utf16()
+            .collect();
+        let bin_item = shell_item(&no_path);
+        let (state, sink) = approved_sink(vec![(pinned, Some(keep.clone()))]);
+        std::fs::remove_file(root.join("c.txt")).unwrap();
+        // SAFETY: Valid sink and items on this STA thread.
+        unsafe { sink.PostDeleteItem(0, &item, HRESULT(0), &bin_item) }.unwrap();
+        assert_eq!(*state.uncertain.lock().unwrap(), vec![c_path.clone()]);
+        settle_keep_links(&state);
+        assert!(state.uncertain.lock().unwrap().is_empty());
+        assert_eq!(*state.refused_not_recyclable.lock().unwrap(), vec![c_path]);
+        assert!(state.events.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"C");
+        assert!(keep_links_in(&root).is_empty());
+        drop(sink);
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
