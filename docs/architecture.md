@@ -371,6 +371,17 @@ detaches it like a stuck I/O worker.
      `FOF_WANTNUKEWARNING` overrides it whenever the shell decides on its own that an item
      cannot be recycled, for example when it is larger than the bin. In that case the shell
      still asks, and its "No" keeps the file.
+   - Each item is bound to the object the user selected: its file ID is checked, and a handle to
+     it (read + delete sharing, no write sharing) stays open from that check through the shell's
+     delete, so the object can be moved or deleted but not rewritten. `PreDeleteItem` checks
+     through that handle that the object is still at the path, and `PostDeleteItem` checks that
+     the object the shell acted on was ours: a recycled item must now be at the new Recycle Bin
+     path, a nuked one must be deleted. Otherwise the item is reported as replaced. **Residual:**
+     the shell offers no handle-based delete, so an object swapped in between `PreDeleteItem` and
+     the shell's own delete is what the shell acts on. If it recycles it, the replacement is
+     restorable and the original stays untouched under its new name; if it nukes it (the item
+     exceeds the bin and the user accepted the shell's warning), the replacement is deleted
+     permanently. Both cases are detected and reported, not prevented.
    - Results are reported as they really happened. An `IFileOperationProgressSink` classifies
      every `PostDeleteItem(flags, item, hrDelete, psiNewlyCreated)` call:
      - success with `psiNewlyCreated` **not NULL**: **recycled**, which is restorable;
@@ -418,6 +429,13 @@ It is the same engine that cross-volume move uses, and it writes destinations on
 rules in "Writing the destination" below. Rename uses `MoveFileExW`; new folder
 `CreateDirectoryW`; permanent delete (below). Name conflicts, retry, skip and cancel are our own dialogs. Operations
 run on a dedicated file-operation thread, one queue, with a progress strip in the window.
+The file IDs of the selection are captured on an I/O worker when the user issues the command.
+Commands enter the queue strictly in the order they were issued: one whose capture is still
+running holds back every later one, even if their captures finished first. The I/O pool answers
+every capture with its request ID, also when it is cancelled or dropped (window closing, pane
+closed, network queue full); a cancelled capture verifies nothing, so its items are skipped and
+reported. At most 32 captures can be in flight; past that the command is refused with a banner
+instead of queueing behind a slow share.
 
 **Links and reparse points.** Recursive delete and copy **never leave the selected tree**:
 - Classification uses only the reparse tag read from an open handle (`FileAttributeTagInfo`).

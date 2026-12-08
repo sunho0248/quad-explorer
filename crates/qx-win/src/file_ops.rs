@@ -336,6 +336,55 @@ impl ShareMode {
     }
 }
 
+/// Streaming SHA-256 through Windows CNG (`BCRYPT_SHA256_ALG_HANDLE`, no provider to open).
+pub struct Sha256(windows::Win32::Security::Cryptography::BCRYPT_HASH_HANDLE);
+
+impl Sha256 {
+    pub fn new() -> Result<Self, WinError> {
+        use windows::Win32::Security::Cryptography::{
+            BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash,
+        };
+        let mut h = BCRYPT_HASH_HANDLE::default();
+        // SAFETY: the pseudo-handle needs no open; CNG allocates the hash object itself.
+        let st = unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0) };
+        if st.is_err() {
+            return Err(ntstatus_to_win_error(st));
+        }
+        Ok(Self(h))
+    }
+
+    pub fn update(&mut self, data: &[u8]) -> Result<(), WinError> {
+        // SAFETY: `self.0` is a live hash handle; each chunk fits the API's `u32` length.
+        for chunk in data.chunks(u32::MAX as usize) {
+            let st =
+                unsafe { windows::Win32::Security::Cryptography::BCryptHashData(self.0, chunk, 0) };
+            if st.is_err() {
+                return Err(ntstatus_to_win_error(st));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<[u8; 32], WinError> {
+        let mut out = [0u8; 32];
+        // SAFETY: `self.0` is a live hash handle; `out` is exactly the SHA-256 digest size.
+        let st = unsafe {
+            windows::Win32::Security::Cryptography::BCryptFinishHash(self.0, &mut out, 0)
+        };
+        if st.is_err() {
+            return Err(ntstatus_to_win_error(st));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `BCryptCreateHash` and is destroyed exactly once.
+        let _ = unsafe { windows::Win32::Security::Cryptography::BCryptDestroyHash(self.0) };
+    }
+}
+
 fn ntstatus_to_win_error(status: NTSTATUS) -> WinError {
     // SAFETY: `RtlNtStatusToDosError` has no preconditions.
     let dos = unsafe { RtlNtStatusToDosError(status) };
@@ -833,6 +882,23 @@ pub fn query_file_size(handle: &WinHandle) -> Result<u64, WinError> {
     // SAFETY: `handle` is valid; `sz` is a valid stack pointer.
     unsafe { GetFileSizeEx(handle.as_raw(), &mut sz) }.map_err(|e| WinError::from_windows(&e))?;
     Ok(sz.max(0) as u64)
+}
+
+/// True when the file behind `handle` was deleted (delete-pending or no links left).
+pub fn query_is_deleted(handle: &WinHandle) -> Result<bool, WinError> {
+    use windows::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo};
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: `handle` is valid; `info` matches `FileStandardInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))?;
+    Ok(info.DeletePending != 0 || info.NumberOfLinks == 0)
 }
 
 /// Sets the logical end-of-file position via `FileEndOfFileInfo` (works even on `NO_BUFFERING` handles).

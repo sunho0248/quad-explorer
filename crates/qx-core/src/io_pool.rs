@@ -844,10 +844,7 @@ impl IoPool {
             send_event(
                 &self.tx,
                 &self.notify_ui,
-                LoadEvent::Cancelled {
-                    pane_id: old.pane_id,
-                    generation: old.generation,
-                },
+                dropped_event(old.pane_id, old.generation, &old.kind),
             );
         }
     }
@@ -910,10 +907,11 @@ impl IoPool {
                 send_event(
                     &self.tx,
                     &self.notify_ui,
-                    LoadEvent::Cancelled {
-                        pane_id: old_pending.pane_id,
-                        generation: old_pending.generation,
-                    },
+                    dropped_event(
+                        old_pending.pane_id,
+                        old_pending.generation,
+                        &old_pending.kind,
+                    ),
                 );
             }
             return;
@@ -922,18 +920,11 @@ impl IoPool {
         // Different server: enforce the 4-worker cap across distinct servers.
         if entries.len() >= MAX_NETWORK_WORKERS {
             drop(entries);
-            if let JobKind::CaptureSelection {
-                request_id, names, ..
-            } = kind
-            {
+            if matches!(kind, JobKind::CaptureSelection { .. }) {
                 send_event(
                     &self.tx,
                     &self.notify_ui,
-                    LoadEvent::SelectionCaptured {
-                        pane_id,
-                        request_id,
-                        identities: vec![None; names.len()],
-                    },
+                    dropped_event(pane_id, generation, &kind),
                 );
                 return;
             }
@@ -963,6 +954,8 @@ impl IoPool {
         let tx = self.tx.clone();
         let notify = Arc::clone(&self.notify_ui);
         let hooks = self.hooks.clone();
+        let capture_reply = matches!(kind, JobKind::CaptureSelection { .. })
+            .then(|| dropped_event(pane_id, generation, &kind));
         let first_job = LoadJob {
             pane_id,
             generation,
@@ -1062,11 +1055,11 @@ impl IoPool {
                 send_event(
                     &self.tx,
                     &self.notify_ui,
-                    LoadEvent::Error {
+                    capture_reply.unwrap_or(LoadEvent::Error {
                         pane_id,
                         generation,
                         error: err,
-                    },
+                    }),
                 );
             }
         }
@@ -1426,6 +1419,24 @@ pub fn make_stalled_unc_hook(server_name: &str, uninterruptible: bool) -> OpenHo
     })
 }
 
+/// The event for a job dropped before it produced a result. A selection capture always answers
+/// its own request (identities unknown), so the UI never waits on it.
+fn dropped_event(pane_id: usize, generation: u64, kind: &JobKind) -> LoadEvent {
+    match kind {
+        JobKind::CaptureSelection {
+            request_id, names, ..
+        } => LoadEvent::SelectionCaptured {
+            pane_id,
+            request_id: *request_id,
+            identities: vec![None; names.len()],
+        },
+        _ => LoadEvent::Cancelled {
+            pane_id,
+            generation,
+        },
+    }
+}
+
 fn execute_job(
     job: LoadJob,
     self_thread: Option<&Arc<WinHandle>>,
@@ -1439,10 +1450,7 @@ fn execute_job(
         send_event(
             tx,
             notify_ui,
-            LoadEvent::Cancelled {
-                pane_id: job.pane_id,
-                generation: job.generation,
-            },
+            dropped_event(job.pane_id, job.generation, &job.kind),
         );
         return;
     };
@@ -1451,10 +1459,7 @@ fn execute_job(
         send_event(
             tx,
             notify_ui,
-            LoadEvent::Cancelled {
-                pane_id: job.pane_id,
-                generation: job.generation,
-            },
+            dropped_event(job.pane_id, job.generation, &job.kind),
         );
         return;
     }
@@ -1512,19 +1517,18 @@ fn execute_job(
                 .as_deref()
                 .and_then(|d| WidePath::from_utf16(d).ok())
                 .unwrap_or_else(|| job.path.clone());
+            // Always answer, even when cancelled (unfinished items stay `None`).
             let identities =
                 snapshot_items_identities_cancellable(&target_parent, &names, job.cancel.flag());
-            if !job.cancel.is_cancelled() {
-                send_event(
-                    tx,
-                    notify_ui,
-                    LoadEvent::SelectionCaptured {
-                        pane_id: job.pane_id,
-                        request_id,
-                        identities,
-                    },
-                );
-            }
+            send_event(
+                tx,
+                notify_ui,
+                LoadEvent::SelectionCaptured {
+                    pane_id: job.pane_id,
+                    request_id,
+                    identities,
+                },
+            );
             return;
         }
         JobKind::Enumerate { watch_registrar } => watch_registrar,
@@ -3009,5 +3013,52 @@ mod tests {
             .expect("capture hook must run");
         assert_eq!(id, 42);
         assert_ne!(tid, std::thread::current().id());
+    }
+
+    /// A cancelled capture is still answered with its own request ID (every item `None`), so the
+    /// UI can release it instead of waiting forever.
+    #[test]
+    fn cancelled_identity_capture_is_answered_with_its_request_id() {
+        let _lock = lock_counters();
+        let dir = TempDir::create("qx-capture-cancel");
+        std::fs::write(dir.0.join("a.txt"), b"a").unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&release);
+        let pool = pool_with_hooks(
+            1,
+            TestHooks {
+                capture_hook: Some(Arc::new(move |id, _| {
+                    while id == 1 && !gate.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let parent = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let names: Vec<Vec<u16>> = vec!["a.txt".encode_utf16().collect()];
+        let _first = pool.submit_identity_capture(3, 1, parent.clone(), None, names.clone());
+        let second = pool.submit_identity_capture(3, 2, parent, None, names);
+        second.cancel();
+        release.store(true, Ordering::Release);
+        let mut answered = Vec::new();
+        while answered.len() < 2 {
+            match pool.recv_timeout(Duration::from_secs(5)) {
+                Some(LoadEvent::SelectionCaptured {
+                    request_id,
+                    identities,
+                    ..
+                }) => answered.push((request_id, identities)),
+                other => panic!("expected SelectionCaptured, got {other:?}"),
+            }
+        }
+        answered.sort_by_key(|(id, _)| *id);
+        assert!(answered[0].1[0].is_some(), "{answered:?}");
+        assert_eq!(answered[1].0, 2);
+        assert_eq!(answered[1].1.len(), 1);
+        assert!(
+            answered[1].1[0].is_none(),
+            "cancelled capture must not verify"
+        );
     }
 }

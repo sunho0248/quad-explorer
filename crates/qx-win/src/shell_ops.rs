@@ -29,7 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, implement};
 
-use crate::file_ops::{query_attribute_tag, query_file_identity, query_file_size};
+use crate::file_ops::{
+    query_attribute_tag, query_file_identity, query_file_size, query_is_deleted,
+};
 use crate::fs::final_path_of;
 use crate::text::equals_ignore_case;
 use crate::user::{SharedCursor, WindowSpec, get_window_user_data, register_window_class};
@@ -116,14 +118,14 @@ fn volume_recycle_capacity_bytes(root: &WideCStr) -> Option<u64> {
     Some(cap)
 }
 
-/// Verified Recycle Bin target bound to an open handle (`ShareMode::ReadWrite`, no
-/// `FILE_SHARE_DELETE`) so the target cannot be deleted, renamed, or replaced while the shell
-/// parses and queues it for recycling.
+/// Verified Recycle Bin target bound to an open handle (read + delete sharing, no write sharing)
+/// that stays open through the shell's delete: the object can only leave by being moved or
+/// deleted, and `PostDeleteItem` checks through this handle that the object the shell recycled or
+/// deleted is this one.
 pub struct PinnedRecycleItem {
     /// Verified plain shell path (`X:\...\leaf`) constructed from the pinned parent's final path.
     pub plain_path: WideCString,
-    /// Open handle pinning this target item against deletion/rename until `IFileOperation` enters
-    /// `PreDeleteItem` for it.
+    /// Open handle bound to the verified object for the whole shell operation.
     pub item_handle: WinHandle,
     /// Expected `(volume_serial, file_id)` of the target item.
     pub expected_item_id: (u64, [u8; 16]),
@@ -233,6 +235,9 @@ pub struct ShellRecycleResult {
     /// Items skipped or aborted because their pinned handle or shell path did not match the
     /// verified identity right before shell handoff / deletion.
     pub identity_mismatches: Vec<Vec<u16>>,
+    /// Items the shell reported as deleted although the pinned object was not the one it moved
+    /// to the Recycle Bin or deleted (it was replaced after `PreDeleteItem`).
+    pub replaced_after_check: Vec<Vec<u16>>,
     /// True if `GetAnyOperationsAborted` returned TRUE or user cancelled.
     pub aborted: bool,
     /// Overall HRESULT of `PerformOperations` (0 on success).
@@ -262,17 +267,23 @@ pub type RecycleProgressFn = Box<dyn FnMut(u32, u32) + Send>;
 
 struct PinnedSlot {
     plain_path: Vec<u16>,
-    item_handle: Option<WinHandle>,
+    item_handle: WinHandle,
     expected_item_id: (u64, [u8; 16]),
     expected_is_dir: bool,
     expected_is_surrogate: bool,
     authorized: bool,
 }
 
+#[cfg(test)]
+type AfterPreDeleteHook = Box<dyn Fn(&[u16]) + Send + Sync>;
+
 struct OwnedSinkState {
     events: Mutex<Vec<ShellDeleteEvent>>,
     identity_mismatches: Mutex<Vec<Vec<u16>>>,
+    replaced_after_check: Mutex<Vec<Vec<u16>>>,
     pinned: Mutex<Vec<PinnedSlot>>,
+    #[cfg(test)]
+    after_pre_delete: Option<AfterPreDeleteHook>,
     cancel: Arc<AtomicBool>,
     on_progress: Mutex<Option<RecycleProgressFn>>,
 }
@@ -372,55 +383,48 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         let norm_path = strip_extended_prefix(&raw_path);
 
         let mut pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = pinned
+        let verify = |slot: &PinnedSlot| {
+            verify_pinned_handle(
+                &slot.item_handle,
+                &slot.plain_path,
+                slot.expected_item_id,
+                slot.expected_is_dir,
+                slot.expected_is_surrogate,
+            )
+        };
+        // The selected item itself, or a child of a selected folder that is still the verified
+        // folder at its path (the shell walks children when it deletes a folder permanently).
+        let ok = if let Some(slot) = pinned
             .iter_mut()
             .find(|s| equals_ignore_case(&s.plain_path, norm_path))
         {
-            if let Some(ref handle) = slot.item_handle {
-                let ok = verify_pinned_handle(
-                    handle,
-                    &slot.plain_path,
-                    slot.expected_item_id,
-                    slot.expected_is_dir,
-                    slot.expected_is_surrogate,
-                );
-                if !ok {
-                    self.state
-                        .identity_mismatches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(raw_path);
-                    return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
-                }
-                // Verified while pinned without `FILE_SHARE_DELETE`; release this item's pin right
-                // as `IFileOperation` proceeds to recycle it.
-                slot.authorized = true;
-                slot.item_handle = None;
-                return Ok(());
-            }
-            if slot.authorized {
-                return Ok(());
-            }
+            let ok = verify(slot);
+            slot.authorized |= ok;
+            ok
+        } else {
+            pinned.iter().any(|s| {
+                s.expected_is_dir
+                    && s.authorized
+                    && norm_path.len() > s.plain_path.len()
+                    && equals_ignore_case(&norm_path[..s.plain_path.len()], &s.plain_path)
+                    && norm_path[s.plain_path.len()] == b'\\' as u16
+                    && verify(s)
+            })
+        };
+        drop(pinned);
+        if !ok {
+            self.state
+                .identity_mismatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(raw_path);
+            return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
         }
-
-        // Allow shell child callbacks strictly under an already verified & authorized folder.
-        let under_authorized_dir = pinned.iter().any(|s| {
-            s.expected_is_dir
-                && s.authorized
-                && norm_path.len() > s.plain_path.len()
-                && equals_ignore_case(&norm_path[..s.plain_path.len()], &s.plain_path)
-                && norm_path[s.plain_path.len()] == b'\\' as u16
-        });
-        if under_authorized_dir {
-            return Ok(());
+        #[cfg(test)]
+        if let Some(ref hook) = self.state.after_pre_delete {
+            hook(norm_path);
         }
-
-        self.state
-            .identity_mismatches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(raw_path);
-        Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED))
+        Ok(())
     }
 
     fn PostDeleteItem(
@@ -438,6 +442,35 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         let item_path = psiitem.as_ref().and_then(read_shell_item_path);
         let newly_created_present = psinewlycreated.is_some();
         let newly_created_path = psinewlycreated.as_ref().and_then(read_shell_item_path);
+        // Check through the pinned handle that the object the shell acted on is ours: a recycled
+        // item must now live at the new Recycle Bin path, a nuked one must be deleted.
+        if hrdelete.0 >= 0
+            && let Some(ref ip) = item_path
+        {
+            let norm = strip_extended_prefix(ip);
+            let pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = pinned
+                .iter()
+                .find(|s| equals_ignore_case(&s.plain_path, norm))
+            {
+                let ours = match newly_created_path {
+                    Some(ref np) => final_path_of(&slot.item_handle).is_ok_and(|fp| {
+                        equals_ignore_case(strip_extended_prefix(&fp), strip_extended_prefix(np))
+                    }),
+                    None if !newly_created_present => {
+                        query_is_deleted(&slot.item_handle).unwrap_or(false)
+                    }
+                    None => false,
+                };
+                if !ours {
+                    self.state
+                        .replaced_after_check
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(ip.clone());
+                }
+            }
+        }
         self.state
             .events
             .lock()
@@ -537,7 +570,7 @@ fn run_single_delete_batch(
 
         let mut raw_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         // SAFETY: `item.plain_path` is validated NUL-terminated UTF-16; returned PIDL wrapped in
-        // `Pidl`. `item.item_handle` remains open without `FILE_SHARE_DELETE` across parse.
+        // `Pidl`. `item.item_handle` stays open (no write sharing) across parse and delete.
         let res = unsafe {
             SHParseDisplayName(item.plain_path.as_pcwstr(), None, &mut raw_pidl, 0, None)
         };
@@ -573,7 +606,7 @@ fn run_single_delete_batch(
                     pidls.push(p);
                     slots.push(PinnedSlot {
                         plain_path: plain_slice.to_vec(),
-                        item_handle: Some(item.item_handle),
+                        item_handle: item.item_handle,
                         expected_item_id: item.expected_item_id,
                         expected_is_dir: item.expected_is_dir,
                         expected_is_surrogate: item.expected_is_surrogate,
@@ -668,8 +701,9 @@ fn run_single_delete_batch(
 /// Calls `IFileOperation::DeleteItems` with `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO |
 /// FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING` on the calling STA thread (§3.2).
 ///
-/// Each item's handle (opened without `FILE_SHARE_DELETE`) remains pinned across PIDL parsing,
-/// queueing, and `PreDeleteItem` verification so the target cannot be replaced before handoff.
+/// Each item's handle (read + delete sharing, no write sharing) stays open through PIDL parsing,
+/// `PreDeleteItem` verification and the shell's delete; `PostDeleteItem` then confirms through it
+/// that the object recycled or deleted was the verified one (see `replaced_after_check`).
 ///
 /// Files individually larger than their volume's Recycle Bin capacity are sent in separate
 /// `IFileOperation::DeleteItems` calls after normal items so Windows Shell does not convert
@@ -682,6 +716,23 @@ pub fn recycle_bin_delete_items(
     items: Vec<PinnedRecycleItem>,
     cancel: Arc<AtomicBool>,
     on_progress: Option<RecycleProgressFn>,
+) -> Result<ShellRecycleResult, WinError> {
+    recycle_items(
+        owner_hwnd_raw,
+        items,
+        cancel,
+        on_progress,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn recycle_items(
+    owner_hwnd_raw: usize,
+    items: Vec<PinnedRecycleItem>,
+    cancel: Arc<AtomicBool>,
+    on_progress: Option<RecycleProgressFn>,
+    #[cfg(test)] after_pre_delete: Option<AfterPreDeleteHook>,
 ) -> Result<ShellRecycleResult, WinError> {
     let owner_hwnd = (owner_hwnd_raw != 0).then_some(HWND(owner_hwnd_raw as *mut c_void));
     let mut normal: Vec<PinnedRecycleItem> = Vec::with_capacity(items.len());
@@ -697,7 +748,10 @@ pub fn recycle_bin_delete_items(
     let state = Arc::new(OwnedSinkState {
         events: Mutex::new(Vec::new()),
         identity_mismatches: Mutex::new(Vec::new()),
+        replaced_after_check: Mutex::new(Vec::new()),
         pinned: Mutex::new(Vec::new()),
+        #[cfg(test)]
+        after_pre_delete,
         cancel: Arc::clone(&cancel),
         on_progress: Mutex::new(on_progress),
     });
@@ -735,10 +789,17 @@ pub fn recycle_bin_delete_items(
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     );
+    let replaced_after_check = std::mem::take(
+        &mut *state
+            .replaced_after_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     Ok(ShellRecycleResult {
         events,
         parse_failures,
         identity_mismatches,
+        replaced_after_check,
         aborted,
         overall_hr,
     })
@@ -1188,7 +1249,7 @@ mod tests {
             &parent_h,
             &name_u16,
             OpenAccess::FileRead,
-            ShareMode::ReadWrite,
+            ShareMode::ReadDelete,
             false,
         )
         .unwrap();
@@ -1251,14 +1312,13 @@ mod tests {
         let mut bad = make_pinned(&root, "mismatch.txt");
         bad.expected_item_id.1[0] ^= 0xFF;
 
-        // While pinned without `FILE_SHARE_DELETE`, external delete/rename MUST fail!
+        // The pin denies write sharing: the verified object cannot be rewritten in place.
         assert!(
-            std::fs::remove_file(root.join("file.txt")).is_err(),
-            "pinned item handle must block external delete before shell handoff"
-        );
-        assert!(
-            std::fs::rename(root.join("file.txt"), root.join("renamed.txt")).is_err(),
-            "pinned item handle must block external rename before shell handoff"
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("file.txt"))
+                .is_err(),
+            "pinned item handle must block writes"
         );
 
         let res = recycle_bin_delete_items(
@@ -1295,6 +1355,68 @@ mod tests {
         assert_eq!(
             recycled_count, 2,
             "both verified items must be restorable in Recycle Bin: {res:?}"
+        );
+        assert!(res.replaced_after_check.is_empty(), "{res:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An item swapped for another object after `PreDeleteItem` approved it is caught through the
+    /// pinned handle: the shell recycled the replacement (restorable), the original is untouched
+    /// at its new name, and the item is reported.
+    #[test]
+    fn item_replaced_after_pre_delete_is_reported_and_original_survives() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "qx_win_replaced_recycle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("victim.txt"), b"ORIGINAL").unwrap();
+        let pinned = make_pinned(&root, "victim.txt");
+
+        let root_c = root.clone();
+        let swapped = Arc::new(AtomicBool::new(false));
+        let swapped_c = Arc::clone(&swapped);
+        let res = recycle_items(
+            0,
+            vec![pinned],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some(Box::new(move |_| {
+                let ok = std::fs::rename(root_c.join("victim.txt"), root_c.join("aside.txt"))
+                    .is_ok()
+                    && std::fs::write(root_c.join("victim.txt"), b"REPLACEMENT").is_ok();
+                swapped_c.store(ok, Ordering::Release);
+            })),
+        )
+        .unwrap();
+        let recycled: Vec<Vec<u8>> = res
+            .events
+            .iter()
+            .filter_map(|e| e.newly_created_path.as_ref())
+            .filter_map(|p| std::fs::read(PathBuf::from(String::from_utf16_lossy(p))).ok())
+            .collect();
+        cleanup_recycled(&res.events);
+
+        assert!(swapped.load(Ordering::Acquire), "test must swap the item");
+        assert_eq!(
+            std::fs::read(root.join("aside.txt")).unwrap(),
+            b"ORIGINAL",
+            "the verified original must survive"
+        );
+        assert_eq!(res.replaced_after_check.len(), 1, "{res:?}");
+        // Whatever the shell took is the replacement, and it is restorable.
+        assert!(
+            recycled.iter().all(|b| b.as_slice() == b"REPLACEMENT"),
+            "{recycled:?}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

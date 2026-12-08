@@ -9,7 +9,7 @@ use std::cell::Cell;
 
 use qx_core::file_ops::{
     ConflictChoice, ConflictDecision, CreatedDestRecord, FileOpReport, NonRecyclableDecision,
-    OpKind, ReadOnlyDecision, SkipReason,
+    OpKind, PartialMoveReason, ReadOnlyDecision, SkipReason,
 };
 use qx_win::gdi::rgb;
 use qx_win::text::equals_ignore_case;
@@ -440,14 +440,24 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
         return FileOpBanner::Hidden;
     }
 
+    let uncertain = report
+        .partial_moves
+        .iter()
+        .filter(|p| matches!(p.reason, PartialMoveReason::ClearDeleteMarkFailed(_)))
+        .count();
     let mut parts: Vec<String> = Vec::new();
     if report.cancelled {
         parts.push(format!("Cancelled ({} completed)", report.succeeded));
     } else if !report.partial_moves.is_empty() {
+        let kept = report.partial_moves.len() - uncertain;
         parts.push(format!(
-            "Partial move: {} moved, {} kept at source (source kept, copy kept)",
-            report.succeeded,
-            report.partial_moves.len()
+            "Partial move: {} moved, {kept} kept at source (source kept, copy kept)",
+            report.succeeded
+        ));
+    }
+    if uncertain > 0 {
+        parts.push(format!(
+            "{uncertain} source(s) may already be gone: the copy is kept and is not offered for removal"
         ));
     } else if report.succeeded > 0 {
         parts.push(format!("Completed: {}", report.succeeded));

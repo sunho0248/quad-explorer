@@ -72,6 +72,8 @@ const WM_APP_UIA_INVOKE: u32 = WM_APP + 4;
 const WM_APP_PERF: u32 = WM_APP + 5;
 /// Posted by `FileOpQueue` whenever a progress update, interactive prompt, or completion arrives.
 const WM_APP_FILEOP: u32 = WM_APP + 6;
+/// An identity capture was refused because `MAX_PENDING_CAPTURES` were already in flight.
+const WM_APP_CAPTURE_REFUSED: u32 = WM_APP + 7;
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -138,31 +140,80 @@ struct InternalDrag {
     is_copy: bool,
 }
 
-/// Action waiting on an off-UI-thread `JobKind::CaptureSelection` result from `IoPool`.
-enum PendingCapture {
-    Delete {
-        items: Vec<(WidePath, Vec<u16>)>,
-        permanent: bool,
-    },
-    Submit {
-        request: FileOpRequest,
-    },
-    Clipboard {
-        pending_pastes: Vec<FileOpRequest>,
-    },
+/// Where an off-UI-thread `JobKind::CaptureSelection` result is stored besides the issued
+/// operations waiting on it (`IssuedOps`).
+enum CaptureStore {
+    /// Only issued operations use it (or its owner went away).
+    None,
+    Clipboard,
     InlineRename {
         pane_id: usize,
-        pending_commit: Option<FileOpRequest>,
     },
-    InternalDrag {
-        pending_drop: Option<FileOpRequest>,
-    },
+    InternalDrag,
 }
 
+/// A capture in flight. It stays here until `IoPool` answers its request ID (it answers every
+/// request, also when cancelled or dropped), so the count below is the real backlog.
 struct PendingCaptureEntry {
     request_id: u64,
     cancel: CancelToken,
-    action: PendingCapture,
+    store: CaptureStore,
+}
+
+/// Captures beyond this are refused with a banner instead of piling up behind a slow share.
+const MAX_PENDING_CAPTURES: usize = 32;
+
+/// A file operation the user issued, waiting for its turn to enter the `FileOpQueue`.
+enum IssuedAction {
+    Submit {
+        request: FileOpRequest,
+        require_identities: bool,
+    },
+    ConfirmPermanentDelete {
+        items: Vec<(WidePath, Vec<u16>)>,
+    },
+}
+
+enum Need {
+    Ready(Vec<Option<VerifiedIdentity>>),
+    Capture(u64),
+}
+
+/// Operations in the order the user issued them. Only the head is ever dispatched, so a slow
+/// identity capture can never let a later command overtake an earlier one.
+#[derive(Default)]
+struct IssuedOps {
+    ops: std::collections::VecDeque<(IssuedAction, Need)>,
+}
+
+impl IssuedOps {
+    fn push(&mut self, action: IssuedAction, need: Need) {
+        self.ops.push_back((action, need));
+    }
+
+    fn waits_on(&self, request_id: u64) -> bool {
+        self.ops
+            .iter()
+            .any(|(_, n)| matches!(n, Need::Capture(id) if *id == request_id))
+    }
+
+    fn fill(&mut self, request_id: u64, identities: &[Option<VerifiedIdentity>]) {
+        for (_, need) in &mut self.ops {
+            if matches!(need, Need::Capture(id) if *id == request_id) {
+                *need = Need::Ready(identities.to_vec());
+            }
+        }
+    }
+
+    fn pop_ready(&mut self) -> Option<(IssuedAction, Vec<Option<VerifiedIdentity>>)> {
+        if !matches!(self.ops.front(), Some((_, Need::Ready(_)))) {
+            return None;
+        }
+        match self.ops.pop_front()? {
+            (action, Need::Ready(ids)) => Some((action, ids)),
+            (_, Need::Capture(_)) => None,
+        }
+    }
 }
 
 /// Startup configuration parsed from command-line arguments.
@@ -206,6 +257,10 @@ struct App {
     drag: Option<InternalDrag>,
     next_capture_id: u64,
     pending_captures: Vec<PendingCaptureEntry>,
+    issued: IssuedOps,
+    /// Set while the permanent-delete confirmation for the head operation is open, so a nested
+    /// message loop never dispatches later operations ahead of it.
+    confirm_open: bool,
     dragging_splitter: Option<SplitterAxis>,
     hover_splitter: Option<SplitterAxis>,
     client_w: i32,
@@ -236,14 +291,19 @@ impl App {
 
     /// Submits an off-UI-thread selection identity capture on `IoPool` and records its follow-up
     /// action so no filesystem open or metadata query ever runs on the UI thread.
+    /// Returns `None` (and shows a banner) when `MAX_PENDING_CAPTURES` are already in flight.
     fn enqueue_identity_capture(
         &mut self,
         pane_id: usize,
         parent: WidePath,
         local_dir: Option<Vec<u16>>,
         names: Vec<Vec<u16>>,
-        action: PendingCapture,
-    ) -> u64 {
+        store: CaptureStore,
+    ) -> Option<u64> {
+        if self.pending_captures.len() >= MAX_PENDING_CAPTURES {
+            post_message(self.main_hwnd, WM_APP_CAPTURE_REFUSED, WPARAM(0), LPARAM(0));
+            return None;
+        }
         let request_id = self.next_capture_id;
         self.next_capture_id = self.next_capture_id.saturating_add(1);
         let cancel = self
@@ -252,20 +312,37 @@ impl App {
         self.pending_captures.push(PendingCaptureEntry {
             request_id,
             cancel,
-            action,
+            store,
         });
-        request_id
+        Some(request_id)
     }
 
+    /// Detaches the capture from its owner. It is cancelled unless an issued operation still
+    /// waits on it; the entry itself is released when `IoPool` answers the request ID.
     fn cancel_pending_capture(&mut self, request_id: u64) {
-        if let Some(pos) = self
+        let waited_on = self.issued.waits_on(request_id);
+        if let Some(e) = self
             .pending_captures
-            .iter()
-            .position(|e| e.request_id == request_id)
+            .iter_mut()
+            .find(|e| e.request_id == request_id)
         {
-            let entry = self.pending_captures.swap_remove(pos);
-            entry.cancel.cancel();
+            e.store = CaptureStore::None;
+            if !waited_on {
+                e.cancel.cancel();
+            }
         }
+    }
+
+    /// Queues `action` behind every earlier issued operation. A capture that is no longer in
+    /// flight can never answer, so it degrades to "no identities" (items skipped and reported).
+    fn issue(&mut self, action: IssuedAction, need: Need) {
+        let need = match need {
+            Need::Capture(id) if !self.pending_captures.iter().any(|e| e.request_id == id) => {
+                Need::Ready(Vec::new())
+            }
+            n => n,
+        };
+        self.issued.push(action, need);
     }
 
     fn evict_hidden_tabs(&mut self) {
@@ -636,6 +713,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         drag: None,
         next_capture_id: 1,
         pending_captures: Vec::new(),
+        issued: IssuedOps::default(),
+        confirm_open: false,
         dragging_splitter: None,
         hover_splitter: None,
         client_w,
@@ -1235,21 +1314,8 @@ fn cycle_active_pane(forward: bool) {
 }
 
 fn drain_io_events() {
-    enum CapturedAction {
-        ConfirmPermanentDelete {
-            owner: HWND,
-            items: Vec<(WidePath, Vec<u16>)>,
-            identities: Vec<Option<VerifiedIdentity>>,
-        },
-        SubmitVerified {
-            request: FileOpRequest,
-            identities: Vec<Option<VerifiedIdentity>>,
-        },
-    }
-
     let mut syncs = Vec::new();
     let mut ui_syncs = Vec::new();
-    let mut captured_actions = Vec::new();
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return;
@@ -1358,72 +1424,32 @@ fn drain_io_events() {
                         continue;
                     };
                     let entry = app.pending_captures.swap_remove(pos);
-                    match entry.action {
-                        PendingCapture::Delete { items, permanent } => {
-                            if permanent {
-                                captured_actions.push(CapturedAction::ConfirmPermanentDelete {
-                                    owner: app.main_hwnd,
-                                    items,
-                                    identities,
-                                });
-                            } else {
-                                captured_actions.push(CapturedAction::SubmitVerified {
-                                    request: FileOpRequest::RecycleBinDelete { items },
-                                    identities,
-                                });
-                            }
-                        }
-                        PendingCapture::Submit { request } => {
-                            captured_actions.push(CapturedAction::SubmitVerified {
-                                request,
-                                identities,
-                            });
-                        }
-                        PendingCapture::Clipboard { pending_pastes } => {
+                    match entry.store {
+                        CaptureStore::None => {}
+                        CaptureStore::Clipboard => {
                             if let Some(ref mut clip) = app.clipboard
                                 && clip.capture_id == request_id
                             {
                                 clip.expected_identities = Some(identities.clone());
                             }
-                            for request in pending_pastes {
-                                captured_actions.push(CapturedAction::SubmitVerified {
-                                    request,
-                                    identities: identities.clone(),
-                                });
-                            }
                         }
-                        PendingCapture::InlineRename {
-                            pane_id,
-                            pending_commit,
-                        } => {
-                            let captured = identities.into_iter().next().flatten();
+                        CaptureStore::InlineRename { pane_id } => {
                             if let Some(pane) = app.panes.iter_mut().find(|p| p.id == pane_id)
                                 && let Some(ref mut ren) = pane.rename_edit
                                 && ren.capture_id == request_id
                             {
-                                ren.expected_identity = Some(captured);
-                            }
-                            if let Some(request) = pending_commit {
-                                captured_actions.push(CapturedAction::SubmitVerified {
-                                    request,
-                                    identities: vec![captured],
-                                });
+                                ren.expected_identity = Some(identities.first().copied().flatten());
                             }
                         }
-                        PendingCapture::InternalDrag { pending_drop } => {
+                        CaptureStore::InternalDrag => {
                             if let Some(ref mut drag) = app.drag
                                 && drag.capture_id == Some(request_id)
                             {
                                 drag.expected_identities = Some(identities.clone());
                             }
-                            if let Some(request) = pending_drop {
-                                captured_actions.push(CapturedAction::SubmitVerified {
-                                    request,
-                                    identities,
-                                });
-                            }
                         }
                     }
+                    app.issued.fill(request_id, &identities);
                 }
                 LoadEvent::Error {
                     pane_id,
@@ -1456,23 +1482,7 @@ fn drain_io_events() {
     for u in ui_syncs {
         u.apply();
     }
-    for action in captured_actions {
-        match action {
-            CapturedAction::SubmitVerified {
-                request,
-                identities,
-            } => {
-                submit_file_op_verified(request, identities, true);
-            }
-            CapturedAction::ConfirmPermanentDelete {
-                owner,
-                items,
-                identities,
-            } => {
-                confirm_and_submit_permanent_delete(owner, items, identities);
-            }
-        }
-    }
+    pump_issued_ops();
 }
 
 fn drain_watch_events() {
@@ -1748,7 +1758,70 @@ fn close_all_inline_renames() {
 }
 
 fn submit_file_op(request: FileOpRequest) {
-    submit_file_op_verified(request, Vec::new(), false);
+    issue_ops(|app| {
+        app.issue(
+            IssuedAction::Submit {
+                request,
+                require_identities: false,
+            },
+            Need::Ready(Vec::new()),
+        );
+    });
+}
+
+/// Runs `f` on `App` (to issue operations), then dispatches whatever is ready, in issue order.
+fn issue_ops(f: impl FnOnce(&mut App)) {
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() {
+            f(app);
+        }
+    });
+    pump_issued_ops();
+}
+
+/// Moves ready operations from the head of `App::issued` into the `FileOpQueue`, in issue order.
+/// Stops at the first operation still waiting for its identity capture.
+fn pump_issued_ops() {
+    loop {
+        let next = APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut()?;
+            if app.confirm_open {
+                return None;
+            }
+            let (action, ids) = app.issued.pop_ready()?;
+            match action {
+                IssuedAction::Submit {
+                    request,
+                    require_identities,
+                } => {
+                    let opts = FileOpOptions {
+                        owner_hwnd_raw: app.main_hwnd.0 as usize,
+                        expected_identities: ids,
+                        require_identities,
+                        ..Default::default()
+                    };
+                    let _ = app.file_ops.submit(request, opts);
+                    Some(None)
+                }
+                IssuedAction::ConfirmPermanentDelete { items } => {
+                    app.confirm_open = true;
+                    Some(Some((app.main_hwnd, items, ids)))
+                }
+            }
+        });
+        match next {
+            None => return,
+            Some(None) => {}
+            Some(Some((owner, items, ids))) => {
+                confirm_and_submit_permanent_delete(owner, items, ids);
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut() {
+                        app.confirm_open = false;
+                    }
+                });
+            }
+        }
+    }
 }
 
 fn submit_file_op_verified(
@@ -1768,6 +1841,27 @@ fn submit_file_op_verified(
     });
 }
 
+/// Shows a warning summary in the file-op strip (from the UI thread, outside any `APP` borrow).
+fn show_warning_banner(text: &str) {
+    let main_hwnd = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let was_vis = app.file_op_banner.is_visible();
+        app.file_op_banner = FileOpBanner::Summary {
+            text: text.encode_utf16().collect(),
+            is_warning: true,
+            unmoved_created_copies: Vec::new(),
+        };
+        Some((app.main_hwnd, !was_vis))
+    });
+    if let Some((hwnd, layout_changed)) = main_hwnd {
+        if layout_changed {
+            reposition_panes();
+        } else {
+            invalidate_rect(hwnd, None);
+        }
+    }
+}
+
 fn confirm_and_submit_permanent_delete(
     owner: HWND,
     items: Vec<(WidePath, Vec<u16>)>,
@@ -1785,26 +1879,9 @@ fn confirm_and_submit_permanent_delete(
 
     if verified_names.is_empty() {
         // Never confirm or execute permanent deletion when no item's File ID could be verified.
-        let main_hwnd = APP.with_borrow_mut(|slot| {
-            let app = slot.as_mut()?;
-            let was_vis = app.file_op_banner.is_visible();
-            let text = format!(
-                "Permanent delete skipped: could not verify identity of {unverified_count} item(s)."
-            );
-            app.file_op_banner = FileOpBanner::Summary {
-                text: text.encode_utf16().collect(),
-                is_warning: true,
-                unmoved_created_copies: Vec::new(),
-            };
-            Some((app.main_hwnd, !was_vis))
-        });
-        if let Some((hwnd, layout_changed)) = main_hwnd {
-            if layout_changed {
-                reposition_panes();
-            } else {
-                invalidate_rect(hwnd, None);
-            }
-        }
+        show_warning_banner(&format!(
+            "Permanent delete skipped: could not verify identity of {unverified_count} item(s)."
+        ));
         return;
     }
 
@@ -1853,32 +1930,20 @@ fn copy_or_cut_selected(pane_index: usize, is_cut: bool) {
         if names.is_empty() {
             return;
         }
-        if let Some(old_clip) = app.clipboard.take() {
-            // Cancel superseded clipboard capture only if no paste is waiting on it.
-            let has_waiting_paste = app.pending_captures.iter().any(|e| {
-                e.request_id == old_clip.capture_id
-                    && matches!(
-                        e.action,
-                        PendingCapture::Clipboard {
-                            ref pending_pastes
-                        } if !pending_pastes.is_empty()
-                    )
-            });
-            if !has_waiting_paste {
-                app.cancel_pending_capture(old_clip.capture_id);
-            }
-        }
         let items: Vec<(WidePath, Vec<u16>)> =
             names.iter().map(|n| (parent.clone(), n.clone())).collect();
-        let capture_id = app.enqueue_identity_capture(
+        let Some(capture_id) = app.enqueue_identity_capture(
             pane_id,
             parent,
             local_dir,
             names,
-            PendingCapture::Clipboard {
-                pending_pastes: Vec::new(),
-            },
-        );
+            CaptureStore::Clipboard,
+        ) else {
+            return;
+        };
+        if let Some(old_clip) = app.clipboard.take() {
+            app.cancel_pending_capture(old_clip.capture_id);
+        }
         app.clipboard = Some(ClipboardItems {
             capture_id,
             items,
@@ -1889,12 +1954,15 @@ fn copy_or_cut_selected(pane_index: usize, is_cut: bool) {
 }
 
 fn paste_into_pane(pane_index: usize) {
-    let ready = APP.with_borrow_mut(|slot| {
-        let app = slot.as_mut()?;
-        let dst = app.panes.get(pane_index)?.path().clone();
-        let clip = app.clipboard.clone()?;
+    issue_ops(|app| {
+        let Some(dst) = app.panes.get(pane_index).map(|p| p.path().clone()) else {
+            return;
+        };
+        let Some(clip) = app.clipboard.clone() else {
+            return;
+        };
         if clip.items.is_empty() {
-            return None;
+            return;
         }
         let req = if clip.is_cut {
             app.clipboard = None;
@@ -1908,24 +1976,18 @@ fn paste_into_pane(pane_index: usize) {
                 dst_dir: dst,
             }
         };
-        if let Some(ids) = clip.expected_identities {
-            return Some((req, ids));
-        }
-        if let Some(entry) = app
-            .pending_captures
-            .iter_mut()
-            .find(|e| e.request_id == clip.capture_id)
-            && let PendingCapture::Clipboard {
-                ref mut pending_pastes,
-            } = entry.action
-        {
-            pending_pastes.push(req);
-        }
-        None
+        let need = match clip.expected_identities {
+            Some(ids) => Need::Ready(ids),
+            None => Need::Capture(clip.capture_id),
+        };
+        app.issue(
+            IssuedAction::Submit {
+                request: req,
+                require_identities: true,
+            },
+            need,
+        );
     });
-    if let Some((r, ids)) = ready {
-        submit_file_op_verified(r, ids, true);
-    }
 }
 
 fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
@@ -1965,13 +2027,17 @@ fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
                 dst_dir: dst,
             }
         };
-        let _ = app.enqueue_identity_capture(
-            pane_id,
-            parent,
-            local_dir,
-            names,
-            PendingCapture::Submit { request },
-        );
+        if let Some(cid) =
+            app.enqueue_identity_capture(pane_id, parent, local_dir, names, CaptureStore::None)
+        {
+            app.issue(
+                IssuedAction::Submit {
+                    request,
+                    require_identities: true,
+                },
+                Need::Capture(cid),
+            );
+        }
     });
 }
 
@@ -1994,13 +2060,19 @@ fn delete_selected(pane_index: usize, permanent: bool) {
             names.iter().map(|n| (parent.clone(), n.clone())).collect();
         // Capture verified parent + item File IDs on an I/O worker BEFORE any confirmation dialog
         // or queue wait so the UI thread never performs synchronous filesystem I/O.
-        let _ = app.enqueue_identity_capture(
-            pane_id,
-            parent,
-            local_dir,
-            names,
-            PendingCapture::Delete { items, permanent },
-        );
+        if let Some(cid) =
+            app.enqueue_identity_capture(pane_id, parent, local_dir, names, CaptureStore::None)
+        {
+            let action = if permanent {
+                IssuedAction::ConfirmPermanentDelete { items }
+            } else {
+                IssuedAction::Submit {
+                    request: FileOpRequest::RecycleBinDelete { items },
+                    require_identities: true,
+                }
+            };
+            app.issue(action, Need::Capture(cid));
+        }
     });
 }
 
@@ -2042,11 +2114,8 @@ fn start_inline_rename(pane_index: usize) {
             parent_path.clone(),
             local_dir,
             vec![old_name.clone()],
-            PendingCapture::InlineRename {
-                pane_id,
-                pending_commit: None,
-            },
-        );
+            CaptureStore::InlineRename { pane_id },
+        )?;
         Some((
             pane_id,
             pane_hwnd,
@@ -2163,24 +2232,22 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
         let will_commit = new_name
             .as_ref()
             .is_some_and(|n| !n.is_empty() && n != &inline.old_name);
-        if will_commit {
-            if inline.expected_identity.is_none()
-                && let Some(new_name_v) = new_name.clone()
-                && let Some(entry) = app
-                    .pending_captures
-                    .iter_mut()
-                    .find(|e| e.request_id == inline.capture_id)
-                && let PendingCapture::InlineRename {
-                    ref mut pending_commit,
-                    ..
-                } = entry.action
-            {
-                *pending_commit = Some(FileOpRequest::Rename {
-                    parent: inline.parent_path.clone(),
-                    old_name: inline.old_name.clone(),
-                    new_name: new_name_v,
-                });
-            }
+        if will_commit && let Some(new_name_v) = new_name.clone() {
+            let need = match inline.expected_identity {
+                Some(id) => Need::Ready(vec![id]),
+                None => Need::Capture(inline.capture_id),
+            };
+            app.issue(
+                IssuedAction::Submit {
+                    request: FileOpRequest::Rename {
+                        parent: inline.parent_path.clone(),
+                        old_name: inline.old_name.clone(),
+                        new_name: new_name_v,
+                    },
+                    require_identities: true,
+                },
+                need,
+            );
         } else {
             app.cancel_pending_capture(inline.capture_id);
         }
@@ -2189,31 +2256,13 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
     let Some((pane_hwnd, inline)) = taken else {
         return;
     };
-    let parent = inline.parent_path.clone();
-    let old_name = inline.old_name.clone();
-    let expected_identity = inline.expected_identity;
     drop(inline);
 
     if refocus_pane {
         set_focus(pane_hwnd);
     }
     invalidate_rect(pane_hwnd, None);
-
-    if let Some(new_name) = new_name
-        && !new_name.is_empty()
-        && new_name != old_name
-        && let Some(captured_id) = expected_identity
-    {
-        submit_file_op_verified(
-            FileOpRequest::Rename {
-                parent,
-                old_name,
-                new_name,
-            },
-            vec![captured_id],
-            true,
-        );
-    }
+    pump_issued_ops();
 }
 
 extern "system" fn rename_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2686,14 +2735,13 @@ fn update_internal_drag(screen_pt: POINT) {
             }
             drag.active = true;
             if drag.capture_id.is_none() && drag.expected_identities.is_none() {
-                let cid = app.enqueue_identity_capture(
+                drag.capture_id = app.enqueue_identity_capture(
                     drag.src_pane_id,
                     drag.src_path.clone(),
                     drag.src_local_dir.clone(),
                     drag.items.clone(),
-                    PendingCapture::InternalDrag { pending_drop: None },
+                    CaptureStore::InternalDrag,
                 );
-                drag.capture_id = Some(cid);
             }
         }
 
@@ -2787,7 +2835,6 @@ fn finish_internal_drag() {
         let drag = app.drag.take()?;
         let mut dirty = clear_all_drop_highlights(app);
         let mut sync = None;
-        let mut req = None;
 
         if drag.active {
             if let Some(dst) = drag.target_dir
@@ -2810,19 +2857,19 @@ fn finish_internal_drag() {
                         dst_dir: dst,
                     }
                 };
-                if let Some(ids) = drag.expected_identities {
-                    req = Some((op_req, ids));
-                } else if let Some(cid) = drag.capture_id
-                    && let Some(entry) = app
-                        .pending_captures
-                        .iter_mut()
-                        .find(|e| e.request_id == cid)
-                    && let PendingCapture::InternalDrag {
-                        ref mut pending_drop,
-                    } = entry.action
-                {
-                    *pending_drop = Some(op_req);
-                }
+                let need = match (drag.expected_identities, drag.capture_id) {
+                    (Some(ids), _) => Need::Ready(ids),
+                    (None, Some(cid)) => Need::Capture(cid),
+                    // Capture refused (backlog full): items are skipped and reported.
+                    (None, None) => Need::Ready(Vec::new()),
+                };
+                app.issue(
+                    IssuedAction::Submit {
+                        request: op_req,
+                        require_identities: true,
+                    },
+                    need,
+                );
             } else if let Some(cid) = drag.capture_id {
                 app.cancel_pending_capture(cid);
             }
@@ -2837,10 +2884,10 @@ fn finish_internal_drag() {
                 dirty.push(pane.hwnd());
             }
         }
-        Some((dirty, sync, req))
+        Some((dirty, sync))
     });
 
-    if let Some((dirty, sync, req)) = outcome {
+    if let Some((dirty, sync)) = outcome {
         release_capture();
         if let Some(s) = sync {
             s.apply();
@@ -2848,9 +2895,7 @@ fn finish_internal_drag() {
         for h in dirty {
             invalidate_rect(h, None);
         }
-        if let Some((r, ids)) = req {
-            submit_file_op_verified(r, ids, true);
-        }
+        pump_issued_ops();
     }
 }
 
@@ -3299,6 +3344,12 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_APP_FILEOP => {
             drain_file_op_events();
+            LRESULT(0)
+        }
+        WM_APP_CAPTURE_REFUSED => {
+            show_warning_banner(
+                "Too many operations are waiting for file identity checks. Try again shortly.",
+            );
             LRESULT(0)
         }
         WM_APP_PERF => {
@@ -6267,6 +6318,103 @@ mod tests {
             wait_until(Duration::from_secs(5), || !pane_has_name(0, "beta.txt")),
             "permanent delete must remove item from pane 0 via watcher"
         );
+
+        shutdown_main_window(main_win);
+    }
+
+    fn select_only(pane_idx: usize, name: &str) {
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let want: Vec<u16> = name.encode_utf16().collect();
+            let idx = app.panes[pane_idx]
+                .listing()
+                .find_index_by_name(&want)
+                .unwrap();
+            let row = app.panes[pane_idx].view().row_of_entry(idx).unwrap();
+            let _ = app.panes[pane_idx].select_row(Some(row), &app.theme);
+        });
+    }
+
+    /// Operations enter the `FileOpQueue` in the order the user issued them: a fast identity
+    /// capture issued second never lets its operation overtake one whose capture is still slow.
+    #[test]
+    fn slow_capture_followed_by_fast_one_runs_in_issue_order() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-ui-issue-order", 0);
+        let dir_a = root.0.join("pane_a");
+        let dir_b = root.0.join("pane_b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::fs::write(dir_a.join("alpha.txt"), b"alpha").unwrap();
+        std::fs::write(dir_a.join("beta.txt"), b"beta").unwrap();
+        let wp_a = WidePath::from_os_str(dir_a.as_os_str()).unwrap();
+        let wp_b = WidePath::from_os_str(dir_b.as_os_str()).unwrap();
+
+        // Capture #1 (issued first) is held until released; capture #2 finishes at once.
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&release);
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_a, wp_b],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks {
+                    capture_hook: Some(Arc::new(move |id, _| {
+                        while id == 1 && !gate.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    })),
+                    ..Default::default()
+                },
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 2)
+            })
+        }));
+
+        select_only(0, "alpha.txt");
+        transfer_to_other_pane(0, false); // copy alpha -> B (slow capture)
+        select_only(0, "beta.txt");
+        transfer_to_other_pane(0, true); // move beta -> B (fast capture)
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        a.pending_captures.len() == 1 && a.pending_captures[0].request_id == 1
+                    })
+                })
+            }),
+            "the fast capture must finish while the slow one is held"
+        );
+        let _ = wait_until(Duration::from_millis(300), || false);
+        let waiting = APP.with_borrow(|s| s.as_ref().map(|a| a.issued.ops.len()));
+        assert_eq!(
+            waiting,
+            Some(2),
+            "nothing may enter the FIFO ahead of the slow op"
+        );
+        assert!(
+            dir_a.join("beta.txt").exists() && !dir_b.join("beta.txt").exists(),
+            "the later move must not overtake the earlier copy"
+        );
+
+        release.store(true, Ordering::Release);
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                dir_b.join("alpha.txt").exists()
+                    && dir_b.join("beta.txt").exists()
+                    && !dir_a.join("beta.txt").exists()
+            }),
+            "both operations must run once the slow capture is ready"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.issued.ops.is_empty())));
 
         shutdown_main_window(main_win);
     }

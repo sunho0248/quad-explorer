@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use qx_win::file_ops::{
     AlignedBuffer, AttributeTagInfo, BasicFileInfo, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FileIdentity, OpenAccess, ReparseKind,
-    ShareMode, StreamInfo, VolumeStreamSupport, create_relative_dir_exclusive,
+    Sha256, ShareMode, StreamInfo, VolumeStreamSupport, create_relative_dir_exclusive,
     create_relative_file_exclusive, create_relative_stream_exclusive, delete_by_handle_posix,
     enumerate_streams, flush_handle, get_reparse_point_raw, list_dir_children_with_ids,
     open_existing_dir_follow, open_relative_existing, open_relative_stream_existing,
@@ -871,6 +871,12 @@ pub struct FileOpTestHooks {
     pub inject_flush_error: Option<ErrorInjectHook>,
     /// Injects a Win32 error code when enumerating streams on a source file or folder.
     pub inject_stream_enum_error: Option<ErrorInjectHook>,
+    /// Injects a Win32 error code when clearing a source delete mark during a move rollback.
+    pub inject_clear_mark_error: Option<ErrorInjectHook>,
+    /// Overrides the stream capability reported for a source folder being moved.
+    pub source_dir_stream_support: Option<VolumeStreamSupport>,
+    /// Fires after a moved link's destination was re-checked, right before the source delete.
+    pub after_link_dest_check: Option<PathHook>,
     /// Injects `ERROR_PRIVILEGE_NOT_HELD` when creating a symlink reparse point.
     pub inject_symlink_privilege_denied: Option<ErrorInjectHook>,
     /// Overrides the per-item Recycle Bin availability pre-check for deterministic testing.
@@ -2027,15 +2033,15 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 continue;
             };
 
-            // Open with `FileRead` (includes `FILE_READ_DATA` / `FILE_LIST_DIRECTORY` so NTFS
-            // strictly enforces `ShareMode::ReadWrite`, blocking concurrent delete/rename). Fall
-            // back to `FileDeleteOnly` (which also enforces `ShareMode::ReadWrite`) for delete-only
-            // ACLs or write-locked handles without read sharing.
+            // Open with `FileRead` and read + delete sharing (no write sharing): the handle stays
+            // bound to the verified object through the shell's delete, which may move or delete it
+            // but not rewrite it. Fall back to an attributes-only handle (binds identity, blocks
+            // nothing) for read-denied ACLs or items held open for writing.
             let item_h = match open_relative_existing(
                 &parent_h,
                 &cand.leaf_name,
                 OpenAccess::FileRead,
-                ShareMode::ReadWrite,
+                ShareMode::ReadDelete,
                 false,
             ) {
                 Ok(h) => Some(h),
@@ -2045,8 +2051,8 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                     open_relative_existing(
                         &parent_h,
                         &cand.leaf_name,
-                        OpenAccess::FileDeleteOnly,
-                        ShareMode::ReadWrite,
+                        OpenAccess::ReparseRead,
+                        ShareMode::All,
                         false,
                     )
                     .ok()
@@ -2112,6 +2118,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             events: Vec::new(),
             parse_failures: Vec::new(),
             identity_mismatches: Vec::new(),
+            replaced_after_check: Vec::new(),
             aborted: was_cancelled,
             overall_hr: 0,
         }
@@ -2145,6 +2152,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                         events: Vec::new(),
                         parse_failures: Vec::new(),
                         identity_mismatches: Vec::new(),
+                        replaced_after_check: Vec::new(),
                         aborted: run.is_cancelled(),
                         overall_hr: e.code() as i32,
                     }
@@ -2156,6 +2164,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 events: Vec::new(),
                 parse_failures: Vec::new(),
                 identity_mismatches: Vec::new(),
+                replaced_after_check: Vec::new(),
                 aborted: false,
                 overall_hr: -1,
             }
@@ -2163,6 +2172,13 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     };
     drop(pinned_parents);
 
+    for replaced in &shell_res.replaced_after_check {
+        run.report.failed.push(FailedItem {
+            path: String::from_utf16_lossy(replaced),
+            op: "recycle_item_replaced",
+            code: 13, // ERROR_INVALID_DATA
+        });
+    }
     for mismatched in &shell_res.identity_mismatches {
         run.report.skipped.push(SkippedItem {
             path: String::from_utf16_lossy(mismatched),
@@ -2731,7 +2747,7 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
     }
 
     // Check & copy any named folder streams on `src_dir_h` before deleting it.
-    let vol_streams = query_volume_stream_support(src_dir_h);
+    let vol_streams = source_dir_stream_support(src_dir_h, run);
     let raw_streams = match enumerate_streams_with_hook(src_dir_h, src_full, run) {
         Ok(list) => list,
         Err(e) => {
@@ -2877,67 +2893,81 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
     // Confirm streams unchanged and directory empty before marking delete-pending, then re-verify
     // through the delete-pending handle so no late folder stream can be lost.
     if !run.is_cancelled() {
-        let check_dir_streams = |run: &mut OpRun<'_, C>| -> bool {
-            if vol_streams == VolumeStreamSupport::Supported {
-                enumerate_streams_with_hook(src_dir_h, src_full, run)
-                    .ok()
-                    .is_some_and(|list| {
-                        let mut cur: Vec<StreamManifestEntry> = list
-                            .into_iter()
-                            .filter(|s| !is_default_data_stream(&s.name))
-                            .map(|s| StreamManifestEntry::new(&s.name, s.size))
-                            .collect();
-                        cur.sort();
-                        cur == written_dir_streams
-                    })
-            } else {
-                true
-            }
-        };
-        if !check_dir_streams(run) {
+        let partial = |run: &mut OpRun<'_, C>, reason: PartialMoveReason| {
             run.report.partial_moves.push(PartialMoveItem {
                 src: src_full.to_lossy_utf8(),
                 dst: dst_sub_path.to_lossy_utf8(),
-                reason: PartialMoveReason::StreamSetChanged,
+                reason,
             });
-            drop(src_dir_streams);
-            drop(dst_dir_streams);
-            return;
-        }
-        if !list_dir_children_with_ids(src_dir_h, &run.cancel).is_ok_and(|rem| rem.is_empty()) {
-            drop(src_dir_streams);
-            drop(dst_dir_streams);
-            return;
-        }
-        if run.is_cancelled() {
+        };
+        // `Err` = the stream list cannot be proven (enumeration failed or capability Unknown).
+        let check_dir_streams = |run: &mut OpRun<'_, C>| -> Result<bool, ()> {
+            match vol_streams {
+                VolumeStreamSupport::Unsupported => Ok(true),
+                VolumeStreamSupport::Unknown => Err(()),
+                VolumeStreamSupport::Supported => {
+                    let list =
+                        enumerate_streams_with_hook(src_dir_h, src_full, run).map_err(|_| ())?;
+                    let mut cur: Vec<StreamManifestEntry> = list
+                        .into_iter()
+                        .filter(|s| !is_default_data_stream(&s.name))
+                        .map(|s| StreamManifestEntry::new(&s.name, s.size))
+                        .collect();
+                    cur.sort();
+                    Ok(cur == written_dir_streams)
+                }
+            }
+        };
+        let stream_reason = |r: Result<bool, ()>| {
+            if r.is_err() {
+                PartialMoveReason::StreamListUnavailable
+            } else {
+                PartialMoveReason::StreamSetChanged
+            }
+        };
+        let pre = check_dir_streams(run);
+        if pre != Ok(true) {
+            partial(run, stream_reason(pre));
+        } else if !list_dir_children_with_ids(src_dir_h, &run.cancel)
+            .is_ok_and(|rem| rem.is_empty())
+        {
+            // Children that stayed behind were already reported individually.
+            if run.is_cancelled() {
+                run.report.cancelled = true;
+            }
+        } else if run.is_cancelled() {
             run.report.cancelled = true;
-            drop(src_dir_streams);
-            drop(dst_dir_streams);
-            return;
-        }
-        if set_delete_pending_classic(src_dir_h, true).is_ok() {
-            let still_ok = !run.is_cancelled() && check_dir_streams(run);
-            if still_ok {
-                let _ = delete_by_handle_posix(src_dir_h);
-            } else if let Err(ce) = set_delete_pending_classic(src_dir_h, false) {
-                run.report.failed.push(FailedItem {
-                    path: src_full.to_lossy_utf8(),
-                    op: "clear_delete_pending",
-                    code: ce.code(),
-                });
-                run.report.partial_moves.push(PartialMoveItem {
-                    src: src_full.to_lossy_utf8(),
-                    dst: dst_sub_path.to_lossy_utf8(),
-                    reason: PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
-                });
-            } else if run.is_cancelled() {
+        } else if let Err(e) = set_delete_pending_classic(src_dir_h, true) {
+            partial(
+                run,
+                if e.code() == ERROR_DIR_NOT_EMPTY {
+                    PartialMoveReason::NonEmptySourceDir
+                } else {
+                    PartialMoveReason::SourceDeleteFailed(e.code())
+                },
+            );
+        } else {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(ref hook) = run.options.hooks.after_delete_mark_before_recheck {
+                hook(&src_full.display_utf16());
+            }
+            let post = check_dir_streams(run);
+            // Re-read cancellation AFTER the blocking re-enumeration.
+            let cancelled = run.is_cancelled();
+            if post == Ok(true) && !cancelled {
+                if let Err(e) = delete_by_handle_posix(src_dir_h) {
+                    // The classic mark is still set; clear it so the outcome is known.
+                    match clear_delete_mark(src_dir_h, src_full, run) {
+                        Err(ce) => report_uncertain_source(run, src_full, dst_sub_path, ce.code()),
+                        Ok(()) => partial(run, PartialMoveReason::SourceDeleteFailed(e.code())),
+                    }
+                }
+            } else if let Err(ce) = clear_delete_mark(src_dir_h, src_full, run) {
+                report_uncertain_source(run, src_full, dst_sub_path, ce.code());
+            } else if cancelled {
                 run.report.cancelled = true;
             } else {
-                run.report.partial_moves.push(PartialMoveItem {
-                    src: src_full.to_lossy_utf8(),
-                    dst: dst_sub_path.to_lossy_utf8(),
-                    reason: PartialMoveReason::StreamSetChanged,
-                });
+                partial(run, stream_reason(post));
             }
         }
     }
@@ -3274,7 +3304,7 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
     let dst_dir_id = query_file_identity(&dst_dir_h).ok();
 
     // Inspect, lock, copy, flush, and verify any named ADS on the source folder.
-    let src_dir_vol_streams = query_volume_stream_support(&src_dir_h);
+    let src_dir_vol_streams = source_dir_stream_support(&src_dir_h, run);
     let src_dir_streams_res = enumerate_streams_with_hook(&src_dir_h, src_full, run);
     let raw_dir_streams: Vec<StreamInfo> = match src_dir_streams_res {
         Ok(list) => list,
@@ -3549,9 +3579,12 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
             return false;
         }
 
+        // `Err` = the stream list cannot be proven (enumeration failed or capability Unknown).
         let verify_src_dir_streams = |run: &mut OpRun<'_, C>| -> Result<bool, ()> {
-            if src_dir_vol_streams != VolumeStreamSupport::Supported {
-                return Ok(true);
+            match src_dir_vol_streams {
+                VolumeStreamSupport::Unsupported => return Ok(true),
+                VolumeStreamSupport::Unknown => return Err(()),
+                VolumeStreamSupport::Supported => {}
             }
             let Ok(list) = enumerate_streams_with_hook(&src_dir_h, src_full, run) else {
                 return Err(());
@@ -3621,11 +3654,16 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         }
                     }
                     // Re-check folder streams and children after user approval dialog.
-                    if verify_src_dir_streams(run) != Ok(true) {
+                    let again = verify_src_dir_streams(run);
+                    if again != Ok(true) {
                         run.report.partial_moves.push(PartialMoveItem {
                             src: src_full.to_lossy_utf8(),
                             dst: dst_sub_path.to_lossy_utf8(),
-                            reason: PartialMoveReason::StreamSetChanged,
+                            reason: if again.is_err() {
+                                PartialMoveReason::StreamListUnavailable
+                            } else {
+                                PartialMoveReason::StreamSetChanged
+                            },
                         });
                         record_created_dir(run, &mut dst_dir_stream_handles);
                         return false;
@@ -3661,19 +3699,14 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                     });
                     return false;
                 }
+                #[cfg(any(test, feature = "test-hooks"))]
+                if let Some(ref hook) = run.options.hooks.after_delete_mark_before_recheck {
+                    hook(&src_full.display_utf16());
+                }
                 let post_mark_streams = verify_src_dir_streams(run);
                 if run.is_cancelled() || post_mark_streams != Ok(true) {
-                    if let Err(ce) = set_delete_pending_classic(&src_dir_h, false) {
-                        run.report.failed.push(FailedItem {
-                            path: src_full.to_lossy_utf8(),
-                            op: "clear_delete_pending",
-                            code: ce.code(),
-                        });
-                        run.report.partial_moves.push(PartialMoveItem {
-                            src: src_full.to_lossy_utf8(),
-                            dst: dst_sub_path.to_lossy_utf8(),
-                            reason: PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
-                        });
+                    if let Err(ce) = clear_delete_mark(&src_dir_h, src_full, run) {
+                        report_uncertain_source(run, src_full, &dst_sub_path, ce.code());
                     } else if run.is_cancelled() {
                         run.report.cancelled = true;
                         record_created_dir(run, &mut dst_dir_stream_handles);
@@ -3704,7 +3737,10 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         true
                     }
                     Err(e) => {
-                        let _ = set_delete_pending_classic(&src_dir_h, false);
+                        if let Err(ce) = clear_delete_mark(&src_dir_h, src_full, run) {
+                            report_uncertain_source(run, src_full, &dst_sub_path, ce.code());
+                            return false;
+                        }
                         let reason = if e.code() == ERROR_DIR_NOT_EMPTY {
                             PartialMoveReason::NonEmptySourceDir
                         } else {
@@ -3873,6 +3909,15 @@ fn transfer_junction<C: FileOpCallbacks>(
                 dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
                 reason: PartialMoveReason::DestinationChanged,
             });
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(ref hook) = run.options.hooks.after_link_dest_check {
+            hook(&src_full.display_utf16());
+        }
+        // Re-read cancellation AFTER the blocking destination checks.
+        if run.is_cancelled() {
+            run.report.cancelled = true;
             return false;
         }
         if let Err(e) = delete_by_handle_posix(src_h) {
@@ -4092,6 +4137,15 @@ fn transfer_symlink<C: FileOpCallbacks>(
                 dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
                 reason: PartialMoveReason::DestinationChanged,
             });
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(ref hook) = run.options.hooks.after_link_dest_check {
+            hook(&src_full.display_utf16());
+        }
+        // Re-read cancellation AFTER the blocking destination checks.
+        if run.is_cancelled() {
+            run.report.cancelled = true;
             return false;
         }
         if let Err(e) = delete_by_handle_posix(src_h) {
@@ -4970,47 +5024,41 @@ fn transfer_regular_file<C: FileOpCallbacks>(
         hook(&src_full.display_utf16());
     }
 
-    // Step 4c: Re-enumerate streams through the held delete-pending handle and re-check cancel +
+    // Step 4c: Re-enumerate streams through the held delete-pending handle and re-check the
     // destination; commit only on an exact match, otherwise clear delete-pending checking any error.
     let mut rollback_reason: Option<PartialMoveReason> = None;
-    let mut rollback_cancelled = false;
-    if run.is_cancelled() {
-        rollback_cancelled = true;
-    } else if !verify_committed_dest_unchanged(
-        temp_guard.handle(),
-        dst_committed_size,
-        dst_committed_basic.as_ref(),
-        dst_committed_streams.as_deref(),
-        dst_vol_streams,
-    ) {
-        rollback_reason = Some(PartialMoveReason::DestinationChanged);
-    } else {
-        match read_source_snapshot_after(&src_h, src_full, run) {
-            Ok(after_marked) => {
-                if let Step4Decision::KeepSource(reason) =
-                    decide_source_delete(&check_before, &written_manifest, &after_marked)
-                {
-                    rollback_reason = Some(reason);
+    if !run.is_cancelled() {
+        if !verify_committed_dest_unchanged(
+            temp_guard.handle(),
+            dst_committed_size,
+            dst_committed_basic.as_ref(),
+            dst_committed_streams.as_deref(),
+            dst_vol_streams,
+        ) {
+            rollback_reason = Some(PartialMoveReason::DestinationChanged);
+        } else {
+            match read_source_snapshot_after(&src_h, src_full, run) {
+                Ok(after_marked) => {
+                    if let Step4Decision::KeepSource(reason) =
+                        decide_source_delete(&check_before, &written_manifest, &after_marked)
+                    {
+                        rollback_reason = Some(reason);
+                    }
                 }
-            }
-            Err(_) => {
-                rollback_reason = Some(PartialMoveReason::StreamListUnavailable);
+                Err(_) => {
+                    rollback_reason = Some(PartialMoveReason::StreamListUnavailable);
+                }
             }
         }
     }
+    // Re-read cancellation AFTER the blocking queries above.
+    let rollback_cancelled = run.is_cancelled();
 
     if rollback_cancelled || rollback_reason.is_some() {
-        if let Err(clear_err) = set_delete_pending_classic(&src_h, false) {
-            run.report.failed.push(FailedItem {
-                path: src_full.to_lossy_utf8(),
-                op: "clear_delete_pending",
-                code: clear_err.code(),
-            });
-            record_partial(
-                run,
-                &mut dst_stream_handles,
-                PartialMoveReason::ClearDeleteMarkFailed(clear_err.code()),
-            );
+        if let Err(clear_err) = clear_delete_mark(&src_h, src_full, run) {
+            // The source may still be deleted when its handle closes: the destination may be the
+            // only copy, so it is never offered for cleanup.
+            report_uncertain_source(run, src_full, &dst_full, clear_err.code());
             return false;
         }
         if rollback_cancelled {
@@ -5027,17 +5075,8 @@ fn transfer_regular_file<C: FileOpCallbacks>(
     // Commit POSIX unlink ONLY after post-mark enumeration matched exactly, while
     // `named_src_streams`, `temp_guard`, and `dst_stream_handles` are ALL STILL HELD OPEN!
     if let Err(e) = delete_by_handle_posix(&src_h) {
-        if let Err(ce) = set_delete_pending_classic(&src_h, false) {
-            run.report.failed.push(FailedItem {
-                path: src_full.to_lossy_utf8(),
-                op: "clear_delete_pending",
-                code: ce.code(),
-            });
-            record_partial(
-                run,
-                &mut dst_stream_handles,
-                PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
-            );
+        if let Err(ce) = clear_delete_mark(&src_h, src_full, run) {
+            report_uncertain_source(run, src_full, &dst_full, ce.code());
         } else {
             record_partial(
                 run,
@@ -5062,6 +5101,56 @@ fn transfer_regular_file<C: FileOpCallbacks>(
     run.items_done += 1;
     run.report.succeeded += 1;
     true
+}
+
+/// Clears a source delete mark (`ERROR_*` injectable in tests).
+fn clear_delete_mark<C: FileOpCallbacks>(
+    handle: &WinHandle,
+    src_full: &WidePath,
+    run: &OpRun<'_, C>,
+) -> Result<(), WinError> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref hook) = run.options.hooks.inject_clear_mark_error
+        && let Some(code) = hook(&src_full.display_utf16())
+    {
+        return Err(WinError(code));
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = (src_full, run);
+    set_delete_pending_classic(handle, false)
+}
+
+fn source_dir_stream_support<C: FileOpCallbacks>(
+    handle: &WinHandle,
+    run: &OpRun<'_, C>,
+) -> VolumeStreamSupport {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = run.options.hooks.source_dir_stream_support {
+        return v;
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = run;
+    query_volume_stream_support(handle)
+}
+
+/// Reports a source whose delete mark could not be cleared: it may still be deleted when its
+/// handle closes, so the destination copy is kept and never offered for cleanup.
+fn report_uncertain_source<C: FileOpCallbacks>(
+    run: &mut OpRun<'_, C>,
+    src_full: &WidePath,
+    dst_full: &WidePath,
+    code: u32,
+) {
+    run.report.failed.push(FailedItem {
+        path: src_full.to_lossy_utf8(),
+        op: "clear_delete_pending",
+        code,
+    });
+    run.report.partial_moves.push(PartialMoveItem {
+        src: src_full.to_lossy_utf8(),
+        dst: dst_full.to_lossy_utf8(),
+        reason: PartialMoveReason::ClearDeleteMarkFailed(code),
+    });
 }
 
 fn flush_handle_with_hook<C: FileOpCallbacks>(
@@ -5300,210 +5389,20 @@ fn copy_stream_data<C: FileOpCallbacks>(
     Ok(total_written)
 }
 
-/// Minimal pure-Rust FIPS 180-4 SHA-256 hasher (zero external dependencies, zero `unsafe`).
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    const INIT: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: Self::INIT,
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (k, wi) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*k)
-                .wrapping_add(*wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    // Feed in uneven pieces so the partial-block buffering is exercised too.
+    let mut h = Sha256::new().unwrap_or_else(|e| panic!("CNG SHA-256: {e}"));
+    // Feed in uneven pieces so streaming across calls is exercised too.
     for chunk in data.chunks(37) {
-        h.update(chunk);
+        h.update(chunk)
+            .unwrap_or_else(|e| panic!("CNG SHA-256: {e}"));
     }
-    h.finalize()
+    h.finish().unwrap_or_else(|e| panic!("CNG SHA-256: {e}"))
 }
 
 fn sha256_handle(handle: &WinHandle, cancel: &AtomicBool) -> Result<[u8; 32], CopyStreamErr> {
     seek_handle(handle, 0).map_err(|e| CopyStreamErr::Io(e.code()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256::new().map_err(|e| CopyStreamErr::Io(e.code()))?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -5513,9 +5412,11 @@ fn sha256_handle(handle: &WinHandle, cancel: &AtomicBool) -> Result<[u8; 32], Co
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher
+            .update(&buf[..n])
+            .map_err(|e| CopyStreamErr::Io(e.code()))?;
     }
-    Ok(hasher.finalize())
+    hasher.finish().map_err(|e| CopyStreamErr::Io(e.code()))
 }
 
 fn verify_written_temp_file(
@@ -5577,7 +5478,7 @@ fn verify_streams_equal(
     let mut dst_abuf =
         AlignedBuffer::new(chunk_size, sector).map_err(|e| CopyStreamErr::Io(e.code()))?;
     let dst_slice = dst_abuf.as_mut_slice();
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256::new().map_err(|e| CopyStreamErr::Io(e.code()))?;
 
     let mut checked = 0u64;
     while checked < expected_len {
@@ -5608,10 +5509,12 @@ fn verify_streams_equal(
         if src_buf[..want] != dst_slice[..want] {
             return Err(CopyStreamErr::Io(13));
         }
-        hasher.update(&dst_slice[..want]);
+        hasher
+            .update(&dst_slice[..want])
+            .map_err(|e| CopyStreamErr::Io(e.code()))?;
         checked += want as u64;
     }
-    Ok(hasher.finalize())
+    hasher.finish().map_err(|e| CopyStreamErr::Io(e.code()))
 }
 
 /// Removes ONLY destination items explicitly recorded by a cancelled/partial cross-volume move
@@ -5628,6 +5531,25 @@ pub fn cleanup_unmoved_destination_copies_cancellable(
     records: &[CreatedDestRecord],
     cancel: &AtomicBool,
 ) -> (u64, u64, bool) {
+    cleanup_records(records, cancel, &|_| {})
+}
+
+/// Test entry point: `after_first_check` runs after an item's first verification, right before
+/// it is marked delete-pending.
+#[cfg(test)]
+pub(crate) fn cleanup_with_hook(
+    records: &[CreatedDestRecord],
+    cancel: &AtomicBool,
+    after_first_check: &dyn Fn(&CreatedDestRecord),
+) -> (u64, u64, bool) {
+    cleanup_records(records, cancel, after_first_check)
+}
+
+fn cleanup_records(
+    records: &[CreatedDestRecord],
+    cancel: &AtomicBool,
+    after_first_check: &dyn Fn(&CreatedDestRecord),
+) -> (u64, u64, bool) {
     let mut removed = 0u64;
     let mut failed = 0u64;
     let mut cancelled = false;
@@ -5639,7 +5561,7 @@ pub fn cleanup_unmoved_destination_copies_cancellable(
             cancelled = true;
             break;
         }
-        match remove_single_recorded_copy(rec, false, cancel) {
+        match remove_single_recorded_copy(rec, false, cancel, after_first_check) {
             CleanupItemResult::Removed => {
                 removed += 1;
                 dirs_with_deleted_children.insert(rec.parent_identity);
@@ -5658,7 +5580,12 @@ pub fn cleanup_unmoved_destination_copies_cancellable(
                 break;
             }
             let children_removed_by_us = dirs_with_deleted_children.contains(&rec.item_identity);
-            match remove_single_recorded_copy(rec, children_removed_by_us, cancel) {
+            match remove_single_recorded_copy(
+                rec,
+                children_removed_by_us,
+                cancel,
+                after_first_check,
+            ) {
                 CleanupItemResult::Removed => {
                     removed += 1;
                     dirs_with_deleted_children.insert(rec.parent_identity);
@@ -5695,6 +5622,7 @@ fn remove_single_recorded_copy(
     rec: &CreatedDestRecord,
     children_removed_by_us: bool,
     cancel: &AtomicBool,
+    after_first_check: &dyn Fn(&CreatedDestRecord),
 ) -> CleanupItemResult {
     if cancel.load(Ordering::Acquire) {
         return CleanupItemResult::Cancelled;
@@ -5792,60 +5720,12 @@ fn remove_single_recorded_copy(
         }
     }
 
-    // Verify named streams by name, length, AND SHA-256 content hash, keeping every checked stream
-    // handle held (write-denied) across the delete commit!
-    let mut pinned_streams: Vec<WinHandle> = Vec::new();
-    let cur_vol_streams = query_volume_stream_support(&item_h);
-    match &rec.expected_streams {
-        ExpectedStreams::UnsupportedVolume => {
-            if cur_vol_streams != VolumeStreamSupport::Unsupported {
-                return CleanupItemResult::RefusedOrFailed;
-            }
-        }
-        ExpectedStreams::Verified(exp_streams) => {
-            if cur_vol_streams != VolumeStreamSupport::Supported {
-                return CleanupItemResult::RefusedOrFailed;
-            }
-            let Ok(cur_list) = enumerate_streams(&item_h) else {
-                return CleanupItemResult::RefusedOrFailed;
-            };
-            let mut cur_hashes: Vec<VerifiedStreamHash> = Vec::new();
-            for st in cur_list {
-                if is_default_data_stream(&st.name) {
-                    continue;
-                }
-                if cancel.load(Ordering::Acquire) {
-                    return CleanupItemResult::Cancelled;
-                }
-                let Ok(sh) = open_relative_stream_existing(
-                    &item_h,
-                    &st.name,
-                    OpenAccess::StreamRead,
-                    ShareMode::ReadDelete,
-                ) else {
-                    return CleanupItemResult::RefusedOrFailed;
-                };
-                let Ok(sz) = query_file_size(&sh) else {
-                    return CleanupItemResult::RefusedOrFailed;
-                };
-                let hash = match sha256_handle(&sh, cancel) {
-                    Ok(h) => h,
-                    Err(CopyStreamErr::Cancelled) => return CleanupItemResult::Cancelled,
-                    Err(CopyStreamErr::Io(_)) => return CleanupItemResult::RefusedOrFailed,
-                };
-                cur_hashes.push(VerifiedStreamHash::new(&st.name, sz, hash));
-                pinned_streams.push(sh);
-            }
-            cur_hashes.sort();
-            if cur_hashes.as_slice() != exp_streams.as_slice() {
-                return CleanupItemResult::RefusedOrFailed;
-            }
-        }
-    }
-
-    if cancel.load(Ordering::Acquire) {
-        return CleanupItemResult::Cancelled;
-    }
+    // Verify named streams by name, length, AND content hash, keeping every checked stream handle
+    // held (write-denied) across the delete commit.
+    let pinned_streams = match hash_recorded_streams(rec, &item_h, None, cancel) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
 
     if tag.is_readonly() {
         // Only clear read-only if we ourselves copied the read-only attribute at creation time.
@@ -5853,16 +5733,106 @@ fn remove_single_recorded_copy(
             return CleanupItemResult::RefusedOrFailed;
         }
     }
+    after_first_check(rec);
     if cancel.load(Ordering::Acquire) {
         return CleanupItemResult::Cancelled;
     }
-    let deleted = delete_by_handle_posix(&item_h).is_ok();
-    drop(pinned_streams);
-    if deleted {
-        CleanupItemResult::Removed
-    } else {
-        CleanupItemResult::RefusedOrFailed
+
+    // Same pattern as the move's step 4: mark delete-pending (no new opens or streams from here),
+    // re-enumerate and hash through the held handles, and commit only on an exact match.
+    if set_delete_pending_classic(&item_h, true).is_err() {
+        return CleanupItemResult::RefusedOrFailed;
     }
+    let post = hash_recorded_streams(rec, &item_h, Some(&pinned_streams), cancel);
+    // Re-read cancellation AFTER the blocking re-check.
+    let verdict = match post {
+        Ok(_) if cancel.load(Ordering::Acquire) => CleanupItemResult::Cancelled,
+        Ok(_) => {
+            if delete_by_handle_posix(&item_h).is_ok() {
+                return CleanupItemResult::Removed;
+            }
+            CleanupItemResult::RefusedOrFailed
+        }
+        Err(r) => r,
+    };
+    if set_delete_pending_classic(&item_h, false).is_err() {
+        // The copy may still go when its handle closes; it is counted as not removed.
+        log::warn!(
+            "could not clear delete mark on '{}'",
+            rec.parent.join_child(&rec.leaf_name).to_lossy_utf8()
+        );
+    }
+    verdict
+}
+
+/// Hashes every named stream of `item_h` and compares the set with `rec`. The first call opens
+/// each stream write-denied and returns the handles; a re-check passes them as `pinned`, so a
+/// stream that was not there at the first call fails the match (no new stream can be opened once
+/// the item is delete-pending).
+fn hash_recorded_streams(
+    rec: &CreatedDestRecord,
+    item_h: &WinHandle,
+    pinned: Option<&[(Vec<u16>, WinHandle)]>,
+    cancel: &AtomicBool,
+) -> Result<Vec<(Vec<u16>, WinHandle)>, CleanupItemResult> {
+    let cur_vol_streams = query_volume_stream_support(item_h);
+    let exp_streams = match &rec.expected_streams {
+        ExpectedStreams::UnsupportedVolume => {
+            return if cur_vol_streams == VolumeStreamSupport::Unsupported {
+                Ok(Vec::new())
+            } else {
+                Err(CleanupItemResult::RefusedOrFailed)
+            };
+        }
+        ExpectedStreams::Verified(exp) => exp,
+    };
+    if cur_vol_streams != VolumeStreamSupport::Supported {
+        return Err(CleanupItemResult::RefusedOrFailed);
+    }
+    let cur_list = enumerate_streams(item_h).map_err(|_| CleanupItemResult::RefusedOrFailed)?;
+    let mut opened: Vec<(Vec<u16>, WinHandle)> = Vec::new();
+    let mut cur_hashes: Vec<VerifiedStreamHash> = Vec::new();
+    for st in cur_list {
+        if is_default_data_stream(&st.name) {
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(CleanupItemResult::Cancelled);
+        }
+        let lower = ascii_lower_utf16(&st.name);
+        let held = pinned.and_then(|p| p.iter().find(|(n, _)| *n == lower).map(|(_, h)| h));
+        let fresh = if pinned.is_none() {
+            Some(
+                open_relative_stream_existing(
+                    item_h,
+                    &st.name,
+                    OpenAccess::StreamRead,
+                    ShareMode::ReadDelete,
+                )
+                .map_err(|_| CleanupItemResult::RefusedOrFailed)?,
+            )
+        } else {
+            None
+        };
+        let Some(sh) = held.or(fresh.as_ref()) else {
+            return Err(CleanupItemResult::RefusedOrFailed);
+        };
+        let sz = query_file_size(sh).map_err(|_| CleanupItemResult::RefusedOrFailed)?;
+        let hash = match sha256_handle(sh, cancel) {
+            Ok(h) => h,
+            Err(CopyStreamErr::Cancelled) => return Err(CleanupItemResult::Cancelled),
+            Err(CopyStreamErr::Io(_)) => return Err(CleanupItemResult::RefusedOrFailed),
+        };
+        cur_hashes.push(VerifiedStreamHash::new(&st.name, sz, hash));
+        if let Some(h) = fresh {
+            opened.push((lower, h));
+        }
+    }
+    cur_hashes.sort();
+    if cur_hashes.as_slice() != exp_streams.as_slice() {
+        return Err(CleanupItemResult::RefusedOrFailed);
+    }
+    Ok(opened)
 }
 
 /// Best-effort pre-scan of item count and total bytes (NEVER traverses name-surrogate links!).

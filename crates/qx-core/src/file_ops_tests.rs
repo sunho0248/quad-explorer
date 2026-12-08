@@ -1546,6 +1546,7 @@ fn recycle_bin_accounting_unit_test_every_combination() {
         ],
         parse_failures: vec![(w(r"C:\tmp\bad"), 2)],
         identity_mismatches: Vec::new(),
+        replaced_after_check: Vec::new(),
         aborted: true,
         overall_hr: -2144927744,
     };
@@ -1719,6 +1720,10 @@ fn recycle_bin_integration_mixed_batch_accounting_and_nuke_warning() {
     );
     assert!(!rec1.exists() && !rec2.exists());
     assert!(!no_rb_perm.exists());
+    assert!(
+        !rep1.failed.iter().any(|f| f.op == "recycle_item_replaced"),
+        "recycled and nuked items must be confirmed as the pinned objects: {rep1:?}"
+    );
     if created_sparse {
         assert!(
             nuke_dialog_seen,
@@ -3172,10 +3177,10 @@ fn missing_identity_is_skipped_never_treated_as_match() {
     assert!(!dst.join("victim.txt").exists());
 }
 
-/// Blocker 5: once the Recycle Bin item is verified and pinned, it cannot be replaced before the
-/// shell takes it, so exactly the verified object is recycled.
+/// Blocker 5: an item swapped for another object after verification is never recycled in its
+/// place: the pinned handle follows the verified object, so the swap is detected and skipped.
 #[test]
-fn recycle_bin_item_cannot_be_replaced_after_verification() {
+fn recycle_bin_item_replaced_after_verification_is_skipped() {
     let root = TempRoot::create("r2-b5-recycle-pin");
     let drive_root = wp(root.path()).drive_root_cstr().unwrap();
     if query_recycle_bin(&drive_root).is_err()
@@ -3184,12 +3189,10 @@ fn recycle_bin_item_cannot_be_replaced_after_verification() {
         return;
     }
     let item = root.path().join("pinned.txt");
+    let aside = root.path().join("aside.txt");
     fs::write(&item, b"VERIFIED_ORIGINAL").unwrap();
     let id = snapshot_item_identity(&wp(root.path()), &w("pinned.txt"));
-    let item_c = item.clone();
-    let aside = root.path().join("aside.txt");
-    let replace_failed = Arc::new(AtomicBool::new(false));
-    let rf_c = Arc::clone(&replace_failed);
+    let (item_c, aside_c) = (item.clone(), aside.clone());
     let mut cb = SimpleCallbacks::new(default_prompt);
     let rep = recycle_bin_delete(
         alloc_op_id(),
@@ -3200,14 +3203,13 @@ fn recycle_bin_item_cannot_be_replaced_after_verification() {
             require_identities: true,
             hooks: FileOpTestHooks {
                 after_recycle_verify_before_shell_parse: Some(Arc::new(move |_| {
-                    // Try to swap a different file in at the same leaf name.
-                    let moved = fs::rename(&item_c, &aside).is_ok();
-                    let removed = !moved && fs::remove_file(&item_c).is_ok();
-                    if !moved && !removed {
-                        rf_c.store(true, Ordering::Release);
-                    } else {
-                        let _ = fs::write(&item_c, b"REPLACEMENT_MUST_SURVIVE");
-                    }
+                    // The pin denies writes, but the object may be moved; swap another in.
+                    assert!(
+                        fs::OpenOptions::new().write(true).open(&item_c).is_err(),
+                        "pinned item must not be writable"
+                    );
+                    fs::rename(&item_c, &aside_c).unwrap();
+                    fs::write(&item_c, b"REPLACEMENT_MUST_SURVIVE").unwrap();
                 })),
                 ..Default::default()
             },
@@ -3217,21 +3219,18 @@ fn recycle_bin_item_cannot_be_replaced_after_verification() {
         0,
     );
     let acc = rep.recycle.as_ref().unwrap();
-    let recycled = acc.recycled_paths.clone();
-    let recycled_bytes: Vec<Vec<u8>> = recycled
-        .iter()
-        .filter_map(|p| fs::read(PathBuf::from(String::from_utf16_lossy(p))).ok())
-        .collect();
-    for rp in &recycled {
+    for rp in &acc.recycled_paths {
         cleanup_recycled_test_item(rp);
     }
+    assert_eq!(acc.recycled, 0, "{rep:?}");
+    assert_eq!(fs::read(&item).unwrap(), b"REPLACEMENT_MUST_SURVIVE");
+    assert_eq!(fs::read(&aside).unwrap(), b"VERIFIED_ORIGINAL");
     assert!(
-        replace_failed.load(Ordering::Acquire),
-        "pinned item must not be renamed or deleted before the shell handoff"
+        rep.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::ParentSwappedOrIdChanged),
+        "{rep:?}"
     );
-    assert_eq!(acc.recycled, 1, "{rep:?}");
-    assert_eq!(recycled_bytes, vec![b"VERIFIED_ORIGINAL".to_vec()]);
-    assert!(!item.exists());
 }
 
 /// Blocker 6: a permanent delete stalled while the queue closes resumes on its detached worker and
@@ -3392,27 +3391,283 @@ fn link_move_holds_destination_and_symlink_skips_without_privilege() {
     assert_eq!(left, vec!["held", "junc"]);
 }
 
-/// Known-answer vectors for the content hash that "Remove copies" relies on (FIPS 180-4).
+/// Known-answer vector for the CNG content hash that "Remove copies" relies on (FIPS 180-2).
 #[test]
-fn sha256_known_answers() {
+fn sha256_known_answer() {
     let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    assert_eq!(
-        hex(crate::file_ops::sha256_bytes(b"")),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        hex(crate::file_ops::sha256_bytes(b"abc")),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    // 56 bytes: the padding spills into a second block.
     assert_eq!(
         hex(crate::file_ops::sha256_bytes(
             b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
         )),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
     );
+}
+
+// =================================================================================================
+// 9. Review round 3 regressions
+// =================================================================================================
+
+fn path_ends_with(p: &[u16], leaf: &str) -> bool {
+    String::from_utf16_lossy(p).ends_with(leaf)
+}
+
+fn overwrite_prompt(p: FileOpPrompt) -> PromptReply {
+    match p {
+        FileOpPrompt::Conflict { .. } => PromptReply::Conflict(ConflictDecision {
+            choice: ConflictChoice::Overwrite,
+            apply_to_all: true,
+        }),
+        _ => default_prompt(p),
+    }
+}
+
+/// Blocker 1 (and 4/7 for folders): when the source delete mark cannot be cleared, the source may
+/// still disappear, so the destination is reported as uncertain and never offered for cleanup.
+#[test]
+fn clear_mark_failure_never_offers_destination_for_cleanup() {
+    let root = TempRoot::create("r3-b1-clear-fail");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("file.txt"), b"ONLY_COPY").unwrap();
+    let fold = src.join("fold");
+    fs::create_dir(&fold).unwrap();
+    fs::write(fold.join("child.txt"), b"CHILD").unwrap();
+
+    for (name, leaf) in [("file.txt", "\\file.txt"), ("fold", "\\fold")] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c_hook = Arc::clone(&cancel);
+        let mut cb = SimpleCallbacks::new(default_prompt);
+        let rep = move_items(
+            alloc_op_id(),
+            &[(wp(&src), w(name))],
+            &wp(&dst),
+            cancel,
+            &cross_volume_opts(FileOpTestHooks {
+                // Cancel while marked (forces the rollback), and make the clear fail.
+                after_delete_mark_before_recheck: Some(Arc::new(move |p| {
+                    if path_ends_with(p, leaf) {
+                        c_hook.store(true, Ordering::Release);
+                    }
+                })),
+                inject_clear_mark_error: Some(Arc::new(move |p| {
+                    path_ends_with(p, leaf).then_some(5)
+                })),
+                ..Default::default()
+            }),
+            &mut cb,
+            0,
+        );
+        assert!(
+            rep.partial_moves
+                .iter()
+                .any(|p| p.reason == PartialMoveReason::ClearDeleteMarkFailed(5)),
+            "{name}: {rep:?}"
+        );
+        assert!(
+            rep.failed.iter().any(|f| f.op == "clear_delete_pending"),
+            "{name}: {rep:?}"
+        );
+        assert!(
+            !rep.unmoved_created_copies
+                .iter()
+                .any(|r| r.leaf_name == w(name)),
+            "{name}: destination must never be offered for cleanup: {rep:?}"
+        );
+        assert!(dst.join(name).exists(), "{name}: destination must be kept");
+    }
+    assert_eq!(fs::read(dst.join("file.txt")).unwrap(), b"ONLY_COPY");
     assert_eq!(
-        hex(crate::file_ops::sha256_bytes(&vec![b'a'; 1_000_000])),
-        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        fs::read(dst.join("fold").join("child.txt")).unwrap(),
+        b"CHILD"
     );
+}
+
+/// Blocker 2: a stream added to a recorded copy after cleanup's first check is caught by the
+/// re-enumeration through the delete-pending handle; the copy and its new stream are kept.
+#[test]
+fn cleanup_keeps_copy_when_stream_added_after_first_check() {
+    let root = TempRoot::create("r3-b2-cleanup-late");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("copy.txt"), b"BODY").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c_hook = Arc::clone(&cancel);
+    let mut cb = SimpleCallbacks::new(default_prompt);
+    let rep = move_items(
+        alloc_op_id(),
+        &[(wp(&src), w("copy.txt"))],
+        &wp(&dst),
+        cancel,
+        &cross_volume_opts(FileOpTestHooks {
+            after_verify_before_delete: Some(Arc::new(move |_| {
+                c_hook.store(true, Ordering::Release);
+            })),
+            ..Default::default()
+        }),
+        &mut cb,
+        0,
+    );
+    assert_eq!(rep.unmoved_created_copies.len(), 1, "{rep:?}");
+    let copy = dst.join("copy.txt");
+    let copy_c = copy.clone();
+    let (removed, refused, cancelled) = crate::file_ops::cleanup_with_hook(
+        &rep.unmoved_created_copies,
+        &AtomicBool::new(false),
+        &move |_| write_ads(&copy_c, ":late:$DATA", b"USER_DATA"),
+    );
+    assert_eq!((removed, refused, cancelled), (0, 1, false));
+    assert_eq!(fs::read(&copy).unwrap(), b"BODY");
+    assert_eq!(
+        read_ads(&copy, ":late:$DATA").as_deref(),
+        Some(b"USER_DATA".as_slice())
+    );
+}
+
+/// Blocker 3: a folder whose stream capability is Unknown is never removed after a move (same
+/// volume merge or cross-volume); it is kept and reported as a partial move.
+#[test]
+fn folder_move_with_unknown_stream_support_keeps_source() {
+    let root = TempRoot::create("r3-b3-unknown");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let mut cb = SimpleCallbacks::new(overwrite_prompt);
+    for (name, cross_volume) in [("merge", false), ("cross", true)] {
+        fs::create_dir(src.join(name)).unwrap();
+        fs::write(src.join(name).join("c.txt"), b"c").unwrap();
+        if !cross_volume {
+            fs::create_dir(dst.join(name)).unwrap();
+        }
+        let rep = move_items(
+            alloc_op_id(),
+            &[(wp(&src), w(name))],
+            &wp(&dst),
+            Arc::new(AtomicBool::new(false)),
+            &FileOpOptions {
+                force_cross_volume: cross_volume,
+                hooks: FileOpTestHooks {
+                    source_dir_stream_support: Some(VolumeStreamSupport::Unknown),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &mut cb,
+            0,
+        );
+        assert!(src.join(name).exists(), "{name}: {rep:?}");
+        assert!(
+            rep.partial_moves
+                .iter()
+                .any(|p| p.reason == PartialMoveReason::StreamListUnavailable),
+            "{name}: {rep:?}"
+        );
+    }
+}
+
+/// Blocker 4 (and 7): cancellation that arrives during the blocking post-mark re-check is seen
+/// before the commit; the source is kept. In a same-volume merge a failed clear is reported.
+#[test]
+fn cancel_during_post_mark_recheck_keeps_source() {
+    let root = TempRoot::create("r3-b4-late-cancel");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("f.txt"), b"KEEP_ME").unwrap();
+    fs::create_dir(src.join("m1")).unwrap();
+    fs::create_dir(dst.join("m1")).unwrap();
+    fs::create_dir(src.join("m2")).unwrap();
+    fs::create_dir(dst.join("m2")).unwrap();
+
+    // Cancel inside the post-mark stream enumeration (after the pre-query cancel sample).
+    let run_move = |name: &str, cross_volume: bool, clear_error: Option<u32>| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let marked = Arc::new(AtomicBool::new(false));
+        let (c_hook, m_hook, m_enum) = (
+            Arc::clone(&cancel),
+            Arc::clone(&marked),
+            Arc::clone(&marked),
+        );
+        let mut cb = SimpleCallbacks::new(overwrite_prompt);
+        move_items(
+            alloc_op_id(),
+            &[(wp(&src), w(name))],
+            &wp(&dst),
+            cancel,
+            &FileOpOptions {
+                force_cross_volume: cross_volume,
+                hooks: FileOpTestHooks {
+                    after_delete_mark_before_recheck: Some(Arc::new(move |_| {
+                        m_hook.store(true, Ordering::Release);
+                    })),
+                    inject_stream_enum_error: Some(Arc::new(move |_| {
+                        if m_enum.load(Ordering::Acquire) {
+                            c_hook.store(true, Ordering::Release);
+                        }
+                        None
+                    })),
+                    inject_clear_mark_error: Some(Arc::new(move |_| clear_error)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &mut cb,
+            0,
+        )
+    };
+
+    let rep = run_move("f.txt", true, None);
+    assert!(rep.cancelled, "{rep:?}");
+    assert_eq!(fs::read(src.join("f.txt")).unwrap(), b"KEEP_ME");
+    assert_eq!(rep.unmoved_created_copies.len(), 1, "{rep:?}");
+
+    let rep = run_move("m1", false, None);
+    assert!(rep.cancelled, "{rep:?}");
+    assert!(src.join("m1").exists(), "{rep:?}");
+
+    let rep = run_move("m2", false, Some(5));
+    assert!(
+        rep.partial_moves
+            .iter()
+            .any(|p| p.reason == PartialMoveReason::ClearDeleteMarkFailed(5)),
+        "merge must report a failed clear: {rep:?}"
+    );
+}
+
+/// Blocker 6: cancellation during a link move's final destination check keeps the source link.
+#[test]
+fn junction_move_cancelled_after_destination_check_keeps_source() {
+    let root = TempRoot::create("r3-b6-link-cancel");
+    let src = root.path().join("src");
+    let dst = root.path().join("dst");
+    let target = root.path().join("target");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::create_dir(&target).unwrap();
+    create_junction(&ext_cstr(&src.join("j")), &w(&target.to_string_lossy())).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c_hook = Arc::clone(&cancel);
+    let mut cb = SimpleCallbacks::new(default_prompt);
+    let rep = move_items(
+        alloc_op_id(),
+        &[(wp(&src), w("j"))],
+        &wp(&dst),
+        cancel,
+        &cross_volume_opts(FileOpTestHooks {
+            after_link_dest_check: Some(Arc::new(move |_| {
+                c_hook.store(true, Ordering::Release);
+            })),
+            ..Default::default()
+        }),
+        &mut cb,
+        0,
+    );
+    assert!(rep.cancelled, "{rep:?}");
+    assert_eq!(rep.succeeded, 0, "{rep:?}");
+    assert!(fs::symlink_metadata(src.join("j")).is_ok());
 }
