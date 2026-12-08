@@ -13,12 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
-use qx_core::file_ops::{
-    FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity, snapshot_items_identities,
-};
+use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity};
 use qx_core::{
-    ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey, PaneLayout,
-    PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
+    CancelToken, ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey,
+    PaneLayout, PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
     evict_excess_hidden_listings, move_selection,
 };
 use qx_win::user::{
@@ -113,18 +111,23 @@ const CMD_WINDOWS_MENU: usize = 5012;
 /// Internal copy/cut selection stored in `App` (no OLE clipboard bloat).
 #[derive(Debug, Clone)]
 struct ClipboardItems {
+    capture_id: u64,
     items: Vec<(WidePath, Vec<u16>)>,
-    expected_identities: Vec<Option<VerifiedIdentity>>,
+    /// `None` while off-UI-thread identity capture is still in flight; `Some(ids)` once ready.
+    expected_identities: Option<Vec<Option<VerifiedIdentity>>>,
     is_cut: bool,
 }
 
 /// Active non-OLE internal drag between panes (docs/architecture.md §3).
 struct InternalDrag {
     src_pane_idx: usize,
+    src_pane_id: usize,
     src_path: WidePath,
     src_local_dir: Option<Vec<u16>>,
     items: Vec<Vec<u16>>,
-    expected_identities: Vec<Option<VerifiedIdentity>>,
+    capture_id: Option<u64>,
+    /// `None` until off-UI-thread identity capture completes.
+    expected_identities: Option<Vec<Option<VerifiedIdentity>>>,
     clicked_row: usize,
     preserve_multi_until_up: bool,
     start_screen: POINT,
@@ -133,6 +136,33 @@ struct InternalDrag {
     target_folder_row: Option<usize>,
     target_dir: Option<WidePath>,
     is_copy: bool,
+}
+
+/// Action waiting on an off-UI-thread `JobKind::CaptureSelection` result from `IoPool`.
+enum PendingCapture {
+    Delete {
+        items: Vec<(WidePath, Vec<u16>)>,
+        permanent: bool,
+    },
+    Submit {
+        request: FileOpRequest,
+    },
+    Clipboard {
+        pending_pastes: Vec<FileOpRequest>,
+    },
+    InlineRename {
+        pane_id: usize,
+        pending_commit: Option<FileOpRequest>,
+    },
+    InternalDrag {
+        pending_drop: Option<FileOpRequest>,
+    },
+}
+
+struct PendingCaptureEntry {
+    request_id: u64,
+    cancel: CancelToken,
+    action: PendingCapture,
 }
 
 /// Startup configuration parsed from command-line arguments.
@@ -174,6 +204,8 @@ struct App {
     file_op_banner: FileOpBanner,
     clipboard: Option<ClipboardItems>,
     drag: Option<InternalDrag>,
+    next_capture_id: u64,
+    pending_captures: Vec<PendingCaptureEntry>,
     dragging_splitter: Option<SplitterAxis>,
     hover_splitter: Option<SplitterAxis>,
     client_w: i32,
@@ -200,6 +232,40 @@ impl App {
     fn bump_use_seq(&mut self) -> u64 {
         self.tab_use_seq += 1;
         self.tab_use_seq
+    }
+
+    /// Submits an off-UI-thread selection identity capture on `IoPool` and records its follow-up
+    /// action so no filesystem open or metadata query ever runs on the UI thread.
+    fn enqueue_identity_capture(
+        &mut self,
+        pane_id: usize,
+        parent: WidePath,
+        local_dir: Option<Vec<u16>>,
+        names: Vec<Vec<u16>>,
+        action: PendingCapture,
+    ) -> u64 {
+        let request_id = self.next_capture_id;
+        self.next_capture_id = self.next_capture_id.saturating_add(1);
+        let cancel = self
+            .io_pool
+            .submit_identity_capture(pane_id, request_id, parent, local_dir, names);
+        self.pending_captures.push(PendingCaptureEntry {
+            request_id,
+            cancel,
+            action,
+        });
+        request_id
+    }
+
+    fn cancel_pending_capture(&mut self, request_id: u64) {
+        if let Some(pos) = self
+            .pending_captures
+            .iter()
+            .position(|e| e.request_id == request_id)
+        {
+            let entry = self.pending_captures.swap_remove(pos);
+            entry.cancel.cancel();
+        }
     }
 
     fn evict_hidden_tabs(&mut self) {
@@ -568,6 +634,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         file_op_banner: FileOpBanner::Hidden,
         clipboard: None,
         drag: None,
+        next_capture_id: 1,
+        pending_captures: Vec::new(),
         dragging_splitter: None,
         hover_splitter: None,
         client_w,
@@ -1167,8 +1235,21 @@ fn cycle_active_pane(forward: bool) {
 }
 
 fn drain_io_events() {
+    enum CapturedAction {
+        ConfirmPermanentDelete {
+            owner: HWND,
+            items: Vec<(WidePath, Vec<u16>)>,
+            identities: Vec<Option<VerifiedIdentity>>,
+        },
+        SubmitVerified {
+            request: FileOpRequest,
+            identities: Vec<Option<VerifiedIdentity>>,
+        },
+    }
+
     let mut syncs = Vec::new();
     let mut ui_syncs = Vec::new();
+    let mut captured_actions = Vec::new();
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return;
@@ -1264,6 +1345,86 @@ fn drain_io_events() {
                         }
                     }
                 }
+                LoadEvent::SelectionCaptured {
+                    request_id,
+                    identities,
+                    ..
+                } => {
+                    let Some(pos) = app
+                        .pending_captures
+                        .iter()
+                        .position(|e| e.request_id == request_id)
+                    else {
+                        continue;
+                    };
+                    let entry = app.pending_captures.swap_remove(pos);
+                    match entry.action {
+                        PendingCapture::Delete { items, permanent } => {
+                            if permanent {
+                                captured_actions.push(CapturedAction::ConfirmPermanentDelete {
+                                    owner: app.main_hwnd,
+                                    items,
+                                    identities,
+                                });
+                            } else {
+                                captured_actions.push(CapturedAction::SubmitVerified {
+                                    request: FileOpRequest::RecycleBinDelete { items },
+                                    identities,
+                                });
+                            }
+                        }
+                        PendingCapture::Submit { request } => {
+                            captured_actions.push(CapturedAction::SubmitVerified {
+                                request,
+                                identities,
+                            });
+                        }
+                        PendingCapture::Clipboard { pending_pastes } => {
+                            if let Some(ref mut clip) = app.clipboard
+                                && clip.capture_id == request_id
+                            {
+                                clip.expected_identities = Some(identities.clone());
+                            }
+                            for request in pending_pastes {
+                                captured_actions.push(CapturedAction::SubmitVerified {
+                                    request,
+                                    identities: identities.clone(),
+                                });
+                            }
+                        }
+                        PendingCapture::InlineRename {
+                            pane_id,
+                            pending_commit,
+                        } => {
+                            let captured = identities.into_iter().next().flatten();
+                            if let Some(pane) = app.panes.iter_mut().find(|p| p.id == pane_id)
+                                && let Some(ref mut ren) = pane.rename_edit
+                                && ren.capture_id == request_id
+                            {
+                                ren.expected_identity = Some(captured);
+                            }
+                            if let Some(request) = pending_commit {
+                                captured_actions.push(CapturedAction::SubmitVerified {
+                                    request,
+                                    identities: vec![captured],
+                                });
+                            }
+                        }
+                        PendingCapture::InternalDrag { pending_drop } => {
+                            if let Some(ref mut drag) = app.drag
+                                && drag.capture_id == Some(request_id)
+                            {
+                                drag.expected_identities = Some(identities.clone());
+                            }
+                            if let Some(request) = pending_drop {
+                                captured_actions.push(CapturedAction::SubmitVerified {
+                                    request,
+                                    identities,
+                                });
+                            }
+                        }
+                    }
+                }
                 LoadEvent::Error {
                     pane_id,
                     generation,
@@ -1294,6 +1455,23 @@ fn drain_io_events() {
     }
     for u in ui_syncs {
         u.apply();
+    }
+    for action in captured_actions {
+        match action {
+            CapturedAction::SubmitVerified {
+                request,
+                identities,
+            } => {
+                submit_file_op_verified(request, identities, true);
+            }
+            CapturedAction::ConfirmPermanentDelete {
+                owner,
+                items,
+                identities,
+            } => {
+                confirm_and_submit_permanent_delete(owner, items, identities);
+            }
+        }
     }
 }
 
@@ -1556,197 +1734,274 @@ fn close_all_inline_renames() {
         let Some(app) = slot.as_mut() else {
             return Vec::new();
         };
-        app.panes
+        let list: Vec<InlineRename> = app
+            .panes
             .iter_mut()
             .filter_map(Pane::take_rename_edit)
-            .collect()
+            .collect();
+        for ren in &list {
+            app.cancel_pending_capture(ren.capture_id);
+        }
+        list
     });
     drop(taken);
 }
 
-fn snapshot_pane_item_identities(
-    local_dir: Option<&[u16]>,
-    names: &[Vec<u16>],
-) -> Vec<Option<VerifiedIdentity>> {
-    let Some(dir) = local_dir else {
-        return Vec::new();
-    };
-    let Ok(wp) = WidePath::from_utf16(dir) else {
-        return Vec::new();
-    };
-    snapshot_items_identities(&wp, names)
-}
-
 fn submit_file_op(request: FileOpRequest) {
-    submit_file_op_with_identities(request, Vec::new());
+    submit_file_op_verified(request, Vec::new(), false);
 }
 
-fn submit_file_op_with_identities(
+fn submit_file_op_verified(
     request: FileOpRequest,
     expected_identities: Vec<Option<VerifiedIdentity>>,
+    require_identities: bool,
 ) {
     let _ = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let opts = FileOpOptions {
             owner_hwnd_raw: app.main_hwnd.0 as usize,
             expected_identities,
+            require_identities,
             ..Default::default()
         };
         Some(app.file_ops.submit(request, opts))
     });
 }
 
+fn confirm_and_submit_permanent_delete(
+    owner: HWND,
+    items: Vec<(WidePath, Vec<u16>)>,
+    identities: Vec<Option<VerifiedIdentity>>,
+) {
+    let mut verified_names: Vec<&[u16]> = Vec::new();
+    let mut unverified_count = 0usize;
+    for (idx, (_, name)) in items.iter().enumerate() {
+        if identities.get(idx).and_then(|v| *v).is_some() {
+            verified_names.push(name);
+        } else {
+            unverified_count += 1;
+        }
+    }
+
+    if verified_names.is_empty() {
+        // Never confirm or execute permanent deletion when no item's File ID could be verified.
+        let main_hwnd = APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut()?;
+            let was_vis = app.file_op_banner.is_visible();
+            let text = format!(
+                "Permanent delete skipped: could not verify identity of {unverified_count} item(s)."
+            );
+            app.file_op_banner = FileOpBanner::Summary {
+                text: text.encode_utf16().collect(),
+                is_warning: true,
+                unmoved_created_copies: Vec::new(),
+            };
+            Some((app.main_hwnd, !was_vis))
+        });
+        if let Some((hwnd, layout_changed)) = main_hwnd {
+            if layout_changed {
+                reposition_panes();
+            } else {
+                invalidate_rect(hwnd, None);
+            }
+        }
+        return;
+    }
+
+    let skip_note = if unverified_count > 0 {
+        format!(
+            "\r\n({unverified_count} item(s) without verifiable file identity will be skipped.)"
+        )
+    } else {
+        String::new()
+    };
+    let msg = if verified_names.len() == 1 {
+        format!(
+            "Permanently delete \"{}\"?{skip_note}\r\n\r\nThis cannot be undone.",
+            String::from_utf16_lossy(verified_names[0])
+        )
+    } else {
+        format!(
+            "Permanently delete {} selected items?{skip_note}\r\n\r\nThis cannot be undone.",
+            verified_names.len()
+        )
+    };
+    let Ok(title_w) = WideCString::new("Delete Permanently") else {
+        return;
+    };
+    let Ok(msg_w) = WideCString::new(&msg) else {
+        return;
+    };
+    if !confirm_yes_no_default_no(owner, &title_w, &msg_w) {
+        return;
+    }
+    submit_file_op_verified(FileOpRequest::PermanentDelete { items }, identities, true);
+}
+
 fn copy_or_cut_selected(pane_index: usize, is_cut: bool) {
-    let info = APP.with_borrow(|slot| {
-        let app = slot.as_ref()?;
-        let pane = app.panes.get(pane_index)?;
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let Some(pane) = app.panes.get(pane_index) else {
+            return;
+        };
+        let pane_id = pane.id;
         let parent = pane.path().clone();
         let local_dir = pane.listing().local_dir.clone();
         let names = pane.selected_entry_names();
         if names.is_empty() {
-            return None;
+            return;
         }
-        Some((parent, local_dir, names))
-    });
-    let Some((parent, local_dir, names)) = info else {
-        return;
-    };
-    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
-    let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
-    APP.with_borrow_mut(|slot| {
-        if let Some(app) = slot.as_mut() {
-            app.clipboard = Some(ClipboardItems {
-                items,
-                expected_identities,
-                is_cut,
+        if let Some(old_clip) = app.clipboard.take() {
+            // Cancel superseded clipboard capture only if no paste is waiting on it.
+            let has_waiting_paste = app.pending_captures.iter().any(|e| {
+                e.request_id == old_clip.capture_id
+                    && matches!(
+                        e.action,
+                        PendingCapture::Clipboard {
+                            ref pending_pastes
+                        } if !pending_pastes.is_empty()
+                    )
             });
+            if !has_waiting_paste {
+                app.cancel_pending_capture(old_clip.capture_id);
+            }
         }
+        let items: Vec<(WidePath, Vec<u16>)> =
+            names.iter().map(|n| (parent.clone(), n.clone())).collect();
+        let capture_id = app.enqueue_identity_capture(
+            pane_id,
+            parent,
+            local_dir,
+            names,
+            PendingCapture::Clipboard {
+                pending_pastes: Vec::new(),
+            },
+        );
+        app.clipboard = Some(ClipboardItems {
+            capture_id,
+            items,
+            expected_identities: None,
+            is_cut,
+        });
     });
 }
 
 fn paste_into_pane(pane_index: usize) {
-    let req = APP.with_borrow_mut(|slot| {
+    let ready = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let dst = app.panes.get(pane_index)?.path().clone();
         let clip = app.clipboard.clone()?;
         if clip.items.is_empty() {
             return None;
         }
-        let ids = clip.expected_identities;
-        if clip.is_cut {
+        let req = if clip.is_cut {
             app.clipboard = None;
-            Some((
-                FileOpRequest::Move {
-                    items: clip.items,
-                    dst_dir: dst,
-                },
-                ids,
-            ))
+            FileOpRequest::Move {
+                items: clip.items,
+                dst_dir: dst,
+            }
         } else {
-            Some((
-                FileOpRequest::Copy {
-                    items: clip.items,
-                    dst_dir: dst,
-                },
-                ids,
-            ))
+            FileOpRequest::Copy {
+                items: clip.items,
+                dst_dir: dst,
+            }
+        };
+        if let Some(ids) = clip.expected_identities {
+            return Some((req, ids));
         }
+        if let Some(entry) = app
+            .pending_captures
+            .iter_mut()
+            .find(|e| e.request_id == clip.capture_id)
+            && let PendingCapture::Clipboard {
+                ref mut pending_pastes,
+            } = entry.action
+        {
+            pending_pastes.push(req);
+        }
+        None
     });
-    if let Some((r, ids)) = req {
-        submit_file_op_with_identities(r, ids);
+    if let Some((r, ids)) = ready {
+        submit_file_op_verified(r, ids, true);
     }
 }
 
 fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
-    let info = APP.with_borrow(|slot| {
-        let app = slot.as_ref()?;
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
         let visible = app.visible_panes.min(app.panes.len());
         if visible < 2 || src_pane_index >= visible {
-            return None;
+            return;
         }
         let dst_pane_index = (src_pane_index + 1) % visible;
-        let src_pane = app.panes.get(src_pane_index)?;
-        let dst_pane = app.panes.get(dst_pane_index)?;
+        let Some(src_pane) = app.panes.get(src_pane_index) else {
+            return;
+        };
+        let Some(dst_pane) = app.panes.get(dst_pane_index) else {
+            return;
+        };
+        let pane_id = src_pane.id;
         let parent = src_pane.path().clone();
         let local_dir = src_pane.listing().local_dir.clone();
         let dst = dst_pane.path().clone();
         let names = src_pane.selected_entry_names();
         if names.is_empty() {
-            return None;
+            return;
         }
-        Some((parent, local_dir, dst, names))
+        let items: Vec<(WidePath, Vec<u16>)> =
+            names.iter().map(|n| (parent.clone(), n.clone())).collect();
+        let request = if is_move {
+            FileOpRequest::Move {
+                items,
+                dst_dir: dst,
+            }
+        } else {
+            FileOpRequest::Copy {
+                items,
+                dst_dir: dst,
+            }
+        };
+        let _ = app.enqueue_identity_capture(
+            pane_id,
+            parent,
+            local_dir,
+            names,
+            PendingCapture::Submit { request },
+        );
     });
-    let Some((parent, local_dir, dst, names)) = info else {
-        return;
-    };
-    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
-    let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
-    let req = if is_move {
-        FileOpRequest::Move {
-            items,
-            dst_dir: dst,
-        }
-    } else {
-        FileOpRequest::Copy {
-            items,
-            dst_dir: dst,
-        }
-    };
-    submit_file_op_with_identities(req, expected_identities);
 }
 
 fn delete_selected(pane_index: usize, permanent: bool) {
-    let info = APP.with_borrow(|slot| {
-        let app = slot.as_ref()?;
-        let pane = app.panes.get(pane_index)?;
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let Some(pane) = app.panes.get(pane_index) else {
+            return;
+        };
+        let pane_id = pane.id;
         let parent = pane.path().clone();
         let local_dir = pane.listing().local_dir.clone();
         let names = pane.selected_entry_names();
         if names.is_empty() {
-            return None;
+            return;
         }
-        Some((app.main_hwnd, parent, local_dir, names))
+        let items: Vec<(WidePath, Vec<u16>)> =
+            names.iter().map(|n| (parent.clone(), n.clone())).collect();
+        // Capture verified parent + item File IDs on an I/O worker BEFORE any confirmation dialog
+        // or queue wait so the UI thread never performs synchronous filesystem I/O.
+        let _ = app.enqueue_identity_capture(
+            pane_id,
+            parent,
+            local_dir,
+            names,
+            PendingCapture::Delete { items, permanent },
+        );
     });
-    let Some((owner, parent, local_dir, names)) = info else {
-        return;
-    };
-
-    // Snapshot verified parent + item File IDs BEFORE any confirmation dialog or queue wait so
-    // retargeting a parent junction or replacing an item during confirmation skips safely.
-    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
-    let items: Vec<(WidePath, Vec<u16>)> = names.into_iter().map(|n| (parent.clone(), n)).collect();
-
-    if permanent {
-        let msg = if items.len() == 1 {
-            format!(
-                "Permanently delete \"{}\"?\r\n\r\nThis cannot be undone.",
-                String::from_utf16_lossy(&items[0].1)
-            )
-        } else {
-            format!(
-                "Permanently delete {} selected items?\r\n\r\nThis cannot be undone.",
-                items.len()
-            )
-        };
-        let Ok(title_w) = WideCString::new("Delete Permanently") else {
-            return;
-        };
-        let Ok(msg_w) = WideCString::new(&msg) else {
-            return;
-        };
-        if !confirm_yes_no_default_no(owner, &title_w, &msg_w) {
-            return;
-        }
-        submit_file_op_with_identities(
-            FileOpRequest::PermanentDelete { items },
-            expected_identities,
-        );
-    } else {
-        submit_file_op_with_identities(
-            FileOpRequest::RecycleBinDelete { items },
-            expected_identities,
-        );
-    }
 }
 
 fn trigger_new_folder(pane_index: usize) {
@@ -1778,34 +2033,54 @@ fn start_inline_rename(pane_index: usize) {
         let local_dir = pane.listing().local_dir.clone();
         let sync = pane.select_row(Some(row), &app.theme);
         let rc = pane.rename_edit_rect(row, &app.theme)?;
-        Some((
-            pane.id,
-            pane.hwnd(),
-            pane.path().clone(),
+        let pane_id = pane.id;
+        let pane_hwnd = pane.hwnd();
+        let parent_path = pane.path().clone();
+        let font = app.theme.font.as_raw();
+        let capture_id = app.enqueue_identity_capture(
+            pane_id,
+            parent_path.clone(),
             local_dir,
+            vec![old_name.clone()],
+            PendingCapture::InlineRename {
+                pane_id,
+                pending_commit: None,
+            },
+        );
+        Some((
+            pane_id,
+            pane_hwnd,
+            parent_path,
             old_name,
             is_dir,
             rc,
-            app.theme.font.as_raw(),
+            font,
             sync,
+            capture_id,
         ))
     });
-    let Some((pane_id, pane_hwnd, parent_path, local_dir, old_name, is_dir, rc, font, sync)) = plan
+    let Some((pane_id, pane_hwnd, parent_path, old_name, is_dir, rc, font, sync, capture_id)) =
+        plan
     else {
         return;
     };
-    let expected_identity =
-        snapshot_pane_item_identities(local_dir.as_deref(), std::slice::from_ref(&old_name))
-            .into_iter()
-            .next()
-            .flatten();
     if let Some(s) = sync {
         s.apply();
     }
     let Ok(cls) = WideCString::new("EDIT") else {
+        APP.with_borrow_mut(|slot| {
+            if let Some(app) = slot.as_mut() {
+                app.cancel_pending_capture(capture_id);
+            }
+        });
         return;
     };
     let Ok(init) = WideCString::from_utf16(&old_name) else {
+        APP.with_borrow_mut(|slot| {
+            if let Some(app) = slot.as_mut() {
+                app.cancel_pending_capture(capture_id);
+            }
+        });
         return;
     };
     let Ok(edit) = OwnedWindow::create(&WindowSpec {
@@ -1821,6 +2096,11 @@ fn start_inline_rename(pane_index: usize) {
         child_id: Some(pane_id.saturating_add(20_000)),
         create_param: None,
     }) else {
+        APP.with_borrow_mut(|slot| {
+            if let Some(app) = slot.as_mut() {
+                app.cancel_pending_capture(capture_id);
+            }
+        });
         return;
     };
     let edit_hwnd = edit.hwnd();
@@ -1832,7 +2112,8 @@ fn start_inline_rename(pane_index: usize) {
         orig_proc,
         old_name: old_name.clone(),
         parent_path,
-        expected_identity,
+        capture_id,
+        expected_identity: None,
     };
 
     let installed = APP.with_borrow_mut(|slot| {
@@ -1843,6 +2124,7 @@ fn start_inline_rename(pane_index: usize) {
             pane.rename_edit = Some(inline);
             None
         } else {
+            app.cancel_pending_capture(capture_id);
             Some(inline)
         }
     });
@@ -1877,7 +2159,32 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
         let app = slot.as_mut()?;
         let pane = app.panes.iter_mut().find(|p| p.id == pane_id)?;
         let inline = pane.take_rename_edit()?;
-        Some((pane.hwnd(), inline))
+        let pane_hwnd = pane.hwnd();
+        let will_commit = new_name
+            .as_ref()
+            .is_some_and(|n| !n.is_empty() && n != &inline.old_name);
+        if will_commit {
+            if inline.expected_identity.is_none()
+                && let Some(new_name_v) = new_name.clone()
+                && let Some(entry) = app
+                    .pending_captures
+                    .iter_mut()
+                    .find(|e| e.request_id == inline.capture_id)
+                && let PendingCapture::InlineRename {
+                    ref mut pending_commit,
+                    ..
+                } = entry.action
+            {
+                *pending_commit = Some(FileOpRequest::Rename {
+                    parent: inline.parent_path.clone(),
+                    old_name: inline.old_name.clone(),
+                    new_name: new_name_v,
+                });
+            }
+        } else {
+            app.cancel_pending_capture(inline.capture_id);
+        }
+        Some((pane_hwnd, inline))
     });
     let Some((pane_hwnd, inline)) = taken else {
         return;
@@ -1895,14 +2202,16 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
     if let Some(new_name) = new_name
         && !new_name.is_empty()
         && new_name != old_name
+        && let Some(captured_id) = expected_identity
     {
-        submit_file_op_with_identities(
+        submit_file_op_verified(
             FileOpRequest::Rename {
                 parent,
                 old_name,
                 new_name,
             },
-            vec![expected_identity],
+            vec![captured_id],
+            true,
         );
     }
 }
@@ -2338,9 +2647,14 @@ fn cancel_internal_drag() {
         let Some(app) = slot.as_mut() else {
             return (false, Vec::new());
         };
-        let had = app.drag.take().is_some();
+        let drag = app.drag.take();
+        if let Some(ref d) = drag
+            && let Some(cid) = d.capture_id
+        {
+            app.cancel_pending_capture(cid);
+        }
         let dirty = clear_all_drop_highlights(app);
-        (had, dirty)
+        (drag.is_some(), dirty)
     });
     if was_dragging {
         release_capture();
@@ -2371,9 +2685,15 @@ fn update_internal_drag(screen_pt: POINT) {
                 return Vec::new();
             }
             drag.active = true;
-            if drag.expected_identities.is_empty() {
-                drag.expected_identities =
-                    snapshot_pane_item_identities(drag.src_local_dir.as_deref(), &drag.items);
+            if drag.capture_id.is_none() && drag.expected_identities.is_none() {
+                let cid = app.enqueue_identity_capture(
+                    drag.src_pane_id,
+                    drag.src_path.clone(),
+                    drag.src_local_dir.clone(),
+                    drag.items.clone(),
+                    PendingCapture::InternalDrag { pending_drop: None },
+                );
+                drag.capture_id = Some(cid);
             }
         }
 
@@ -2479,27 +2799,43 @@ fn finish_internal_drag() {
                     .into_iter()
                     .map(|n| (drag.src_path.clone(), n))
                     .collect();
-                let ids = drag.expected_identities;
-                req = Some((
-                    if drag.is_copy {
-                        FileOpRequest::Copy {
-                            items,
-                            dst_dir: dst,
-                        }
-                    } else {
-                        FileOpRequest::Move {
-                            items,
-                            dst_dir: dst,
-                        }
-                    },
-                    ids,
-                ));
+                let op_req = if drag.is_copy {
+                    FileOpRequest::Copy {
+                        items,
+                        dst_dir: dst,
+                    }
+                } else {
+                    FileOpRequest::Move {
+                        items,
+                        dst_dir: dst,
+                    }
+                };
+                if let Some(ids) = drag.expected_identities {
+                    req = Some((op_req, ids));
+                } else if let Some(cid) = drag.capture_id
+                    && let Some(entry) = app
+                        .pending_captures
+                        .iter_mut()
+                        .find(|e| e.request_id == cid)
+                    && let PendingCapture::InternalDrag {
+                        ref mut pending_drop,
+                    } = entry.action
+                {
+                    *pending_drop = Some(op_req);
+                }
+            } else if let Some(cid) = drag.capture_id {
+                app.cancel_pending_capture(cid);
             }
-        } else if drag.preserve_multi_until_up
-            && let Some(pane) = app.panes.get_mut(drag.src_pane_idx)
-        {
-            sync = pane.select_row(Some(drag.clicked_row), &app.theme);
-            dirty.push(pane.hwnd());
+        } else {
+            if let Some(cid) = drag.capture_id {
+                app.cancel_pending_capture(cid);
+            }
+            if drag.preserve_multi_until_up
+                && let Some(pane) = app.panes.get_mut(drag.src_pane_idx)
+            {
+                sync = pane.select_row(Some(drag.clicked_row), &app.theme);
+                dirty.push(pane.hwnd());
+            }
         }
         Some((dirty, sync, req))
     });
@@ -2513,7 +2849,7 @@ fn finish_internal_drag() {
             invalidate_rect(h, None);
         }
         if let Some((r, ids)) = req {
-            submit_file_op_with_identities(r, ids);
+            submit_file_op_verified(r, ids, true);
         }
     }
 }
@@ -3268,10 +3604,12 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         if !items.is_empty() {
                             app.drag = Some(InternalDrag {
                                 src_pane_idx: pane_idx,
+                                src_pane_id: pane.id,
                                 src_path: pane.path().clone(),
                                 src_local_dir: pane.listing().local_dir.clone(),
                                 items,
-                                expected_identities: Vec::new(),
+                                capture_id: None,
+                                expected_identities: None,
                                 clicked_row: row,
                                 preserve_multi_until_up: already_multi,
                                 start_screen: screen_pt,
@@ -5863,10 +6201,12 @@ mod tests {
             let screen = client_to_screen(p1, center);
             app.drag = Some(InternalDrag {
                 src_pane_idx: 0,
+                src_pane_id: app.panes[0].id,
                 src_path: wp_a.clone(),
                 src_local_dir: app.panes[0].listing().local_dir.clone(),
                 items: vec!["beta.txt".encode_utf16().collect()],
-                expected_identities: Vec::new(),
+                capture_id: None,
+                expected_identities: None,
                 clicked_row: 0,
                 preserve_multi_until_up: false,
                 start_screen: POINT { x: 0, y: 0 },
@@ -6022,9 +6362,10 @@ mod tests {
                     item_identity: (1, [2u8; 16]),
                     is_dir: false,
                     expected_size: 0,
+                    expected_main_sha256: Some([0u8; 32]),
                     expected_change_time: 0,
                     expected_last_write_time: 0,
-                    expected_streams: None,
+                    expected_streams: qx_core::file_ops::ExpectedStreams::Verified(Vec::new()),
                     expected_was_readonly: false,
                 }],
             };

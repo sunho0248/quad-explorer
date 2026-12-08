@@ -10,10 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{E_ABORT, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileExInfoStandard,
-    GetVolumeNameForVolumeMountPointW, WIN32_FILE_ATTRIBUTE_DATA,
-};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeNameForVolumeMountPointW};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoFreeUnusedLibrariesEx};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -22,8 +19,8 @@ use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation,
     IContextMenu, IContextMenu2, IContextMenu3, IFileOperation, IFileOperationProgressSink,
     IFileOperationProgressSink_Impl, ILFindLastID, IShellFolder, IShellItem, SEE_MASK_UNICODE,
-    SHBindToParent, SHCreateShellItemArrayFromIDLists, SHParseDisplayName, SHQUERYRBINFO,
-    SHQueryRecycleBinW, SIGDN_FILESYSPATH,
+    SHBindToParent, SHCreateItemFromIDList, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+    SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
@@ -32,11 +29,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, implement};
 
+use crate::file_ops::{query_attribute_tag, query_file_identity, query_file_size};
+use crate::fs::final_path_of;
+use crate::text::equals_ignore_case;
 use crate::user::{SharedCursor, WindowSpec, get_window_user_data, register_window_class};
-use crate::{Menu, OwnedWindow, Pidl, WideCStr, WideCString, WinError};
+use crate::{Menu, OwnedWindow, Pidl, WideCStr, WideCString, WinError, WinHandle};
 
 /// `COPYENGINE_E_USER_CANCELLED` (`0x80270000`) — standard abort HRESULT for `IFileOperation`.
 const COPYENGINE_E_USER_CANCELLED: HRESULT = HRESULT(0x8027_0000u32 as i32);
+/// `COPYENGINE_S_PENDING` (`0x0027000B`): the item will be processed later in the same operation.
+const COPYENGINE_S_PENDING: HRESULT = HRESULT(0x0027_000B);
 
 /// Result of `SHQueryRecycleBinW` for a volume root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,28 +116,74 @@ fn volume_recycle_capacity_bytes(root: &WideCStr) -> Option<u64> {
     Some(cap)
 }
 
-fn item_exceeds_recycle_capacity(plain_path: &WideCString) -> bool {
-    let slice = plain_path.as_slice_without_nul();
-    if slice.len() < 3 || slice[1] != b':' as u16 || slice[2] != b'\\' as u16 {
+/// Verified Recycle Bin target bound to an open handle (`ShareMode::ReadWrite`, no
+/// `FILE_SHARE_DELETE`) so the target cannot be deleted, renamed, or replaced while the shell
+/// parses and queues it for recycling.
+pub struct PinnedRecycleItem {
+    /// Verified plain shell path (`X:\...\leaf`) constructed from the pinned parent's final path.
+    pub plain_path: WideCString,
+    /// Open handle pinning this target item against deletion/rename until `IFileOperation` enters
+    /// `PreDeleteItem` for it.
+    pub item_handle: WinHandle,
+    /// Expected `(volume_serial, file_id)` of the target item.
+    pub expected_item_id: (u64, [u8; 16]),
+    /// Expected directory flag of the target item.
+    pub expected_is_dir: bool,
+    /// Expected name-surrogate reparse flag of the target item.
+    pub expected_is_surrogate: bool,
+}
+
+fn strip_extended_prefix(path: &[u16]) -> &[u16] {
+    if path.len() >= 4
+        && path[0] == b'\\' as u16
+        && path[1] == b'\\' as u16
+        && path[2] == b'?' as u16
+        && path[3] == b'\\' as u16
+    {
+        &path[4..]
+    } else {
+        path
+    }
+}
+
+fn verify_pinned_handle(
+    handle: &WinHandle,
+    expected_plain: &[u16],
+    expected_item_id: (u64, [u8; 16]),
+    expected_is_dir: bool,
+    expected_is_surrogate: bool,
+) -> bool {
+    let Ok(id) = query_file_identity(handle) else {
+        return false;
+    };
+    if (id.volume_serial, id.file_id) != expected_item_id {
         return false;
     }
-    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
-    // SAFETY: `plain_path` is NUL-terminated UTF-16; `data` matches `GetFileExInfoStandard`.
-    if unsafe {
-        GetFileAttributesExW(
-            plain_path.as_pcwstr(),
-            GetFileExInfoStandard,
-            (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
-        )
-    }
-    .is_err()
+    let Ok(tag) = query_attribute_tag(handle) else {
+        return false;
+    };
+    if tag.is_dir() != expected_is_dir
+        || tag.reparse_kind().is_name_surrogate() != expected_is_surrogate
     {
         return false;
     }
-    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+    let Ok(final_p) = final_path_of(handle) else {
+        return false;
+    };
+    equals_ignore_case(strip_extended_prefix(&final_p), expected_plain)
+}
+
+fn item_exceeds_recycle_capacity(item: &PinnedRecycleItem) -> bool {
+    if item.expected_is_dir || item.expected_is_surrogate {
         return false;
     }
-    let file_size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+    let slice = item.plain_path.as_slice_without_nul();
+    if slice.len() < 3 || slice[1] != b':' as u16 || slice[2] != b'\\' as u16 {
+        return false;
+    }
+    let Ok(file_size) = query_file_size(&item.item_handle) else {
+        return false;
+    };
     let Ok(root) = WideCString::from_utf16(&[slice[0], b':' as u16, b'\\' as u16]) else {
         return false;
     };
@@ -182,6 +230,9 @@ pub struct ShellRecycleResult {
     pub events: Vec<ShellDeleteEvent>,
     /// Items that could not even be parsed into PIDLs before calling `IFileOperation`.
     pub parse_failures: Vec<(Vec<u16>, u32)>,
+    /// Items skipped or aborted because their pinned handle or shell path did not match the
+    /// verified identity right before shell handoff / deletion.
+    pub identity_mismatches: Vec<Vec<u16>>,
     /// True if `GetAnyOperationsAborted` returned TRUE or user cancelled.
     pub aborted: bool,
     /// Overall HRESULT of `PerformOperations` (0 on success).
@@ -209,8 +260,19 @@ fn read_shell_item_path(item: &IShellItem) -> Option<Vec<u16>> {
 
 pub type RecycleProgressFn = Box<dyn FnMut(u32, u32) + Send>;
 
+struct PinnedSlot {
+    plain_path: Vec<u16>,
+    item_handle: Option<WinHandle>,
+    expected_item_id: (u64, [u8; 16]),
+    expected_is_dir: bool,
+    expected_is_surrogate: bool,
+    authorized: bool,
+}
+
 struct OwnedSinkState {
     events: Mutex<Vec<ShellDeleteEvent>>,
+    identity_mismatches: Mutex<Vec<Vec<u16>>>,
+    pinned: Mutex<Vec<PinnedSlot>>,
     cancel: Arc<AtomicBool>,
     on_progress: Mutex<Option<RecycleProgressFn>>,
 }
@@ -299,12 +361,66 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
     fn PreDeleteItem(
         &self,
         _dwflags: u32,
-        _psiitem: windows_core::Ref<IShellItem>,
+        psiitem: windows_core::Ref<IShellItem>,
     ) -> windows_core::Result<()> {
         if self.state.cancel.load(Ordering::Acquire) {
             return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
         }
-        Ok(())
+        let Some(raw_path) = psiitem.as_ref().and_then(read_shell_item_path) else {
+            return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
+        };
+        let norm_path = strip_extended_prefix(&raw_path);
+
+        let mut pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pinned
+            .iter_mut()
+            .find(|s| equals_ignore_case(&s.plain_path, norm_path))
+        {
+            if let Some(ref handle) = slot.item_handle {
+                let ok = verify_pinned_handle(
+                    handle,
+                    &slot.plain_path,
+                    slot.expected_item_id,
+                    slot.expected_is_dir,
+                    slot.expected_is_surrogate,
+                );
+                if !ok {
+                    self.state
+                        .identity_mismatches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(raw_path);
+                    return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
+                }
+                // Verified while pinned without `FILE_SHARE_DELETE`; release this item's pin right
+                // as `IFileOperation` proceeds to recycle it.
+                slot.authorized = true;
+                slot.item_handle = None;
+                return Ok(());
+            }
+            if slot.authorized {
+                return Ok(());
+            }
+        }
+
+        // Allow shell child callbacks strictly under an already verified & authorized folder.
+        let under_authorized_dir = pinned.iter().any(|s| {
+            s.expected_is_dir
+                && s.authorized
+                && norm_path.len() > s.plain_path.len()
+                && equals_ignore_case(&norm_path[..s.plain_path.len()], &s.plain_path)
+                && norm_path[s.plain_path.len()] == b'\\' as u16
+        });
+        if under_authorized_dir {
+            return Ok(());
+        }
+
+        self.state
+            .identity_mismatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(raw_path);
+        Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED))
     }
 
     fn PostDeleteItem(
@@ -314,6 +430,11 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         hrdelete: HRESULT,
         psinewlycreated: windows_core::Ref<IShellItem>,
     ) -> windows_core::Result<()> {
+        // The shell retries an item it reported as pending (our pin was still open on its first
+        // attempt); only the final outcome counts.
+        if hrdelete == COPYENGINE_S_PENDING {
+            return Ok(());
+        }
         let item_path = psiitem.as_ref().and_then(read_shell_item_path);
         let newly_created_present = psinewlycreated.is_some();
         let newly_created_path = psinewlycreated.as_ref().and_then(read_shell_item_path);
@@ -384,39 +505,97 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
 /// Executes a single `IFileOperation::DeleteItems` batch on the calling STA thread.
 fn run_single_delete_batch(
     owner_hwnd: Option<HWND>,
-    batch_paths: &[&WideCString],
+    batch: Vec<PinnedRecycleItem>,
     state: &Arc<OwnedSinkState>,
     parse_failures: &mut Vec<(Vec<u16>, u32)>,
 ) -> Result<(bool, i32), WinError> {
-    let mut pidls: Vec<Pidl> = Vec::with_capacity(batch_paths.len());
+    if state.cancel.load(Ordering::Acquire) {
+        return Ok((true, 0));
+    }
+    let mut pidls: Vec<Pidl> = Vec::with_capacity(batch.len());
+    let mut slots: Vec<PinnedSlot> = Vec::with_capacity(batch.len());
 
-    for path in batch_paths {
+    for item in batch {
+        if state.cancel.load(Ordering::Acquire) {
+            return Ok((true, 0));
+        }
+        let plain_slice = item.plain_path.as_slice_without_nul();
+        if !verify_pinned_handle(
+            &item.item_handle,
+            plain_slice,
+            item.expected_item_id,
+            item.expected_is_dir,
+            item.expected_is_surrogate,
+        ) {
+            state
+                .identity_mismatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(plain_slice.to_vec());
+            continue;
+        }
+
         let mut raw_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        // SAFETY: `path` is validated NUL-terminated UTF-16; returned PIDL wrapped in `Pidl`.
-        let res = unsafe { SHParseDisplayName(path.as_pcwstr(), None, &mut raw_pidl, 0, None) };
+        // SAFETY: `item.plain_path` is validated NUL-terminated UTF-16; returned PIDL wrapped in
+        // `Pidl`. `item.item_handle` remains open without `FILE_SHARE_DELETE` across parse.
+        let res = unsafe {
+            SHParseDisplayName(item.plain_path.as_pcwstr(), None, &mut raw_pidl, 0, None)
+        };
         match res {
             Ok(()) => {
                 // SAFETY: `SHParseDisplayName` allocated `raw_pidl` with `CoTaskMemAlloc`.
                 if let Some(p) = unsafe { Pidl::from_raw(raw_pidl.cast::<c_void>()) } {
+                    // Verify the parsed PIDL resolves to the exact verified path before queueing.
+                    // SAFETY: `p` is a valid full PIDL alive for the duration of this call.
+                    let parsed_item: Option<IShellItem> =
+                        unsafe { SHCreateItemFromIDList(p.as_ptr().cast::<ITEMIDLIST>()) }.ok();
+                    let parsed_matches = parsed_item
+                        .as_ref()
+                        .and_then(read_shell_item_path)
+                        .is_some_and(|sp| {
+                            equals_ignore_case(strip_extended_prefix(&sp), plain_slice)
+                        })
+                        && verify_pinned_handle(
+                            &item.item_handle,
+                            plain_slice,
+                            item.expected_item_id,
+                            item.expected_is_dir,
+                            item.expected_is_surrogate,
+                        );
+                    if !parsed_matches {
+                        state
+                            .identity_mismatches
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(plain_slice.to_vec());
+                        continue;
+                    }
                     pidls.push(p);
+                    slots.push(PinnedSlot {
+                        plain_path: plain_slice.to_vec(),
+                        item_handle: Some(item.item_handle),
+                        expected_item_id: item.expected_item_id,
+                        expected_is_dir: item.expected_is_dir,
+                        expected_is_surrogate: item.expected_is_surrogate,
+                        authorized: false,
+                    });
                 } else {
-                    parse_failures.push((path.as_slice_without_nul().to_vec(), 2));
+                    parse_failures.push((plain_slice.to_vec(), 2));
                 }
             }
             Err(e) => {
-                parse_failures.push((
-                    path.as_slice_without_nul().to_vec(),
-                    WinError::from_windows(&e).code(),
-                ));
+                parse_failures.push((plain_slice.to_vec(), WinError::from_windows(&e).code()));
             }
         }
     }
 
-    if pidls.is_empty() {
+    if pidls.is_empty() || state.cancel.load(Ordering::Acquire) {
         return Ok((state.cancel.load(Ordering::Acquire), 0));
     }
 
-    let (aborted, overall_hr) = {
+    *state.pinned.lock().unwrap_or_else(|e| e.into_inner()) = slots;
+
+    let batch_result = (|| -> Result<(bool, i32), WinError> {
         // SAFETY: Caller holds `ComInit::sta()` on this thread.
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
             .map_err(|e| WinError::from_windows(&e))?;
@@ -449,15 +628,19 @@ fn run_single_delete_batch(
 
         // SAFETY: `array` is a valid `IShellItemArray` of items to recycle.
         let queue_res = unsafe { op.DeleteItems(&array) };
-        let overall_hr = match queue_res {
-            Ok(()) => {
-                // SAFETY: Performs the queued delete operations and delivers sink callbacks.
-                match unsafe { op.PerformOperations() } {
-                    Ok(()) => 0,
-                    Err(e) => e.code().0,
+        let overall_hr = if state.cancel.load(Ordering::Acquire) {
+            COPYENGINE_E_USER_CANCELLED.0
+        } else {
+            match queue_res {
+                Ok(()) => {
+                    // SAFETY: Performs the queued delete operations and delivers sink callbacks.
+                    match unsafe { op.PerformOperations() } {
+                        Ok(()) => 0,
+                        Err(e) => e.code().0,
+                    }
                 }
+                Err(e) => e.code().0,
             }
-            Err(e) => e.code().0,
         };
 
         // SAFETY: Query whether any operation was aborted by user or cancel.
@@ -470,15 +653,23 @@ fn run_single_delete_batch(
 
         // SAFETY: Unadvise our sink before dropping `op`.
         let _ = unsafe { op.Unadvise(cookie) };
-        (aborted, overall_hr)
-    };
+        Ok((aborted, overall_hr))
+    })();
 
+    state
+        .pinned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     drop(pidls);
-    Ok((aborted, overall_hr))
+    batch_result
 }
 
 /// Calls `IFileOperation::DeleteItems` with `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO |
 /// FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING` on the calling STA thread (§3.2).
+///
+/// Each item's handle (opened without `FILE_SHARE_DELETE`) remains pinned across PIDL parsing,
+/// queueing, and `PreDeleteItem` verification so the target cannot be replaced before handoff.
 ///
 /// Files individually larger than their volume's Recycle Bin capacity are sent in separate
 /// `IFileOperation::DeleteItems` calls after normal items so Windows Shell does not convert
@@ -488,23 +679,25 @@ fn run_single_delete_batch(
 /// dropped before `CoFreeUnusedLibrariesEx` runs.
 pub fn recycle_bin_delete_items(
     owner_hwnd_raw: usize,
-    plain_paths: &[WideCString],
+    items: Vec<PinnedRecycleItem>,
     cancel: Arc<AtomicBool>,
     on_progress: Option<RecycleProgressFn>,
 ) -> Result<ShellRecycleResult, WinError> {
     let owner_hwnd = (owner_hwnd_raw != 0).then_some(HWND(owner_hwnd_raw as *mut c_void));
-    let mut normal: Vec<&WideCString> = Vec::with_capacity(plain_paths.len());
-    let mut oversized: Vec<&WideCString> = Vec::new();
-    for p in plain_paths {
-        if item_exceeds_recycle_capacity(p) {
-            oversized.push(p);
+    let mut normal: Vec<PinnedRecycleItem> = Vec::with_capacity(items.len());
+    let mut oversized: Vec<PinnedRecycleItem> = Vec::new();
+    for item in items {
+        if item_exceeds_recycle_capacity(&item) {
+            oversized.push(item);
         } else {
-            normal.push(p);
+            normal.push(item);
         }
     }
 
     let state = Arc::new(OwnedSinkState {
         events: Mutex::new(Vec::new()),
+        identity_mismatches: Mutex::new(Vec::new()),
+        pinned: Mutex::new(Vec::new()),
         cancel: Arc::clone(&cancel),
         on_progress: Mutex::new(on_progress),
     });
@@ -513,7 +706,7 @@ pub fn recycle_bin_delete_items(
     let mut overall_hr = 0i32;
 
     if !normal.is_empty() {
-        let (a, hr) = run_single_delete_batch(owner_hwnd, &normal, &state, &mut parse_failures)?;
+        let (a, hr) = run_single_delete_batch(owner_hwnd, normal, &state, &mut parse_failures)?;
         aborted |= a;
         if hr != 0 {
             overall_hr = hr;
@@ -524,7 +717,7 @@ pub fn recycle_bin_delete_items(
             aborted = true;
             break;
         }
-        let (a, hr) = run_single_delete_batch(owner_hwnd, &[big], &state, &mut parse_failures)?;
+        let (a, hr) = run_single_delete_batch(owner_hwnd, vec![big], &state, &mut parse_failures)?;
         aborted |= a;
         if hr != 0 && overall_hr == 0 {
             overall_hr = hr;
@@ -536,9 +729,16 @@ pub fn recycle_bin_delete_items(
     unsafe { CoFreeUnusedLibrariesEx(0, None) };
 
     let events = std::mem::take(&mut *state.events.lock().unwrap_or_else(|e| e.into_inner()));
+    let identity_mismatches = std::mem::take(
+        &mut *state
+            .identity_mismatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     Ok(ShellRecycleResult {
         events,
         parse_failures,
+        identity_mismatches,
         aborted,
         overall_hr,
     })
@@ -965,5 +1165,138 @@ impl Drop for NukeDialogAutoClicker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ComInit;
+    use crate::file_ops::{
+        OpenAccess, ShareMode, open_existing_dir_follow, open_relative_existing,
+        query_attribute_tag, query_file_identity,
+    };
+    use std::path::PathBuf;
+
+    fn make_pinned(parent_path: &std::path::Path, name: &str) -> PinnedRecycleItem {
+        let ext_parent = WideCString::new(&format!("\\\\?\\{}", parent_path.display())).unwrap();
+        let parent_h =
+            open_existing_dir_follow(&ext_parent, OpenAccess::DirHold, ShareMode::ReadWrite)
+                .unwrap();
+        let name_u16: Vec<u16> = name.encode_utf16().collect();
+        let item_h = open_relative_existing(
+            &parent_h,
+            &name_u16,
+            OpenAccess::FileRead,
+            ShareMode::ReadWrite,
+            false,
+        )
+        .unwrap();
+        let id = query_file_identity(&item_h).unwrap();
+        let tag = query_attribute_tag(&item_h).unwrap();
+        let final_p = final_path_of(&item_h).unwrap();
+        let plain = WideCString::from_utf16(strip_extended_prefix(&final_p)).unwrap();
+        PinnedRecycleItem {
+            plain_path: plain,
+            item_handle: item_h,
+            expected_item_id: (id.volume_serial, id.file_id),
+            expected_is_dir: tag.is_dir(),
+            expected_is_surrogate: tag.reparse_kind().is_name_surrogate(),
+        }
+    }
+
+    fn cleanup_recycled(events: &[ShellDeleteEvent]) {
+        for ev in events {
+            if let Some(ref p) = ev.newly_created_path {
+                let s = String::from_utf16_lossy(p);
+                let pb = PathBuf::from(&s);
+                if pb.is_dir() {
+                    let _ = std::fs::remove_dir_all(&pb);
+                } else {
+                    let _ = std::fs::remove_file(&pb);
+                }
+                // Also remove the companion `$I...` metadata file in `$Recycle.Bin`.
+                if let (Some(parent), Some(fname)) = (pb.parent(), pb.file_name()) {
+                    let fname_s = fname.to_string_lossy();
+                    if let Some(rest) = fname_s.strip_prefix("$R") {
+                        let _ = std::fs::remove_file(parent.join(format!("$I{rest}")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_recycle_bin_handoff_recycles_file_and_dir_and_rejects_mismatch() {
+        // Holds handles and a COM init, so it must not overlap the baseline-counter tests.
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "qx_win_pinned_recycle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("file.txt"), b"hello pinned recycle").unwrap();
+        std::fs::write(root.join("folder").join("nested.txt"), b"nested").unwrap();
+        std::fs::write(root.join("mismatch.txt"), b"must survive").unwrap();
+
+        let pinned_file = make_pinned(&root, "file.txt");
+        let pinned_dir = make_pinned(&root, "folder");
+        let mut bad = make_pinned(&root, "mismatch.txt");
+        bad.expected_item_id.1[0] ^= 0xFF;
+
+        // While pinned without `FILE_SHARE_DELETE`, external delete/rename MUST fail!
+        assert!(
+            std::fs::remove_file(root.join("file.txt")).is_err(),
+            "pinned item handle must block external delete before shell handoff"
+        );
+        assert!(
+            std::fs::rename(root.join("file.txt"), root.join("renamed.txt")).is_err(),
+            "pinned item handle must block external rename before shell handoff"
+        );
+
+        let res = recycle_bin_delete_items(
+            0,
+            vec![pinned_file, pinned_dir, bad],
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        cleanup_recycled(&res.events);
+
+        assert_eq!(
+            res.identity_mismatches.len(),
+            1,
+            "mismatched item must be rejected before shell delete: {res:?}"
+        );
+        assert!(
+            root.join("mismatch.txt").exists(),
+            "mismatched item must survive untouched"
+        );
+        assert!(
+            !root.join("file.txt").exists(),
+            "pinned file must be recycled cleanly: {res:?}"
+        );
+        assert!(
+            !root.join("folder").exists(),
+            "pinned directory must be recycled cleanly: {res:?}"
+        );
+        let recycled_count = res
+            .events
+            .iter()
+            .filter(|e| e.hr >= 0 && e.newly_created_present)
+            .count();
+        assert_eq!(
+            recycled_count, 2,
+            "both verified items must be restorable in Recycle Bin: {res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

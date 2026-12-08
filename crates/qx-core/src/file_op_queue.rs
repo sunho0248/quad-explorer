@@ -17,8 +17,9 @@ use crate::WidePath;
 use crate::file_ops::{
     ConflictChoice, ConflictDecision, CreatedDestRecord, FileOpCallbacks, FileOpOptions,
     FileOpPrompt, FileOpReport, NonRecyclableDecision, OpKind, ProgressUpdate, PromptReply,
-    ReadOnlyDecision, alloc_op_id, cleanup_unmoved_destination_copies, copy_items,
-    create_new_folder, move_items, permanent_delete, recycle_bin_delete, rename_entry_verified,
+    ReadOnlyDecision, SkipReason, SkippedItem, alloc_op_id,
+    cleanup_unmoved_destination_copies_cancellable, copy_items, create_new_folder_cancellable,
+    move_items, permanent_delete, recycle_bin_delete, rename_entry_verified_cancellable,
 };
 
 /// The file-operation worker thread exits after this long with an empty queue (keeps B6 <= 6).
@@ -539,19 +540,48 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn,
                     unmoved_created_copies: Vec::new(),
                     dst_display: None,
                 };
-                let expected_id = job.options.expected_identities.first().copied().flatten();
-                match rename_entry_verified(&parent, &old_name, &new_name, expected_id) {
-                    Ok(_) => rep.succeeded = 1,
-                    Err(e) => {
-                        let code = match e {
-                            crate::Error::Io { code, .. } => code,
-                            _ => 87,
-                        };
-                        rep.failed.push(crate::file_ops::FailedItem {
+                if cancel_for_op.load(Ordering::Acquire) {
+                    rep.cancelled = true;
+                } else {
+                    let expected_id = job.options.expected_identities.first().copied().flatten();
+                    let missing_required = (job.options.require_identities
+                        || !job.options.expected_identities.is_empty())
+                        && expected_id.is_none();
+                    if missing_required {
+                        rep.skipped.push(SkippedItem {
                             path: parent.join_child(&old_name).to_lossy_utf8(),
-                            op: "rename",
-                            code,
+                            reason: SkipReason::IdentityUnavailable,
                         });
+                    } else {
+                        match rename_entry_verified_cancellable(
+                            &parent,
+                            &old_name,
+                            &new_name,
+                            expected_id,
+                            &cancel_for_op,
+                        ) {
+                            Ok(_) => rep.succeeded = 1,
+                            Err(crate::Error::Io { code: 995, .. })
+                                if cancel_for_op.load(Ordering::Acquire) =>
+                            {
+                                rep.cancelled = true;
+                            }
+                            Err(e) => {
+                                if cancel_for_op.load(Ordering::Acquire) {
+                                    rep.cancelled = true;
+                                } else {
+                                    let code = match e {
+                                        crate::Error::Io { code, .. } => code,
+                                        _ => 87,
+                                    };
+                                    rep.failed.push(crate::file_ops::FailedItem {
+                                        path: parent.join_child(&old_name).to_lossy_utf8(),
+                                        op: "rename",
+                                        code,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 rep
@@ -573,29 +603,43 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn,
                     unmoved_created_copies: Vec::new(),
                     dst_display: None,
                 };
-                match create_new_folder(&parent, &folder_name) {
-                    Ok(_) => rep.succeeded = 1,
-                    Err(e) => {
-                        let code = match e {
-                            crate::Error::Io { code, .. } => code,
-                            _ => 87,
-                        };
-                        rep.failed.push(crate::file_ops::FailedItem {
-                            path: parent.join_child(&folder_name).to_lossy_utf8(),
-                            op: "new_folder",
-                            code,
-                        });
+                if cancel_for_op.load(Ordering::Acquire) {
+                    rep.cancelled = true;
+                } else {
+                    match create_new_folder_cancellable(&parent, &folder_name, &cancel_for_op) {
+                        Ok(_) => rep.succeeded = 1,
+                        Err(crate::Error::Io { code: 995, .. })
+                            if cancel_for_op.load(Ordering::Acquire) =>
+                        {
+                            rep.cancelled = true;
+                        }
+                        Err(e) => {
+                            if cancel_for_op.load(Ordering::Acquire) {
+                                rep.cancelled = true;
+                            } else {
+                                let code = match e {
+                                    crate::Error::Io { code, .. } => code,
+                                    _ => 87,
+                                };
+                                rep.failed.push(crate::file_ops::FailedItem {
+                                    path: parent.join_child(&folder_name).to_lossy_utf8(),
+                                    op: "new_folder",
+                                    code,
+                                });
+                            }
+                        }
                     }
                 }
                 rep
             }
             FileOpRequest::CleanupUnmovedCopies { records } => {
                 let total = records.len() as u64;
-                let (removed, failed) = cleanup_unmoved_destination_copies(&records);
+                let (removed, failed, cancelled) =
+                    cleanup_unmoved_destination_copies_cancellable(&records, &cancel_for_op);
                 let mut rep = FileOpReport {
                     op_id: job.op_id,
                     kind: OpKind::PermanentDelete,
-                    cancelled: false,
+                    cancelled: cancelled || cancel_for_op.load(Ordering::Acquire),
                     succeeded: removed,
                     items_total: total,
                     skipped: Vec::new(),

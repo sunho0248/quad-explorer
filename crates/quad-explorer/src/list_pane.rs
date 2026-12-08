@@ -144,7 +144,9 @@ pub struct InlineRename {
     pub orig_proc: WNDPROC,
     pub old_name: Vec<u16>,
     pub parent_path: WidePath,
-    pub expected_identity: Option<qx_core::file_ops::VerifiedIdentity>,
+    pub capture_id: u64,
+    /// `None` while off-UI-thread identity capture is still in flight; `Some(id)` once captured.
+    pub expected_identity: Option<Option<qx_core::file_ops::VerifiedIdentity>>,
 }
 
 impl Drop for InlineRename {

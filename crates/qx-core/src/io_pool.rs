@@ -14,6 +14,7 @@ use qx_win::fs::{
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
 
+use crate::file_ops::{VerifiedIdentity, snapshot_items_identities_cancellable};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::watcher::WatchOpenHook;
 use crate::{DeltaUpdate, Error, Listing, Watch, WatchRegistrar, WidePath};
@@ -304,6 +305,12 @@ pub enum LoadEvent {
         delta_seq: u64,
         updates: Vec<DeltaUpdate>,
     },
+    /// Off-UI-thread verified identity snapshot completed for a selection action (§3).
+    SelectionCaptured {
+        pane_id: usize,
+        request_id: u64,
+        identities: Vec<Option<VerifiedIdentity>>,
+    },
     /// Load was cancelled because the pane navigated away or closed.
     Cancelled { pane_id: usize, generation: u64 },
 }
@@ -314,6 +321,11 @@ enum JobKind {
     },
     DeltaStat {
         delta_seq: u64,
+        names: Vec<Vec<u16>>,
+    },
+    CaptureSelection {
+        request_id: u64,
+        verified_local_dir: Option<Vec<u16>>,
         names: Vec<Vec<u16>>,
     },
 }
@@ -387,6 +399,10 @@ pub type DeltaStatHook = Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
 #[cfg(any(test, feature = "test-hooks"))]
 pub type LocalHook = Arc<dyn Fn(&[u16]) -> Option<bool> + Send + Sync>;
 
+/// Invoked on the I/O worker executing `JobKind::CaptureSelection` with `(request_id, thread_id)`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type CaptureHook = Arc<dyn Fn(u64, std::thread::ThreadId) + Send + Sync>;
+
 /// Optional hooks for deterministic debug/test control of opens, watch opens, deltas, and batches.
 /// Never compiled in release builds (enforced by `compile_error!`).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -397,6 +413,7 @@ pub struct IoTestHooks {
     pub watch_open_hook: Option<WatchOpenHook>,
     pub delta_stat_hook: Option<DeltaStatHook>,
     pub local_hook: Option<LocalHook>,
+    pub capture_hook: Option<CaptureHook>,
 }
 
 #[derive(Clone)]
@@ -411,6 +428,8 @@ struct TestHooks {
     delta_stat_hook: Option<DeltaStatHook>,
     #[cfg(any(test, feature = "test-hooks"))]
     local_hook: Option<LocalHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    capture_hook: Option<CaptureHook>,
     max_retry_backoff: Duration,
 }
 
@@ -427,6 +446,8 @@ impl Default for TestHooks {
             delta_stat_hook: None,
             #[cfg(any(test, feature = "test-hooks"))]
             local_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            capture_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
     }
@@ -491,6 +512,7 @@ impl IoPool {
                 watch_open_hook: hooks.watch_open_hook,
                 delta_stat_hook: hooks.delta_stat_hook,
                 local_hook: hooks.local_hook,
+                capture_hook: hooks.capture_hook,
                 ..TestHooks::default()
             },
             OwnedThread::spawn,
@@ -644,6 +666,30 @@ impl IoPool {
             generation,
             dir_path,
             JobKind::DeltaStat { delta_seq, names },
+        )
+    }
+
+    /// Captures verified parent/item File IDs for `names` inside `parent_path` on an I/O worker
+    /// thread so the UI thread never performs synchronous filesystem opens or metadata queries.
+    pub fn submit_identity_capture(
+        &self,
+        pane_id: usize,
+        request_id: u64,
+        parent_path: WidePath,
+        verified_local_dir: Option<Vec<u16>>,
+        names: Vec<Vec<u16>>,
+    ) -> CancelToken {
+        // `u64::MAX` never matches a pane generation, so a stray `Cancelled`/`Error` for this job
+        // cannot reset the pane's own load state.
+        self.submit_kind(
+            pane_id,
+            u64::MAX,
+            parent_path,
+            JobKind::CaptureSelection {
+                request_id,
+                verified_local_dir,
+                names,
+            },
         )
     }
 
@@ -833,6 +879,7 @@ impl IoPool {
                 }
             }
 
+            let is_capture = matches!(kind, JobKind::CaptureSelection { .. });
             let new_job = LoadJob {
                 pane_id,
                 generation,
@@ -840,7 +887,12 @@ impl IoPool {
                 kind,
                 cancel,
             };
-            if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
+            // Selection captures are never superseded: each one has a UI action waiting on it.
+            if let Some(slot) = existing.pending.iter_mut().find(|j| {
+                !is_capture
+                    && j.pane_id == pane_id
+                    && !matches!(j.kind, JobKind::CaptureSelection { .. })
+            }) {
                 // Never let a watcher delta overwrite a full folder enumeration for the same pane.
                 if matches!(slot.kind, JobKind::Enumerate { .. })
                     && matches!(new_job.kind, JobKind::DeltaStat { .. })
@@ -870,6 +922,21 @@ impl IoPool {
         // Different server: enforce the 4-worker cap across distinct servers.
         if entries.len() >= MAX_NETWORK_WORKERS {
             drop(entries);
+            if let JobKind::CaptureSelection {
+                request_id, names, ..
+            } = kind
+            {
+                send_event(
+                    &self.tx,
+                    &self.notify_ui,
+                    LoadEvent::SelectionCaptured {
+                        pane_id,
+                        request_id,
+                        identities: vec![None; names.len()],
+                    },
+                );
+                return;
+            }
             let err = Error::io("open_network", path.to_lossy_utf8(), ERROR_SEM_TIMEOUT);
             log::warn!("network worker cap ({MAX_NETWORK_WORKERS} servers) reached: {err}");
             send_event(
@@ -1427,6 +1494,34 @@ fn execute_job(
                         generation: job.generation,
                         delta_seq,
                         updates,
+                    },
+                );
+            }
+            return;
+        }
+        JobKind::CaptureSelection {
+            request_id,
+            verified_local_dir,
+            names,
+        } => {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(ref hook) = hooks.capture_hook {
+                hook(request_id, std::thread::current().id());
+            }
+            let target_parent = verified_local_dir
+                .as_deref()
+                .and_then(|d| WidePath::from_utf16(d).ok())
+                .unwrap_or_else(|| job.path.clone());
+            let identities =
+                snapshot_items_identities_cancellable(&target_parent, &names, job.cancel.flag());
+            if !job.cancel.is_cancelled() {
+                send_event(
+                    tx,
+                    notify_ui,
+                    LoadEvent::SelectionCaptured {
+                        pane_id: job.pane_id,
+                        request_id,
+                        identities,
                     },
                 );
             }
@@ -2869,5 +2964,50 @@ mod tests {
         }
 
         wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    /// Selection identity capture runs on an I/O worker, never on the submitting (UI) thread, and
+    /// returns `None` (never a match) for an item it cannot open.
+    #[test]
+    fn selection_identity_capture_runs_off_the_submitting_thread() {
+        let _lock = lock_counters();
+        let dir = TempDir::create("qx-capture");
+        std::fs::write(dir.0.join("a.txt"), b"a").unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_hook = Arc::clone(&seen);
+        let pool = pool_with_hooks(
+            1,
+            TestHooks {
+                capture_hook: Some(Arc::new(move |id, tid| {
+                    *seen_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tid));
+                })),
+                ..TestHooks::default()
+            },
+        );
+        let parent = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let names = vec![
+            "a.txt".encode_utf16().collect(),
+            "missing.txt".encode_utf16().collect(),
+        ];
+        let _token = pool.submit_identity_capture(7, 42, parent, None, names);
+        match pool.recv_timeout(Duration::from_secs(5)) {
+            Some(LoadEvent::SelectionCaptured {
+                pane_id: 7,
+                request_id: 42,
+                identities,
+            }) => {
+                assert_eq!(identities.len(), 2);
+                assert!(identities[0].is_some(), "{identities:?}");
+                assert!(identities[1].is_none(), "{identities:?}");
+            }
+            other => panic!("expected SelectionCaptured, got {other:?}"),
+        }
+        let (id, tid) = seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("capture hook must run");
+        assert_eq!(id, 42);
+        assert_ne!(tid, std::thread::current().id());
     }
 }

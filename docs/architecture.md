@@ -521,15 +521,16 @@ version that was copied**:
    the file.
 3. The destination is verified (size of every stream, then a re-read through the destination
    handle) and moved into place.
-4. The source is deleted only if the **complete stream set that was copied** is guaranteed to
-   stay as it is up to the deletion. That means no existing stream changes, and no stream is added
-   or removed. Deletion is **requested only after** that has been confirmed, never as a way to lock
-   the file during the check: a delete mark left by an interrupted process would remove a source
-   whose copy may be incomplete. If the guarantee cannot be given, for example because the stream
-   list cannot be read or protected, both the copy and the source are kept and the item is reported
-   as a **partial move** ("source kept, copy kept"). On volumes without named streams (FAT/exFAT),
-   the main stream's size and last-write time are what is compared. PR 4 chooses the exact
-   synchronisation method and tests it under interruption (process killed at each step).
+4. The source is deleted only if the **complete stream set that was copied** still matches at the
+   deletion. Only delete-pending blocks the creation of a new named stream on NTFS, so the order is:
+   the normal stream/`ChangeTime` check, then mark the held source handle delete-pending, then
+   enumerate its streams through that handle and delete only on an exact match with the verified
+   destination; on a mismatch the mark is cleared (its error checked), the source is kept, and the
+   item is reported as a **partial move** ("source kept, copy kept"). The accepted residual window
+   is a stream added between the check and the mark combined with the process being killed before
+   the mark is cleared. If the stream list cannot be read or any check fails, the source is kept
+   the same way. On volumes without named streams (FAT/exFAT), the main stream's size and
+   last-write time are what is compared.
 5. Source folders are removed bottom-up only once they are empty, through their held handles.
    There is no recursive force delete. A file that appeared in a source folder during the move
    keeps that folder, and both are reported.
@@ -539,7 +540,8 @@ Anything that cannot be guaranteed this way stays at the source, and the result 
 sees exactly what happened, for example "Cancelled: 120 of 300 items moved to D:\Work, 180 still
 at the source", with a choice to remove destination copies of items that were not moved. That
 removes only items this operation recorded as created, never anything that was already in the
-destination.
+destination, and only while each one is unchanged (same file ID, same content hash of every stream,
+no added stream); a copy whose state cannot be verified is left in place.
 
 Acceptance tests (PR 4):
 - Cancel in the middle of a cross-volume move of a tree. Every source file that was not moved is

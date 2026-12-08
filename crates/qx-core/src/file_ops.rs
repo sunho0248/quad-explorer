@@ -24,17 +24,19 @@ use qx_win::file_ops::{
     AlignedBuffer, AttributeTagInfo, BasicFileInfo, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FileIdentity, OpenAccess, ReparseKind,
     ShareMode, StreamInfo, VolumeStreamSupport, create_relative_dir_exclusive,
-    create_relative_file_exclusive, create_relative_stream_exclusive, create_symlink,
-    delete_by_handle_posix, enumerate_streams, flush_handle, get_reparse_point_raw,
-    list_dir_children_with_ids, open_existing_dir_follow, open_relative_existing,
-    open_relative_stream_existing, parse_symlink_reparse_data, query_attribute_tag,
-    query_basic_info, query_file_identity, query_file_size, query_sector_size,
-    query_volume_stream_support, read_handle, rename_by_handle_relative, same_volume, seek_handle,
-    set_basic_info, set_end_of_file, set_reparse_point_raw, validate_single_child_name,
+    create_relative_file_exclusive, create_relative_stream_exclusive, delete_by_handle_posix,
+    enumerate_streams, flush_handle, get_reparse_point_raw, list_dir_children_with_ids,
+    open_existing_dir_follow, open_relative_existing, open_relative_stream_existing,
+    parse_symlink_reparse_data, query_attribute_tag, query_basic_info, query_file_identity,
+    query_file_size, query_sector_size, query_volume_stream_support, read_handle,
+    rename_by_handle_relative, same_volume, seek_handle, set_basic_info,
+    set_delete_pending_classic, set_end_of_file, set_reparse_point_raw, validate_single_child_name,
     write_handle,
 };
 use qx_win::fs::final_path_of;
-use qx_win::shell_ops::{ShellRecycleResult, can_volume_recycle, recycle_bin_delete_items};
+use qx_win::shell_ops::{
+    PinnedRecycleItem, ShellRecycleResult, can_volume_recycle, recycle_bin_delete_items,
+};
 use qx_win::text::equals_ignore_case;
 use qx_win::{ComInit, WideCString, WinError, WinHandle};
 
@@ -186,6 +188,7 @@ pub enum SkipReason {
     UnknownNameSurrogate(u32),
     SymlinkPrivilegeDenied,
     ParentSwappedOrIdChanged,
+    IdentityUnavailable,
     SameFile,
     CannotMoveIntoSelf,
     SourceBusy,
@@ -209,8 +212,10 @@ pub enum PartialMoveReason {
     ChangeTimeUnavailable,
     StreamSetChanged,
     StreamListUnavailable,
+    StreamCollision,
     LastWriteTimeChanged,
     DestinationChanged,
+    ClearDeleteMarkFailed(u32),
     SourceDeleteFailed(u32),
     NonEmptySourceDir,
     ReadOnlyDeclined,
@@ -276,39 +281,50 @@ pub fn snapshot_item_identity(parent: &WidePath, leaf_name: &[u16]) -> Option<Ve
     Some(VerifiedIdentity::from_handles(parent_id, item_id, item_tag))
 }
 
-/// Captures verified identities for `names` inside a local directory `verified_parent` by opening
-/// `verified_parent` once.
+/// Captures verified identities for `names` inside `verified_parent` by opening `verified_parent`
+/// once (always invoked on a background I/O worker, never on the UI thread).
 ///
-/// If `verified_parent` has vanished since the listing was taken (e.g., an old link target was
-/// deleted while the link was retargeted), returns an unmatchable `VerifiedIdentity` for every
-/// item rather than `None` so downstream operations refuse to touch a swapped target.
+/// Checks `cancel` between items; returns `None` for any item whose File ID or metadata cannot be
+/// queried (callers with `require_identities = true` treat `None` as unverifiable and skip, never
+/// as an unchecked match).
 pub fn snapshot_items_identities(
     verified_parent: &WidePath,
     names: &[Vec<u16>],
 ) -> Vec<Option<VerifiedIdentity>> {
-    const UNMATCHABLE: VerifiedIdentity = VerifiedIdentity {
-        parent_id: (0, [0u8; 16]),
-        item_id: (0, [0u8; 16]),
-        is_dir: false,
-        is_name_surrogate: false,
-    };
-    if names.is_empty() {
-        return Vec::new();
+    snapshot_items_identities_cancellable(verified_parent, names, &AtomicBool::new(false))
+}
+
+/// Cancellable variant of `snapshot_items_identities` used by `IoPool` workers.
+pub fn snapshot_items_identities_cancellable(
+    verified_parent: &WidePath,
+    names: &[Vec<u16>],
+    cancel: &AtomicBool,
+) -> Vec<Option<VerifiedIdentity>> {
+    if names.is_empty() || cancel.load(Ordering::Acquire) {
+        return vec![None; names.len()];
     }
     let Ok(parent_cstr) = verified_parent.extended_cstr() else {
-        return vec![Some(UNMATCHABLE); names.len()];
+        return vec![None; names.len()];
     };
     let Ok(parent_h) = open_existing_dir_follow(&parent_cstr, OpenAccess::DirHold, ShareMode::All)
     else {
-        return vec![Some(UNMATCHABLE); names.len()];
+        return vec![None; names.len()];
     };
+    if cancel.load(Ordering::Acquire) {
+        return vec![None; names.len()];
+    }
     let Ok(parent_id) = query_file_identity(&parent_h) else {
         return vec![None; names.len()];
     };
-    let parent_pair = (parent_id.volume_serial, parent_id.file_id);
+    if parent_id.file_id == [0u8; 16] {
+        return vec![None; names.len()];
+    }
     names
         .iter()
         .map(|leaf_name| {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
             let Ok(item_h) = open_relative_existing(
                 &parent_h,
                 leaf_name,
@@ -316,16 +332,14 @@ pub fn snapshot_items_identities(
                 ShareMode::All,
                 false,
             ) else {
-                return Some(VerifiedIdentity {
-                    parent_id: parent_pair,
-                    item_id: (0, [0u8; 16]),
-                    is_dir: false,
-                    is_name_surrogate: false,
-                });
+                return None;
             };
             let Ok(item_id) = query_file_identity(&item_h) else {
                 return None;
             };
+            if item_id.file_id == [0u8; 16] {
+                return None;
+            }
             let Ok(item_tag) = query_attribute_tag(&item_h) else {
                 return None;
             };
@@ -334,11 +348,61 @@ pub fn snapshot_items_identities(
         .collect()
 }
 
+/// Resolves the expected identity for item `idx` from `options`.
+///
+/// When `options.require_identities` is true OR `options.expected_identities` is non-empty, a
+/// missing (`None`) entry is NEVER treated as an unchecked pass — it returns
+/// `Err(SkipReason::IdentityUnavailable)` so the item is safely skipped.
+fn resolve_expected_identity(
+    options: &FileOpOptions,
+    idx: usize,
+) -> Result<Option<VerifiedIdentity>, SkipReason> {
+    if options.require_identities || !options.expected_identities.is_empty() {
+        match options.expected_identities.get(idx).and_then(|v| *v) {
+            Some(id) => Ok(Some(id)),
+            None => Err(SkipReason::IdentityUnavailable),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+/// One stream verified by name (case-folded), byte length, and SHA-256 content hash.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VerifiedStreamHash {
+    pub name_lower: Vec<u16>,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl VerifiedStreamHash {
+    pub fn new(name: &[u16], size: u64, sha256: [u8; 32]) -> Self {
+        Self {
+            name_lower: ascii_lower_utf16(name),
+            size,
+            sha256,
+        }
+    }
+}
+
+/// Verified stream-set expectation stored in `CreatedDestRecord`.
+///
+/// There is intentionally no "skip check" variant: if a stream-capable or unknown volume fails
+/// stream enumeration/hashing at creation time, no `CreatedDestRecord` is emitted at all so
+/// cleanup always leaves unverifiable items in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedStreams {
+    /// Volume explicitly reported no `FILE_NAMED_STREAMS` support (e.g. FAT/exFAT).
+    UnsupportedVolume,
+    /// Exact sorted set of non-default named streams (with SHA-256 hashes) verified at creation.
+    Verified(Vec<VerifiedStreamHash>),
+}
+
 /// Record of a destination item newly created by this operation (for safe post-cancel cleanup).
 ///
-/// Carries the exact verified parent/item File IDs and post-commit metadata snapshot so cleanup
-/// refuses to delete any item whose parent link was swapped, whose File ID changed, or whose
-/// content/streams were modified after creation.
+/// Carries the exact verified parent/item File IDs, timestamps, and per-stream SHA-256 content
+/// hashes so cleanup refuses to delete any item whose parent link was swapped, whose File ID
+/// changed, or whose content/streams (including same-length edits) were modified after creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedDestRecord {
     pub parent: WidePath,
@@ -349,7 +413,9 @@ pub struct CreatedDestRecord {
     pub expected_size: u64,
     pub expected_change_time: i64,
     pub expected_last_write_time: i64,
-    pub expected_streams: Option<Vec<StreamManifestEntry>>,
+    /// SHA-256 of the main `::$DATA` stream for files (`None` for directories).
+    pub expected_main_sha256: Option<[u8; 32]>,
+    pub expected_streams: ExpectedStreams,
     pub expected_was_readonly: bool,
 }
 
@@ -409,7 +475,7 @@ pub fn classify_recycle_results(
     shell_res: &ShellRecycleResult,
 ) -> RecycleAccounting {
     let mut acc = RecycleAccounting {
-        skipped: precheck_skipped,
+        skipped: precheck_skipped + shell_res.identity_mismatches.len() as u64,
         deleted_permanently: precheck_perm_ok,
         failed: precheck_perm_failed + shell_res.parse_failures.len() as u64,
         aborted: shell_res.aborted,
@@ -432,7 +498,9 @@ pub fn classify_recycle_results(
         }
     }
 
-    let accounted = shell_res.events.len() + shell_res.parse_failures.len();
+    let accounted = shell_res.events.len()
+        + shell_res.parse_failures.len()
+        + shell_res.identity_mismatches.len();
     acc.not_reached = shell_batch_count.saturating_sub(accounted) as u64;
     acc
 }
@@ -782,18 +850,29 @@ pub struct FileOpTestHooks {
     /// Fires after destination is verified & renamed into place, right before step 4 check/delete.
     pub after_verify_before_delete: Option<PathHook>,
     /// Fires after step 4 confirmation #1 (and any read-only approval) and BEFORE the final
-    /// pre-delete stream/ChangeTime confirmation check.
+    /// pre-mark stream/ChangeTime confirmation check.
     pub after_first_check_before_final_check: Option<PathHook>,
+    /// Fires immediately after the final pre-mark stream check and right BEFORE
+    /// `set_delete_pending_classic(true)` locks the source handle.
+    pub after_final_precheck_before_delete_mark: Option<PathHook>,
+    /// Fires immediately after `set_delete_pending_classic(true)` and BEFORE post-mark
+    /// re-enumeration through the held source handle.
+    pub after_delete_mark_before_recheck: Option<PathHook>,
     /// Fires immediately after `delete_by_handle_posix` succeeded on the confirmed source handle.
     pub after_delete_request: Option<PathHook>,
     /// Fires inside `transfer_directory_tree` after copying children and before final dir checks.
     pub before_dir_move_delete: Option<PathHook>,
     /// Fires inside `recycle_bin_delete` after pre-check / dialog and right before final re-verify.
     pub before_shell_recycle: Option<PathHook>,
+    /// Fires inside `recycle_bin_delete` right after verifying & pinning each item handle and
+    /// immediately before Windows Shell parses the path into a PIDL / `IShellItem`.
+    pub after_recycle_verify_before_shell_parse: Option<PathHook>,
     /// Injects a Win32 error code when flushing a destination file/stream.
     pub inject_flush_error: Option<ErrorInjectHook>,
     /// Injects a Win32 error code when enumerating streams on a source file or folder.
     pub inject_stream_enum_error: Option<ErrorInjectHook>,
+    /// Injects `ERROR_PRIVILEGE_NOT_HELD` when creating a symlink reparse point.
+    pub inject_symlink_privilege_denied: Option<ErrorInjectHook>,
     /// Overrides the per-item Recycle Bin availability pre-check for deterministic testing.
     pub can_recycle_override: Option<CanRecycleHook>,
 }
@@ -805,8 +884,12 @@ pub struct FileOpOptions {
     pub force_cross_volume: bool,
     pub owner_hwnd_raw: usize,
     /// Optional per-item verified `(parent_id, item_id)` snapshots captured before confirmation /
-    /// queueing; when `Some`, execution skips and reports on mismatch.
+    /// queueing; when non-empty or when `require_identities` is true, every item MUST have a
+    /// matching `Some(VerifiedIdentity)` or it is skipped (`IdentityUnavailable` / mismatch).
     pub expected_identities: Vec<Option<VerifiedIdentity>>,
+    /// When true, a missing (`None`) identity entry is NEVER treated as an unchecked match: the
+    /// item is skipped with `SkipReason::IdentityUnavailable`. Always set true for UI operations.
+    pub require_identities: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub hooks: FileOpTestHooks,
 }
@@ -818,6 +901,7 @@ impl Default for FileOpOptions {
             force_cross_volume: false,
             owner_hwnd_raw: 0,
             expected_identities: Vec::new(),
+            require_identities: false,
             #[cfg(any(test, feature = "test-hooks"))]
             hooks: FileOpTestHooks::default(),
         }
@@ -1035,7 +1119,23 @@ impl Drop for TempDestFile {
 
 /// Creates a new directory strictly relative to `parent` (`FILE_CREATE`, never replaces).
 pub fn create_new_folder(parent: &WidePath, folder_name: &[u16]) -> Result<WidePath, Error> {
+    create_new_folder_cancellable(parent, folder_name, &AtomicBool::new(false))
+}
+
+/// Cancellable variant of `create_new_folder`: re-checks `cancel` right before creation commit.
+pub fn create_new_folder_cancellable(
+    parent: &WidePath,
+    folder_name: &[u16],
+    cancel: &AtomicBool,
+) -> Result<WidePath, Error> {
     validate_user_entry_name(folder_name)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "new_folder",
+            parent.join_child(folder_name).to_lossy_utf8(),
+            995, // ERROR_OPERATION_ABORTED
+        ));
+    }
     let parent_cstr = parent.extended_cstr()?;
     let parent_h = open_existing_dir_follow(
         &parent_cstr,
@@ -1043,6 +1143,13 @@ pub fn create_new_folder(parent: &WidePath, folder_name: &[u16]) -> Result<WideP
         ShareMode::ReadWrite,
     )
     .map_err(|e| Error::io("new_folder", parent.to_lossy_utf8(), e.code()))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "new_folder",
+            parent.join_child(folder_name).to_lossy_utf8(),
+            995,
+        ));
+    }
     let _created = create_relative_dir_exclusive(
         &parent_h,
         folder_name,
@@ -1076,6 +1183,23 @@ pub fn rename_entry_verified(
     new_name: &[u16],
     expected_identity: Option<VerifiedIdentity>,
 ) -> Result<WidePath, Error> {
+    rename_entry_verified_cancellable(
+        parent,
+        old_name,
+        new_name,
+        expected_identity,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Cancellable variant of `rename_entry_verified`: re-checks `cancel` right before the rename commit.
+pub fn rename_entry_verified_cancellable(
+    parent: &WidePath,
+    old_name: &[u16],
+    new_name: &[u16],
+    expected_identity: Option<VerifiedIdentity>,
+    cancel: &AtomicBool,
+) -> Result<WidePath, Error> {
     validate_single_child_name(old_name).map_err(|e| {
         Error::io(
             "rename",
@@ -1087,6 +1211,13 @@ pub fn rename_entry_verified(
     if old_name == new_name {
         return Ok(parent.join_child(new_name));
     }
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "rename",
+            parent.join_child(old_name).to_lossy_utf8(),
+            995,
+        ));
+    }
 
     let parent_cstr = parent.extended_cstr()?;
     let parent_h = open_existing_dir_follow(
@@ -1095,6 +1226,13 @@ pub fn rename_entry_verified(
         ShareMode::ReadWrite,
     )
     .map_err(|e| Error::io("rename", parent.to_lossy_utf8(), e.code()))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "rename",
+            parent.join_child(old_name).to_lossy_utf8(),
+            995,
+        ));
+    }
 
     if let Some(exp) = expected_identity {
         let ok = query_file_identity(&parent_h)
@@ -1125,6 +1263,13 @@ pub fn rename_entry_verified(
             e.code(),
         )
     })?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "rename",
+            parent.join_child(old_name).to_lossy_utf8(),
+            995,
+        ));
+    }
 
     if let Some(exp) = expected_identity {
         let ok = query_file_identity(&item_h)
@@ -1160,6 +1305,13 @@ pub fn rename_entry_verified(
             "rename",
             parent.join_child(new_name).to_lossy_utf8(),
             ERROR_ALREADY_EXISTS,
+        ));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::io(
+            "rename",
+            parent.join_child(old_name).to_lossy_utf8(),
+            995,
         ));
     }
 
@@ -1204,7 +1356,16 @@ pub fn permanent_delete<C: FileOpCallbacks>(
         }
         let full = parent.join_child(name);
         run.emit_progress(name, false);
-        let expected_id = options.expected_identities.get(idx).and_then(|v| *v);
+        let expected_id = match resolve_expected_identity(options, idx) {
+            Ok(id) => id,
+            Err(reason) => {
+                run.report.skipped.push(SkippedItem {
+                    path: full.to_lossy_utf8(),
+                    reason,
+                });
+                continue;
+            }
+        };
 
         let parent_cstr = match parent.extended_cstr() {
             Ok(c) => c,
@@ -1230,6 +1391,10 @@ pub fn permanent_delete<C: FileOpCallbacks>(
                     continue;
                 }
             };
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            break;
+        }
 
         // Verify the parent handle identity matches what the user confirmed.
         if let Some(exp) = expected_id {
@@ -1270,6 +1435,10 @@ fn delete_child_relative<C: FileOpCallbacks>(
     if let Some(ref hook) = run.options.hooks.before_child_open {
         hook(&full_path.display_utf16());
     }
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
 
     let item_h = match open_relative_existing(
         parent_h,
@@ -1291,6 +1460,10 @@ fn delete_child_relative<C: FileOpCallbacks>(
             return false;
         }
     };
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
 
     let tag = match query_attribute_tag(&item_h) {
         Ok(t) => t,
@@ -1351,6 +1524,10 @@ fn delete_child_relative<C: FileOpCallbacks>(
         if tag.is_readonly() {
             match run.ask_readonly(&full_path.display_utf16(), true) {
                 Some(true) => {
+                    if run.is_cancelled() {
+                        run.report.cancelled = true;
+                        return false;
+                    }
                     if let Err(e) = clear_readonly_on_handle(&item_h, tag.attrs) {
                         run.report.failed.push(FailedItem {
                             path: full_path.to_lossy_utf8(),
@@ -1375,6 +1552,10 @@ fn delete_child_relative<C: FileOpCallbacks>(
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ref hook) = run.options.hooks.after_dir_verified {
             hook(&full_path.display_utf16());
+        }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return false;
         }
 
         let children = match list_dir_children_with_ids(&item_h, &run.cancel) {
@@ -1417,6 +1598,9 @@ fn delete_child_relative<C: FileOpCallbacks>(
         }
 
         if !all_children_deleted || run.is_cancelled() {
+            if run.is_cancelled() {
+                run.report.cancelled = true;
+            }
             return false;
         }
         delete_verified_leaf(&item_h, tag, full_path, readonly_cleared, run)
@@ -1432,9 +1616,17 @@ fn delete_verified_leaf<C: FileOpCallbacks>(
     readonly_already_cleared: bool,
     run: &mut OpRun<'_, C>,
 ) -> bool {
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
     if tag.is_readonly() && !readonly_already_cleared {
         match run.ask_readonly(&full_path.display_utf16(), true) {
             Some(true) => {
+                if run.is_cancelled() {
+                    run.report.cancelled = true;
+                    return false;
+                }
                 if let Err(e) = clear_readonly_on_handle(handle, tag.attrs) {
                     run.report.failed.push(FailedItem {
                         path: full_path.to_lossy_utf8(),
@@ -1453,6 +1645,11 @@ fn delete_verified_leaf<C: FileOpCallbacks>(
             }
             None => return false, // cancelled
         }
+    }
+
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
     }
 
     match delete_by_handle_posix(handle) {
@@ -1571,12 +1768,11 @@ fn can_verified_item_recycle(
     can_volume_recycle(&root_cstr)
 }
 
-/// Verified candidate bound to its resolved parent/item File IDs and final shell path.
+/// Verified candidate bound to its resolved parent/item File IDs.
 struct VerifiedRecycleCandidate {
     orig_parent: WidePath,
     leaf_name: Vec<u16>,
     display_path: String,
-    verified_plain: WideCString,
     expected_id: VerifiedIdentity,
 }
 
@@ -1610,8 +1806,22 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     let mut precheck_perm_failed = 0u64;
 
     for (idx, (parent, name)) in items.iter().enumerate() {
+        if run.is_cancelled() {
+            run.mark_cancelled();
+            break;
+        }
         let full = parent.join_child(name);
-        let expected_from_caller = options.expected_identities.get(idx).and_then(|v| *v);
+        let expected_from_caller = match resolve_expected_identity(options, idx) {
+            Ok(id) => id,
+            Err(reason) => {
+                precheck_skipped += 1;
+                run.report.skipped.push(SkippedItem {
+                    path: full.to_lossy_utf8(),
+                    reason,
+                });
+                continue;
+            }
+        };
 
         // Open and verify parent + child handles right now so both recyclable and non-recyclable
         // paths are bound to exact File IDs and resolved final paths.
@@ -1631,6 +1841,9 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             )
             .ok()?;
             let item_id = query_file_identity(&item_h).ok()?;
+            if item_id.file_id == [0u8; 16] || parent_id.file_id == [0u8; 16] {
+                return None;
+            }
             let item_tag = query_attribute_tag(&item_h).ok()?;
             Some((
                 VerifiedIdentity::from_handles(parent_id, item_id, item_tag),
@@ -1655,13 +1868,12 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         if let Some((verified_id, parent_final)) = verified_snapshot {
             let verified_plain = verified_plain_shell_child(&parent_final, name);
             if can_verified_item_recycle(&full, &parent_final, verified_plain.as_ref(), options)
-                && let Some(plain) = verified_plain
+                && verified_plain.is_some()
             {
                 recyclable.push(VerifiedRecycleCandidate {
                     orig_parent: parent.clone(),
                     leaf_name: name.clone(),
                     display_path: full.to_lossy_utf8(),
-                    verified_plain: plain,
                     expected_id: verified_id,
                 });
                 continue;
@@ -1672,6 +1884,19 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             non_recyclable.push((parent.clone(), name.clone()));
             non_recyclable_ids.push(expected_from_caller);
         }
+    }
+
+    if run.is_cancelled() {
+        run.mark_cancelled();
+        let reached = precheck_skipped as usize;
+        run.report.recycle = Some(RecycleAccounting {
+            skipped: precheck_skipped,
+            not_reached: items.len().saturating_sub(reached) as u64,
+            aborted: true,
+            ..Default::default()
+        });
+        run.emit_progress(&[], true);
+        return run.report;
     }
 
     if !non_recyclable.is_empty() {
@@ -1685,6 +1910,17 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             PromptReply::NonRecyclable(d) => d,
             _ => NonRecyclableDecision::Cancel,
         };
+        if run.is_cancelled() {
+            run.mark_cancelled();
+            run.report.recycle = Some(RecycleAccounting {
+                skipped: precheck_skipped,
+                not_reached: (non_recyclable.len() + recyclable.len()) as u64,
+                aborted: true,
+                ..Default::default()
+            });
+            run.emit_progress(&[], true);
+            return run.report;
+        }
         match choice {
             NonRecyclableDecision::Cancel => {
                 run.mark_cancelled();
@@ -1708,6 +1944,8 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             NonRecyclableDecision::DeletePermanently => {
                 let mut perm_opts = options.clone();
                 perm_opts.expected_identities = non_recyclable_ids;
+                perm_opts.require_identities = options.require_identities
+                    || perm_opts.expected_identities.iter().any(Option::is_some);
                 let perm_report = permanent_delete(
                     op_id,
                     &non_recyclable,
@@ -1728,11 +1966,14 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         }
     }
 
-    // Re-verify EVERY recyclable item's parent handle AND child File ID right before
-    // handing verified final paths to `IFileOperation::DeleteItems`, and pin parent handles so the
-    // verified target folders cannot be renamed/deleted during the shell call!
-    let mut shell_paths: Vec<WideCString> = Vec::with_capacity(recyclable.len());
+    // Re-verify EVERY recyclable item's parent handle AND child File ID right before handing
+    // verified final paths to `IFileOperation::DeleteItems`, and pin BOTH the parent handle AND
+    // each target item handle (opened with `FILE_READ_DATA`/`DELETE` and `ShareMode::ReadWrite`,
+    // NO `FILE_SHARE_DELETE`) across PIDL parsing and into `PreDeleteItem` so external code cannot
+    // delete, rename, or replace the verified target before shell handoff!
+    let mut pinned_items: Vec<PinnedRecycleItem> = Vec::with_capacity(recyclable.len());
     let mut pinned_parents: Vec<WinHandle> = Vec::with_capacity(recyclable.len());
+    let mut unreached_due_to_cancel = 0usize;
 
     if !recyclable.is_empty() && !run.is_cancelled() {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1740,7 +1981,12 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             hook(&[]);
         }
 
-        for cand in &recyclable {
+        for (idx, cand) in recyclable.iter().enumerate() {
+            if run.is_cancelled() {
+                run.mark_cancelled();
+                unreached_due_to_cancel = recyclable.len().saturating_sub(idx);
+                break;
+            }
             let recheck_parent = cand.orig_parent.extended_cstr().ok().and_then(|c| {
                 open_existing_dir_follow(&c, OpenAccess::DirHold, ShareMode::ReadWrite).ok()
             });
@@ -1763,24 +2009,68 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 });
                 continue;
             }
-            let item_ok = open_relative_existing(
+            let Ok(parent_final) = final_path_of(&parent_h) else {
+                precheck_skipped += 1;
+                run.report.skipped.push(SkippedItem {
+                    path: cand.display_path.clone(),
+                    reason: SkipReason::ParentSwappedOrIdChanged,
+                });
+                continue;
+            };
+            let Some(verified_plain) = verified_plain_shell_child(&parent_final, &cand.leaf_name)
+            else {
+                precheck_skipped += 1;
+                run.report.skipped.push(SkippedItem {
+                    path: cand.display_path.clone(),
+                    reason: SkipReason::ParentSwappedOrIdChanged,
+                });
+                continue;
+            };
+
+            // Open with `FileRead` (includes `FILE_READ_DATA` / `FILE_LIST_DIRECTORY` so NTFS
+            // strictly enforces `ShareMode::ReadWrite`, blocking concurrent delete/rename). Fall
+            // back to `FileDeleteOnly` (which also enforces `ShareMode::ReadWrite`) for delete-only
+            // ACLs or write-locked handles without read sharing.
+            let item_h = match open_relative_existing(
                 &parent_h,
                 &cand.leaf_name,
-                OpenAccess::ReparseRead,
-                ShareMode::All,
+                OpenAccess::FileRead,
+                ShareMode::ReadWrite,
                 false,
-            )
-            .ok()
-            .and_then(|ih| {
-                let iid = query_file_identity(&ih).ok()?;
-                let tag = query_attribute_tag(&ih).ok()?;
+            ) {
+                Ok(h) => Some(h),
+                Err(e)
+                    if e.code() == ERROR_ACCESS_DENIED || e.code() == ERROR_SHARING_VIOLATION =>
+                {
+                    open_relative_existing(
+                        &parent_h,
+                        &cand.leaf_name,
+                        OpenAccess::FileDeleteOnly,
+                        ShareMode::ReadWrite,
+                        false,
+                    )
+                    .ok()
+                }
+                Err(_) => None,
+            };
+            let Some(item_h) = item_h else {
+                precheck_skipped += 1;
+                run.report.skipped.push(SkippedItem {
+                    path: cand.display_path.clone(),
+                    reason: SkipReason::ParentSwappedOrIdChanged,
+                });
+                continue;
+            };
+            let item_ok = (|| {
+                let iid = query_file_identity(&item_h).ok()?;
+                let tag = query_attribute_tag(&item_h).ok()?;
                 Some(
                     (iid.volume_serial, iid.file_id) == cand.expected_id.item_id
                         && tag.is_dir() == cand.expected_id.is_dir
                         && tag.reparse_kind().is_name_surrogate()
                             == cand.expected_id.is_name_surrogate,
                 )
-            })
+            })()
             .unwrap_or(false);
             if !item_ok {
                 precheck_skipped += 1;
@@ -1790,16 +2080,39 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 });
                 continue;
             }
+
             pinned_parents.push(parent_h);
-            shell_paths.push(cand.verified_plain.clone());
+            pinned_items.push(PinnedRecycleItem {
+                plain_path: verified_plain,
+                item_handle: item_h,
+                expected_item_id: cand.expected_id.item_id,
+                expected_is_dir: cand.expected_id.is_dir,
+                expected_is_surrogate: cand.expected_id.is_name_surrogate,
+            });
         }
+    } else if !recyclable.is_empty() && run.is_cancelled() {
+        unreached_due_to_cancel = recyclable.len();
     }
 
-    let shell_res = if shell_paths.is_empty() || run.is_cancelled() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if !pinned_items.is_empty()
+        && let Some(ref hook) = run.options.hooks.after_recycle_verify_before_shell_parse
+    {
+        hook(pinned_items[0].plain_path.as_slice_without_nul());
+    }
+
+    let submitted_count = pinned_items.len();
+    let shell_res = if pinned_items.is_empty() || run.is_cancelled() {
+        let was_cancelled = run.is_cancelled();
+        if was_cancelled {
+            run.mark_cancelled();
+        }
+        drop(pinned_items);
         ShellRecycleResult {
             events: Vec::new(),
             parse_failures: Vec::new(),
-            aborted: run.is_cancelled(),
+            identity_mismatches: Vec::new(),
+            aborted: was_cancelled,
             overall_hr: 0,
         }
     } else {
@@ -1817,7 +2130,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         if _com.is_some() {
             match recycle_bin_delete_items(
                 options.owner_hwnd_raw,
-                &shell_paths,
+                pinned_items,
                 Arc::clone(&run.cancel),
                 None,
             ) {
@@ -1831,15 +2144,18 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                     ShellRecycleResult {
                         events: Vec::new(),
                         parse_failures: Vec::new(),
+                        identity_mismatches: Vec::new(),
                         aborted: run.is_cancelled(),
                         overall_hr: e.code() as i32,
                     }
                 }
             }
         } else {
+            drop(pinned_items);
             ShellRecycleResult {
                 events: Vec::new(),
                 parse_failures: Vec::new(),
+                identity_mismatches: Vec::new(),
                 aborted: false,
                 overall_hr: -1,
             }
@@ -1847,15 +2163,25 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     };
     drop(pinned_parents);
 
-    let accounting = classify_recycle_results(
-        shell_paths.len(),
+    for mismatched in &shell_res.identity_mismatches {
+        run.report.skipped.push(SkippedItem {
+            path: String::from_utf16_lossy(mismatched),
+            reason: SkipReason::ParentSwappedOrIdChanged,
+        });
+    }
+
+    let mut accounting = classify_recycle_results(
+        submitted_count,
         precheck_skipped,
         precheck_perm_ok,
         precheck_perm_failed,
         &shell_res,
     );
+    accounting.not_reached = accounting
+        .not_reached
+        .saturating_add(unreached_due_to_cancel as u64);
     run.report.succeeded = accounting.recycled + accounting.deleted_permanently;
-    run.report.cancelled = accounting.aborted;
+    run.report.cancelled = accounting.aborted || run.is_cancelled();
     run.report.recycle = Some(accounting);
     run.emit_progress(&[], true);
     run.report
@@ -1968,7 +2294,16 @@ fn transfer_items<C: FileOpCallbacks>(
         }
         let src_full = src_parent.join_child(src_name);
         run.emit_progress(src_name, false);
-        let expected_id = options.expected_identities.get(idx).and_then(|v| *v);
+        let expected_id = match resolve_expected_identity(options, idx) {
+            Ok(id) => id,
+            Err(reason) => {
+                run.report.skipped.push(SkippedItem {
+                    path: src_full.to_lossy_utf8(),
+                    reason,
+                });
+                continue;
+            }
+        };
 
         let src_parent_cstr = match src_parent.extended_cstr() {
             Ok(c) => c,
@@ -1996,6 +2331,10 @@ fn transfer_items<C: FileOpCallbacks>(
                 continue;
             }
         };
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            break;
+        }
 
         // Verify the source parent handle matches the confirmed identity before acting.
         if let Some(exp) = expected_id {
@@ -2081,6 +2420,10 @@ fn move_item_same_volume<C: FileOpCallbacks>(
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref hook) = run.options.hooks.before_child_open {
         hook(&src_full.display_utf16());
+    }
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return;
     }
 
     // Open with `DirHoldDelete` + `ShareMode::ReadWrite` (NO `FILE_SHARE_DELETE`) so if this item
@@ -2291,9 +2634,18 @@ fn move_item_same_volume<C: FileOpCallbacks>(
         drop(existing_h);
     }
 
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return;
+    }
+
     if renaming {
         let is_dir = src_tag.is_dir() && !src_tag.reparse_kind().is_name_surrogate();
         for n in 2..=10_000u32 {
+            if run.is_cancelled() {
+                run.report.cancelled = true;
+                return;
+            }
             target_name = numbered_rename_candidate(src_name, is_dir, n);
             match rename_by_handle_relative(&src_h, dst_parent_h, &target_name, false, false) {
                 Ok(()) => {
@@ -2322,6 +2674,10 @@ fn move_item_same_volume<C: FileOpCallbacks>(
         return;
     }
 
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return;
+    }
     match rename_by_handle_relative(&src_h, dst_parent_h, &target_name, replace, ignore_readonly) {
         Ok(()) => {
             run.items_done += 1;
@@ -2350,6 +2706,10 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
     if src_tag.is_readonly() {
         match run.ask_readonly(&src_full.display_utf16(), true) {
             Some(true) => {
+                if run.is_cancelled() {
+                    run.report.cancelled = true;
+                    return;
+                }
                 if let Err(e) = clear_readonly_on_handle(src_dir_h, src_tag.attrs) {
                     run.report.failed.push(FailedItem {
                         path: src_full.to_lossy_utf8(),
@@ -2391,9 +2751,14 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
     let mut src_dir_streams: Vec<(Vec<u16>, WinHandle)> = Vec::new();
     let mut dst_dir_streams: Vec<WinHandle> = Vec::new();
     let mut written_dir_streams: Vec<StreamManifestEntry> = Vec::new();
+    let mut stream_collision = false;
     for st in &raw_streams {
         if is_default_data_stream(&st.name) {
             continue;
+        }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return;
         }
         let Ok(sh) = open_relative_stream_existing(
             src_dir_h,
@@ -2415,31 +2780,10 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
         ) {
             Ok(h) => h,
             Err(e) if e.code() == ERROR_ALREADY_EXISTS || e.code() == ERROR_FILE_EXISTS => {
-                let h = match open_relative_stream_existing(
-                    dst_dir_h,
-                    &st.name,
-                    OpenAccess::StreamWrite,
-                    ShareMode::ReadDelete,
-                ) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        run.report.failed.push(FailedItem {
-                            path: dst_sub_path.to_lossy_utf8(),
-                            op: "open_dir_stream",
-                            code: e.code(),
-                        });
-                        return;
-                    }
-                };
-                if let Err(e) = set_end_of_file(&h, 0) {
-                    run.report.failed.push(FailedItem {
-                        path: dst_sub_path.to_lossy_utf8(),
-                        op: "truncate_dir_stream",
-                        code: e.code(),
-                    });
-                    return;
-                }
-                h
+                // Never truncate an existing destination directory stream: keep both destination
+                // and source streams untouched and report the collision as a partial move.
+                stream_collision = true;
+                continue;
             }
             Err(_) => {
                 run.report.partial_moves.push(PartialMoveItem {
@@ -2475,7 +2819,7 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
             return;
         }
         match verify_streams_equal(&sh, &dh, n, false, &run.cancel) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(CopyStreamErr::Cancelled) => {
                 run.report.cancelled = true;
                 return;
@@ -2520,33 +2864,81 @@ fn merge_dir_same_volume<C: FileOpCallbacks>(
             run,
         );
     }
-    // Confirm streams unchanged and directory empty before removing source folder.
+    if stream_collision {
+        run.report.partial_moves.push(PartialMoveItem {
+            src: src_full.to_lossy_utf8(),
+            dst: dst_sub_path.to_lossy_utf8(),
+            reason: PartialMoveReason::StreamCollision,
+        });
+        drop(src_dir_streams);
+        drop(dst_dir_streams);
+        return;
+    }
+    // Confirm streams unchanged and directory empty before marking delete-pending, then re-verify
+    // through the delete-pending handle so no late folder stream can be lost.
     if !run.is_cancelled() {
-        let streams_ok = if vol_streams == VolumeStreamSupport::Supported {
-            enumerate_streams_with_hook(src_dir_h, src_full, run)
-                .ok()
-                .is_some_and(|list| {
-                    let mut cur: Vec<StreamManifestEntry> = list
-                        .into_iter()
-                        .filter(|s| !is_default_data_stream(&s.name))
-                        .map(|s| StreamManifestEntry::new(&s.name, s.size))
-                        .collect();
-                    cur.sort();
-                    cur == written_dir_streams
-                })
-        } else {
-            true
+        let check_dir_streams = |run: &mut OpRun<'_, C>| -> bool {
+            if vol_streams == VolumeStreamSupport::Supported {
+                enumerate_streams_with_hook(src_dir_h, src_full, run)
+                    .ok()
+                    .is_some_and(|list| {
+                        let mut cur: Vec<StreamManifestEntry> = list
+                            .into_iter()
+                            .filter(|s| !is_default_data_stream(&s.name))
+                            .map(|s| StreamManifestEntry::new(&s.name, s.size))
+                            .collect();
+                        cur.sort();
+                        cur == written_dir_streams
+                    })
+            } else {
+                true
+            }
         };
-        if !streams_ok {
+        if !check_dir_streams(run) {
             run.report.partial_moves.push(PartialMoveItem {
                 src: src_full.to_lossy_utf8(),
                 dst: dst_sub_path.to_lossy_utf8(),
                 reason: PartialMoveReason::StreamSetChanged,
             });
+            drop(src_dir_streams);
+            drop(dst_dir_streams);
             return;
         }
-        if list_dir_children_with_ids(src_dir_h, &run.cancel).is_ok_and(|rem| rem.is_empty()) {
-            let _ = delete_by_handle_posix(src_dir_h);
+        if !list_dir_children_with_ids(src_dir_h, &run.cancel).is_ok_and(|rem| rem.is_empty()) {
+            drop(src_dir_streams);
+            drop(dst_dir_streams);
+            return;
+        }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            drop(src_dir_streams);
+            drop(dst_dir_streams);
+            return;
+        }
+        if set_delete_pending_classic(src_dir_h, true).is_ok() {
+            let still_ok = !run.is_cancelled() && check_dir_streams(run);
+            if still_ok {
+                let _ = delete_by_handle_posix(src_dir_h);
+            } else if let Err(ce) = set_delete_pending_classic(src_dir_h, false) {
+                run.report.failed.push(FailedItem {
+                    path: src_full.to_lossy_utf8(),
+                    op: "clear_delete_pending",
+                    code: ce.code(),
+                });
+                run.report.partial_moves.push(PartialMoveItem {
+                    src: src_full.to_lossy_utf8(),
+                    dst: dst_sub_path.to_lossy_utf8(),
+                    reason: PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
+                });
+            } else if run.is_cancelled() {
+                run.report.cancelled = true;
+            } else {
+                run.report.partial_moves.push(PartialMoveItem {
+                    src: src_full.to_lossy_utf8(),
+                    dst: dst_sub_path.to_lossy_utf8(),
+                    reason: PartialMoveReason::StreamSetChanged,
+                });
+            }
         }
     }
     drop(src_dir_streams);
@@ -2577,6 +2969,10 @@ fn transfer_entry_relative<C: FileOpCallbacks>(
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref hook) = run.options.hooks.before_child_open {
         hook(&src_full.display_utf16());
+    }
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
     }
 
     // First probe attributes/reparse tag/ID with `FILE_OPEN_REPARSE_POINT` (never follow links!).
@@ -2936,7 +3332,9 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
 
     let mut dst_dir_stream_handles: Vec<(Vec<u16>, WinHandle)> = Vec::new();
     let mut written_dir_entries: Vec<StreamManifestEntry> = Vec::new();
+    let mut written_dir_hashes: Vec<VerifiedStreamHash> = Vec::new();
     let mut dir_streams_all_copied = true;
+    let mut dir_stream_collision = false;
     for (st_name, st_src_h) in &named_dir_src_streams {
         if run.is_cancelled() {
             run.report.cancelled = true;
@@ -2953,33 +3351,17 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                 if !created_new_dir
                     && (e.code() == ERROR_ALREADY_EXISTS || e.code() == ERROR_FILE_EXISTS) =>
             {
-                // Merging into an existing folder that already has this stream: replace via open+truncate.
-                match open_relative_stream_existing(
-                    &dst_dir_h,
-                    st_name,
-                    OpenAccess::StreamWrite,
-                    ShareMode::ReadDelete,
-                ) {
-                    Ok(h) => {
-                        if let Err(te) = set_end_of_file(&h, 0) {
-                            run.report.failed.push(FailedItem {
-                                path: dst_sub_path.to_lossy_utf8(),
-                                op: "truncate_dir_stream",
-                                code: te.code(),
-                            });
-                            return false;
-                        }
-                        h
-                    }
-                    Err(oe) => {
-                        run.report.failed.push(FailedItem {
-                            path: dst_sub_path.to_lossy_utf8(),
-                            op: "open_dest_dir_stream",
-                            code: oe.code(),
-                        });
-                        return false;
-                    }
+                // Never truncate an existing destination directory stream: leave it untouched and
+                // report the collision (partial move on move, skipped on copy).
+                dir_stream_collision = true;
+                dir_streams_all_copied = false;
+                if !is_move {
+                    run.report.skipped.push(SkippedItem {
+                        path: dst_sub_path.to_lossy_utf8(),
+                        reason: SkipReason::ReplaceNotSupported,
+                    });
                 }
+                continue;
             }
             Err(e) => {
                 if is_move
@@ -3010,19 +3392,23 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                     });
                     return false;
                 }
-                if is_move
-                    && let Err(err) =
-                        verify_streams_equal(st_src_h, &st_dst_h, n, false, &run.cancel)
-                {
-                    match err {
-                        CopyStreamErr::Cancelled => run.report.cancelled = true,
-                        CopyStreamErr::Io(code) => run.report.failed.push(FailedItem {
-                            path: src_full.to_lossy_utf8(),
-                            op: "verify_dir_stream",
-                            code,
-                        }),
+                if is_move {
+                    match verify_streams_equal(st_src_h, &st_dst_h, n, false, &run.cancel) {
+                        Ok(hash) => {
+                            written_dir_hashes.push(VerifiedStreamHash::new(st_name, n, hash));
+                        }
+                        Err(err) => {
+                            match err {
+                                CopyStreamErr::Cancelled => run.report.cancelled = true,
+                                CopyStreamErr::Io(code) => run.report.failed.push(FailedItem {
+                                    path: src_full.to_lossy_utf8(),
+                                    op: "verify_dir_stream",
+                                    code,
+                                }),
+                            }
+                            return false;
+                        }
                     }
-                    return false;
                 }
                 written_dir_entries.push(StreamManifestEntry::new(st_name, n));
                 dst_dir_stream_handles.push((st_name.clone(), st_dst_h));
@@ -3039,6 +3425,7 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
         }
     }
     written_dir_entries.sort();
+    written_dir_hashes.sort();
 
     let children = match list_dir_children_with_ids(&src_dir_h, &run.cancel) {
         Ok(c) => c,
@@ -3089,20 +3476,30 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
             |run: &mut OpRun<'_, C>, dst_streams: &mut Vec<(Vec<u16>, WinHandle)>| {
                 dst_streams.clear();
                 if created_new_dir && let (Some(pid), Some(did)) = (dst_parent_id, dst_dir_id) {
-                    let basic = query_basic_info(&dst_dir_h).unwrap_or_default();
-                    let expected_streams = if query_volume_stream_support(&dst_dir_h)
-                        == VolumeStreamSupport::Supported
-                    {
-                        enumerate_streams(&dst_dir_h).ok().map(|list| {
-                            let mut v: Vec<StreamManifestEntry> = list
+                    let Ok(basic) = query_basic_info(&dst_dir_h) else {
+                        return;
+                    };
+                    let expected_streams = match query_volume_stream_support(&dst_dir_h) {
+                        VolumeStreamSupport::Unsupported => ExpectedStreams::UnsupportedVolume,
+                        VolumeStreamSupport::Supported => {
+                            // Verify current destination directory stream set matches our verified
+                            // hashes; if stream enumeration fails, emit NO cleanup record so the
+                            // folder is left safely in place.
+                            let Ok(list) = enumerate_streams(&dst_dir_h) else {
+                                return;
+                            };
+                            let mut cur: Vec<StreamManifestEntry> = list
                                 .into_iter()
+                                .filter(|s| !is_default_data_stream(&s.name))
                                 .map(|s| StreamManifestEntry::new(&s.name, s.size))
                                 .collect();
-                            v.sort();
-                            v
-                        })
-                    } else {
-                        None
+                            cur.sort();
+                            if cur != written_dir_entries {
+                                return;
+                            }
+                            ExpectedStreams::Verified(written_dir_hashes.clone())
+                        }
+                        VolumeStreamSupport::Unknown => return,
                     };
                     run.report.unmoved_created_copies.push(CreatedDestRecord {
                         parent: dst_parent_path.clone(),
@@ -3113,6 +3510,7 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         expected_size: 0,
                         expected_change_time: basic.change_time,
                         expected_last_write_time: basic.last_write_time,
+                        expected_main_sha256: None,
                         expected_streams,
                         expected_was_readonly: (basic.attrs & FILE_ATTRIBUTE_READONLY) != 0,
                     });
@@ -3120,6 +3518,9 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
             };
 
         if !all_ok || run.is_cancelled() {
+            if run.is_cancelled() {
+                run.report.cancelled = true;
+            }
             record_created_dir(run, &mut dst_dir_stream_handles);
             return false;
         }
@@ -3128,47 +3529,62 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
         if let Some(ref hook) = run.options.hooks.before_dir_move_delete {
             hook(&src_full.display_utf16());
         }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            record_created_dir(run, &mut dst_dir_stream_handles);
+            return false;
+        }
 
         if !dir_streams_all_copied {
             run.report.partial_moves.push(PartialMoveItem {
                 src: src_full.to_lossy_utf8(),
                 dst: dst_sub_path.to_lossy_utf8(),
-                reason: PartialMoveReason::StreamSetChanged,
+                reason: if dir_stream_collision {
+                    PartialMoveReason::StreamCollision
+                } else {
+                    PartialMoveReason::StreamSetChanged
+                },
             });
             record_created_dir(run, &mut dst_dir_stream_handles);
             return false;
         }
 
-        // Step 5: Remove source folder bottom-up ONLY once it is empty AND its named stream set
-        // still matches the exact verified streams written to the destination folder (§3).
-        if src_dir_vol_streams == VolumeStreamSupport::Supported {
-            match enumerate_streams_with_hook(&src_dir_h, src_full, run) {
-                Ok(final_list) => {
-                    let mut final_named: Vec<StreamManifestEntry> = final_list
-                        .into_iter()
-                        .filter(|s| !is_default_data_stream(&s.name))
-                        .map(|s| StreamManifestEntry::new(&s.name, s.size))
-                        .collect();
-                    final_named.sort();
-                    if final_named != written_dir_entries {
-                        run.report.partial_moves.push(PartialMoveItem {
-                            src: src_full.to_lossy_utf8(),
-                            dst: dst_sub_path.to_lossy_utf8(),
-                            reason: PartialMoveReason::StreamSetChanged,
-                        });
-                        record_created_dir(run, &mut dst_dir_stream_handles);
-                        return false;
-                    }
-                }
-                Err(_) => {
-                    run.report.partial_moves.push(PartialMoveItem {
-                        src: src_full.to_lossy_utf8(),
-                        dst: dst_sub_path.to_lossy_utf8(),
-                        reason: PartialMoveReason::StreamListUnavailable,
-                    });
-                    record_created_dir(run, &mut dst_dir_stream_handles);
-                    return false;
-                }
+        let verify_src_dir_streams = |run: &mut OpRun<'_, C>| -> Result<bool, ()> {
+            if src_dir_vol_streams != VolumeStreamSupport::Supported {
+                return Ok(true);
+            }
+            let Ok(list) = enumerate_streams_with_hook(&src_dir_h, src_full, run) else {
+                return Err(());
+            };
+            let mut cur: Vec<StreamManifestEntry> = list
+                .into_iter()
+                .filter(|s| !is_default_data_stream(&s.name))
+                .map(|s| StreamManifestEntry::new(&s.name, s.size))
+                .collect();
+            cur.sort();
+            Ok(cur == written_dir_entries)
+        };
+
+        // Step 5 pre-check before marking delete-pending.
+        match verify_src_dir_streams(run) {
+            Ok(true) => {}
+            Ok(false) => {
+                run.report.partial_moves.push(PartialMoveItem {
+                    src: src_full.to_lossy_utf8(),
+                    dst: dst_sub_path.to_lossy_utf8(),
+                    reason: PartialMoveReason::StreamSetChanged,
+                });
+                record_created_dir(run, &mut dst_dir_stream_handles);
+                return false;
+            }
+            Err(()) => {
+                run.report.partial_moves.push(PartialMoveItem {
+                    src: src_full.to_lossy_utf8(),
+                    dst: dst_sub_path.to_lossy_utf8(),
+                    reason: PartialMoveReason::StreamListUnavailable,
+                });
+                record_created_dir(run, &mut dst_dir_stream_handles);
+                return false;
             }
         }
 
@@ -3177,6 +3593,11 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                 if src_tag.is_readonly() {
                     match run.ask_readonly(&src_full.display_utf16(), true) {
                         Some(true) => {
+                            if run.is_cancelled() {
+                                run.report.cancelled = true;
+                                record_created_dir(run, &mut dst_dir_stream_handles);
+                                return false;
+                            }
                             if let Err(e) = clear_readonly_on_handle(&src_dir_h, src_tag.attrs) {
                                 run.report.partial_moves.push(PartialMoveItem {
                                     src: src_full.to_lossy_utf8(),
@@ -3200,26 +3621,14 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         }
                     }
                     // Re-check folder streams and children after user approval dialog.
-                    if src_dir_vol_streams == VolumeStreamSupport::Supported {
-                        let ok_streams = enumerate_streams_with_hook(&src_dir_h, src_full, run)
-                            .ok()
-                            .is_some_and(|list| {
-                                let mut cur: Vec<StreamManifestEntry> = list
-                                    .into_iter()
-                                    .filter(|s| !is_default_data_stream(&s.name))
-                                    .map(|s| StreamManifestEntry::new(&s.name, s.size))
-                                    .collect();
-                                cur.sort();
-                                cur == written_dir_entries
-                            });
-                        if !ok_streams {
-                            run.report.partial_moves.push(PartialMoveItem {
-                                src: src_full.to_lossy_utf8(),
-                                dst: dst_sub_path.to_lossy_utf8(),
-                                reason: PartialMoveReason::StreamSetChanged,
-                            });
-                            return false;
-                        }
+                    if verify_src_dir_streams(run) != Ok(true) {
+                        run.report.partial_moves.push(PartialMoveItem {
+                            src: src_full.to_lossy_utf8(),
+                            dst: dst_sub_path.to_lossy_utf8(),
+                            reason: PartialMoveReason::StreamSetChanged,
+                        });
+                        record_created_dir(run, &mut dst_dir_stream_handles);
+                        return false;
                     }
                     if !list_dir_children_with_ids(&src_dir_h, &run.cancel)
                         .is_ok_and(|r| r.is_empty())
@@ -3231,6 +3640,57 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         });
                         return false;
                     }
+                }
+                if run.is_cancelled() {
+                    run.report.cancelled = true;
+                    record_created_dir(run, &mut dst_dir_stream_handles);
+                    return false;
+                }
+                // Mark source folder delete-pending first (blocking new children and new folder
+                // streams), then re-verify streams through the held handle before committing.
+                if let Err(e) = set_delete_pending_classic(&src_dir_h, true) {
+                    let reason = if e.code() == ERROR_DIR_NOT_EMPTY {
+                        PartialMoveReason::NonEmptySourceDir
+                    } else {
+                        PartialMoveReason::SourceDeleteFailed(e.code())
+                    };
+                    run.report.partial_moves.push(PartialMoveItem {
+                        src: src_full.to_lossy_utf8(),
+                        dst: dst_sub_path.to_lossy_utf8(),
+                        reason,
+                    });
+                    return false;
+                }
+                let post_mark_streams = verify_src_dir_streams(run);
+                if run.is_cancelled() || post_mark_streams != Ok(true) {
+                    if let Err(ce) = set_delete_pending_classic(&src_dir_h, false) {
+                        run.report.failed.push(FailedItem {
+                            path: src_full.to_lossy_utf8(),
+                            op: "clear_delete_pending",
+                            code: ce.code(),
+                        });
+                        run.report.partial_moves.push(PartialMoveItem {
+                            src: src_full.to_lossy_utf8(),
+                            dst: dst_sub_path.to_lossy_utf8(),
+                            reason: PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
+                        });
+                    } else if run.is_cancelled() {
+                        run.report.cancelled = true;
+                        record_created_dir(run, &mut dst_dir_stream_handles);
+                    } else {
+                        let reason = if post_mark_streams.is_err() {
+                            PartialMoveReason::StreamListUnavailable
+                        } else {
+                            PartialMoveReason::StreamSetChanged
+                        };
+                        run.report.partial_moves.push(PartialMoveItem {
+                            src: src_full.to_lossy_utf8(),
+                            dst: dst_sub_path.to_lossy_utf8(),
+                            reason,
+                        });
+                        record_created_dir(run, &mut dst_dir_stream_handles);
+                    }
+                    return false;
                 }
                 // Keep `named_dir_src_streams` and `dst_dir_stream_handles` open until source dir
                 // is marked for POSIX delete!
@@ -3244,6 +3704,7 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
                         true
                     }
                     Err(e) => {
+                        let _ = set_delete_pending_classic(&src_dir_h, false);
                         let reason = if e.code() == ERROR_DIR_NOT_EMPTY {
                             PartialMoveReason::NonEmptySourceDir
                         } else {
@@ -3279,9 +3740,11 @@ fn transfer_directory_tree<C: FileOpCallbacks>(
     } else {
         drop(named_dir_src_streams);
         drop(dst_dir_stream_handles);
-        run.items_done += 1;
-        run.report.succeeded += 1;
-        all_ok
+        if !dir_stream_collision {
+            run.items_done += 1;
+            run.report.succeeded += 1;
+        }
+        all_ok && !dir_stream_collision
     }
 }
 
@@ -3320,13 +3783,19 @@ fn transfer_junction<C: FileOpCallbacks>(
         Some(v) => v,
         None => return false,
     };
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
 
-    // Create junction exclusively relative to verified destination parent handle!
+    // Create junction exclusively relative to verified destination parent handle with
+    // `ShareMode::ReadOnly` so the destination stays pinned against writes/deletes/renames across
+    // any read-only approval dialog and source deletion!
     let dst_junc_h = match create_relative_dir_exclusive(
         dst_parent_h,
         &target_name,
         OpenAccess::ReparseWriteDelete,
-        ShareMode::ReadWrite,
+        ShareMode::ReadOnly,
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -3348,14 +3817,31 @@ fn transfer_junction<C: FileOpCallbacks>(
         });
         return false;
     }
+    let dst_junc_id = query_file_identity(&dst_junc_h).ok();
+    let dst_junc_basic = query_basic_info(&dst_junc_h).ok();
 
     if is_move {
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return false;
+        }
         if src_tag.is_readonly() {
             match run.ask_readonly(&src_full.display_utf16(), true) {
                 Some(true) => {
-                    let _ = clear_readonly_on_handle(src_h, src_tag.attrs);
+                    if run.is_cancelled() {
+                        run.report.cancelled = true;
+                        return false;
+                    }
+                    if let Err(e) = clear_readonly_on_handle(src_h, src_tag.attrs) {
+                        run.report.partial_moves.push(PartialMoveItem {
+                            src: src_full.to_lossy_utf8(),
+                            dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
+                            reason: PartialMoveReason::SourceDeleteFailed(e.code()),
+                        });
+                        return false;
+                    }
                 }
-                _ => {
+                Some(false) => {
                     run.report.partial_moves.push(PartialMoveItem {
                         src: src_full.to_lossy_utf8(),
                         dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
@@ -3363,7 +3849,31 @@ fn transfer_junction<C: FileOpCallbacks>(
                     });
                     return false;
                 }
+                None => return false,
             }
+        }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return false;
+        }
+        // Re-verify pinned destination junction handle stayed unchanged before deleting source.
+        let dst_ok = dst_junc_id.is_some_and(|exp_id| {
+            query_file_identity(&dst_junc_h).ok().is_some_and(|cur| {
+                cur.volume_serial == exp_id.volume_serial && cur.file_id == exp_id.file_id
+            })
+        }) && dst_junc_basic.is_some_and(|exp_b| {
+            query_basic_info(&dst_junc_h).ok().is_some_and(|cur_b| {
+                exp_b.change_time == 0 || cur_b.change_time == exp_b.change_time
+            })
+        }) && get_reparse_point_raw(&dst_junc_h).ok().as_deref()
+            == Some(reparse_buf.as_slice());
+        if !dst_ok {
+            run.report.partial_moves.push(PartialMoveItem {
+                src: src_full.to_lossy_utf8(),
+                dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
+                reason: PartialMoveReason::DestinationChanged,
+            });
+            return false;
         }
         if let Err(e) = delete_by_handle_posix(src_h) {
             run.report.partial_moves.push(PartialMoveItem {
@@ -3374,6 +3884,7 @@ fn transfer_junction<C: FileOpCallbacks>(
             return false;
         }
     }
+    drop(dst_junc_h);
 
     run.items_done += 1;
     run.report.succeeded += 1;
@@ -3402,17 +3913,14 @@ fn transfer_symlink<C: FileOpCallbacks>(
             return false;
         }
     };
-    let parsed = match parse_symlink_reparse_data(&reparse_buf) {
-        Ok(p) => p,
-        Err(e) => {
-            run.report.failed.push(FailedItem {
-                path: src_full.to_lossy_utf8(),
-                op: "parse_symlink",
-                code: e.code(),
-            });
-            return false;
-        }
-    };
+    if let Err(e) = parse_symlink_reparse_data(&reparse_buf) {
+        run.report.failed.push(FailedItem {
+            path: src_full.to_lossy_utf8(),
+            op: "parse_symlink",
+            code: e.code(),
+        });
+        return false;
+    }
 
     let (target_name, replace, ignore_ro) = match resolve_dest_conflict(
         src_h,
@@ -3426,9 +3934,15 @@ fn transfer_symlink<C: FileOpCallbacks>(
         Some(v) => v,
         None => return false,
     };
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
 
-    // Create the temporary symlink strictly through an exclusive handle first
-    // (`FILE_CREATE` + `FSCTL_SET_REPARSE_POINT`), NEVER closing and reopening by name!
+    // Create the temporary symlink strictly through an exclusive handle (`FILE_CREATE` +
+    // `FSCTL_SET_REPARSE_POINT`). If `SeCreateSymbolicLinkPrivilege` is unavailable
+    // (`ERROR_PRIVILEGE_NOT_HELD`), skip cleanly rather than taking ownership of an unverified
+    // link reopened by name from `CreateSymbolicLinkW`.
     let tmp_name = run.next_temp_name();
     let exclusive_tmp = if src_tag.is_dir() {
         create_relative_dir_exclusive(
@@ -3450,88 +3964,28 @@ fn transfer_symlink<C: FileOpCallbacks>(
     let mut tmp_guard = match exclusive_tmp {
         Ok(h) => {
             let guard = TempDestFile::new(h);
-            match set_reparse_point_raw(guard.handle(), &reparse_buf) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let set_res = if let Some(ref hook) = run.options.hooks.inject_symlink_privilege_denied
+                && let Some(code) = hook(&src_full.display_utf16())
+            {
+                Err(WinError(code))
+            } else {
+                set_reparse_point_raw(guard.handle(), &reparse_buf)
+            };
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let set_res = set_reparse_point_raw(guard.handle(), &reparse_buf);
+
+            match set_res {
                 Ok(()) => guard,
                 Err(e) if e.code() == ERROR_PRIVILEGE_NOT_HELD => {
-                    // Fallback for Developer Mode where `CreateSymbolicLinkW` adds the
-                    // unprivileged-create path: delete our empty exclusive handle first, create
-                    // via `CreateSymbolicLinkW`, then STRICTLY VERIFY the reopened handle's tag,
-                    // directory flag, and parsed target BEFORE handing it to `TempDestFile` or
-                    // renaming it!
+                    // `guard` deletes our own exclusive empty temp file on drop; never fall back
+                    // to owning a path-reopened symlink without a creation-time File ID.
                     drop(guard);
-                    let Ok(parent_final) = final_path_of(dst_parent_h) else {
-                        run.report.failed.push(FailedItem {
-                            path: dst_parent_path.to_lossy_utf8(),
-                            op: "create_symlink",
-                            code: ERROR_INVALID_PARAMETER,
-                        });
-                        return false;
-                    };
-                    let fallback_name = run.next_temp_name();
-                    let mut tmp_full_vec = parent_final;
-                    if tmp_full_vec.last() != Some(&(b'\\' as u16)) {
-                        tmp_full_vec.push(b'\\' as u16);
-                    }
-                    tmp_full_vec.extend_from_slice(&fallback_name);
-                    let (Ok(tmp_cstr), Ok(target_cstr)) = (
-                        WideCString::from_utf16(&tmp_full_vec),
-                        WideCString::from_utf16(&parsed.target),
-                    ) else {
-                        run.report.failed.push(FailedItem {
-                            path: src_full.to_lossy_utf8(),
-                            op: "create_symlink",
-                            code: ERROR_INVALID_PARAMETER,
-                        });
-                        return false;
-                    };
-                    if let Err(ce) = create_symlink(&tmp_cstr, &target_cstr, src_tag.is_dir()) {
-                        if ce.code() == ERROR_PRIVILEGE_NOT_HELD {
-                            run.report.skipped.push(SkippedItem {
-                                path: src_full.to_lossy_utf8(),
-                                reason: SkipReason::SymlinkPrivilegeDenied,
-                            });
-                        } else {
-                            run.report.failed.push(FailedItem {
-                                path: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
-                                op: "create_symlink",
-                                code: ce.code(),
-                            });
-                        }
-                        return false;
-                    }
-                    let reopened = match open_relative_existing(
-                        dst_parent_h,
-                        &fallback_name,
-                        OpenAccess::FileDeleteOnly,
-                        ShareMode::ReadOnly,
-                        false,
-                    ) {
-                        Ok(rh) => rh,
-                        Err(oe) => {
-                            run.report.failed.push(FailedItem {
-                                path: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
-                                op: "open_temp_symlink",
-                                code: oe.code(),
-                            });
-                            return false;
-                        }
-                    };
-                    // Verify tag + kind + exact target BEFORE allowing TempDestFile delete or rename!
-                    let verified_ok = query_attribute_tag(&reopened).ok().is_some_and(|t| {
-                        t.reparse_kind() == ReparseKind::Symlink && t.is_dir() == src_tag.is_dir()
-                    }) && get_reparse_point_raw(&reopened)
-                        .ok()
-                        .and_then(|b| parse_symlink_reparse_data(&b).ok())
-                        .is_some_and(|p| p == parsed);
-                    if !verified_ok {
-                        // Do NOT delete or rename an unverified object!
-                        run.report.skipped.push(SkippedItem {
-                            path: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
-                            reason: SkipReason::ParentSwappedOrIdChanged,
-                        });
-                        return false;
-                    }
-                    TempDestFile::new(reopened)
+                    run.report.skipped.push(SkippedItem {
+                        path: src_full.to_lossy_utf8(),
+                        reason: SkipReason::SymlinkPrivilegeDenied,
+                    });
+                    return false;
                 }
                 Err(e) => {
                     run.report.failed.push(FailedItem {
@@ -3552,6 +4006,10 @@ fn transfer_symlink<C: FileOpCallbacks>(
             return false;
         }
     };
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        return false;
+    }
     if let Err(e) = rename_by_handle_relative(
         tmp_guard.handle(),
         dst_parent_h,
@@ -3566,16 +4024,34 @@ fn transfer_symlink<C: FileOpCallbacks>(
         });
         return false;
     }
+    // Keep `tmp_guard` OPEN (`ShareMode::ReadOnly`) across any read-only source approval dialog
+    // and source deletion so the committed destination link cannot be modified or replaced!
     tmp_guard.mark_committed();
-    drop(tmp_guard);
+    let dst_sym_id = query_file_identity(tmp_guard.handle()).ok();
+    let dst_sym_basic = query_basic_info(tmp_guard.handle()).ok();
 
     if is_move {
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return false;
+        }
         if src_tag.is_readonly() {
             match run.ask_readonly(&src_full.display_utf16(), true) {
                 Some(true) => {
-                    let _ = clear_readonly_on_handle(src_h, src_tag.attrs);
+                    if run.is_cancelled() {
+                        run.report.cancelled = true;
+                        return false;
+                    }
+                    if let Err(e) = clear_readonly_on_handle(src_h, src_tag.attrs) {
+                        run.report.partial_moves.push(PartialMoveItem {
+                            src: src_full.to_lossy_utf8(),
+                            dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
+                            reason: PartialMoveReason::SourceDeleteFailed(e.code()),
+                        });
+                        return false;
+                    }
                 }
-                _ => {
+                Some(false) => {
                     run.report.partial_moves.push(PartialMoveItem {
                         src: src_full.to_lossy_utf8(),
                         dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
@@ -3583,7 +4059,40 @@ fn transfer_symlink<C: FileOpCallbacks>(
                     });
                     return false;
                 }
+                None => return false,
             }
+        }
+        if run.is_cancelled() {
+            run.report.cancelled = true;
+            return false;
+        }
+        // Re-verify the pinned destination symlink handle stayed unchanged before deleting source.
+        let dst_ok = dst_sym_id.is_some_and(|exp_id| {
+            query_file_identity(tmp_guard.handle())
+                .ok()
+                .is_some_and(|cur| {
+                    cur.volume_serial == exp_id.volume_serial && cur.file_id == exp_id.file_id
+                })
+        }) && dst_sym_basic.is_some_and(|exp_b| {
+            query_basic_info(tmp_guard.handle())
+                .ok()
+                .is_some_and(|cur_b| {
+                    exp_b.change_time == 0 || cur_b.change_time == exp_b.change_time
+                })
+        }) && query_attribute_tag(tmp_guard.handle())
+            .ok()
+            .is_some_and(|t| {
+                t.reparse_kind() == ReparseKind::Symlink && t.is_dir() == src_tag.is_dir()
+            })
+            && get_reparse_point_raw(tmp_guard.handle()).ok().as_deref()
+                == Some(reparse_buf.as_slice());
+        if !dst_ok {
+            run.report.partial_moves.push(PartialMoveItem {
+                src: src_full.to_lossy_utf8(),
+                dst: dst_parent_path.join_child(&target_name).to_lossy_utf8(),
+                reason: PartialMoveReason::DestinationChanged,
+            });
+            return false;
         }
         if let Err(e) = delete_by_handle_posix(src_h) {
             run.report.partial_moves.push(PartialMoveItem {
@@ -3594,6 +4103,7 @@ fn transfer_symlink<C: FileOpCallbacks>(
             return false;
         }
     }
+    drop(tmp_guard);
 
     run.items_done += 1;
     run.report.succeeded += 1;
@@ -4022,9 +4532,10 @@ fn transfer_regular_file<C: FileOpCallbacks>(
     let written_manifest = WrittenStreamManifest::new(copied_main, written_entries);
 
     // Step 3 (cross-volume move): verify size of every stream, re-read through destination handles,
-    // and compare byte-for-byte with our locked source handles BEFORE moving temp file into place.
-    if is_move {
-        if let Err(err) = verify_written_temp_file(
+    // and compare byte-for-byte with our locked source handles BEFORE moving temp file into place,
+    // capturing SHA-256 hashes of every verified stream at zero extra disk I/O.
+    let verified_hashes = if is_move {
+        match verify_written_temp_file(
             &src_h,
             &named_src_streams,
             temp_guard.handle(),
@@ -4033,25 +4544,32 @@ fn transfer_regular_file<C: FileOpCallbacks>(
             use_unbuffered,
             &run.cancel,
         ) {
-            match err {
-                CopyStreamErr::Cancelled => {
-                    run.report.cancelled = true;
+            Ok(hashes) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if let Some(ref hook) = run.options.hooks.after_verify_before_rename {
+                    hook(&src_full.display_utf16());
                 }
-                CopyStreamErr::Io(code) => {
-                    run.report.failed.push(FailedItem {
-                        path: src_full.to_lossy_utf8(),
-                        op: "verify_dest",
-                        code,
-                    });
-                }
+                Some(hashes)
             }
-            return false;
+            Err(err) => {
+                match err {
+                    CopyStreamErr::Cancelled => {
+                        run.report.cancelled = true;
+                    }
+                    CopyStreamErr::Io(code) => {
+                        run.report.failed.push(FailedItem {
+                            path: src_full.to_lossy_utf8(),
+                            op: "verify_dest",
+                            code,
+                        });
+                    }
+                }
+                return false;
+            }
         }
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ref hook) = run.options.hooks.after_verify_before_rename {
-            hook(&src_full.display_utf16());
-        }
-    }
+    } else {
+        None
+    };
 
     // Copy timestamps and safe attributes onto the temp file before renaming it into place.
     let mut dst_attrs = src_basic.attrs & COPYABLE_FILE_ATTRS;
@@ -4196,10 +4714,37 @@ fn transfer_regular_file<C: FileOpCallbacks>(
             }
             let pid = dst_parent_id?;
             let iid = dst_item_id?;
+            let (main_sha256, named_hashes) = verified_hashes.as_ref()?;
             let basic = query_basic_info(temp_guard.handle())
                 .ok()
                 .or(dst_committed_basic)?;
             let sz = query_file_size(temp_guard.handle()).unwrap_or(dst_committed_size);
+            let expected_streams = match dst_vol_streams {
+                VolumeStreamSupport::Unsupported => ExpectedStreams::UnsupportedVolume,
+                VolumeStreamSupport::Supported => {
+                    // Require stream enumeration to succeed and match our verified hashes; never
+                    // emit a cleanup record with an unchecked stream list!
+                    let list = enumerate_streams(temp_guard.handle()).ok()?;
+                    let mut cur_named: Vec<StreamManifestEntry> = list
+                        .into_iter()
+                        .filter(|s| !is_default_data_stream(&s.name))
+                        .map(|s| StreamManifestEntry::new(&s.name, s.size))
+                        .collect();
+                    cur_named.sort();
+                    let exp_named: Vec<StreamManifestEntry> = named_hashes
+                        .iter()
+                        .map(|h| StreamManifestEntry {
+                            name_lower: h.name_lower.clone(),
+                            size: h.size,
+                        })
+                        .collect();
+                    if cur_named != exp_named {
+                        return None;
+                    }
+                    ExpectedStreams::Verified(named_hashes.clone())
+                }
+                VolumeStreamSupport::Unknown => return None,
+            };
             Some(CreatedDestRecord {
                 parent: dst_parent_path.clone(),
                 parent_identity: (pid.volume_serial, pid.file_id),
@@ -4209,15 +4754,16 @@ fn transfer_regular_file<C: FileOpCallbacks>(
                 expected_size: sz,
                 expected_change_time: basic.change_time,
                 expected_last_write_time: basic.last_write_time,
-                expected_streams: dst_committed_streams.clone(),
+                expected_main_sha256: Some(*main_sha256),
+                expected_streams,
                 expected_was_readonly: (basic.attrs & FILE_ATTRIBUTE_READONLY) != 0,
             })
         };
 
-    // Step 4 (cross-volume move): confirm full stream set against `written_manifest` STRICTLY
-    // BEFORE requesting source deletion! Never mark delete-pending as a lock prior to confirmation
-    // (§3). Keep destination pinned (`temp_guard` + `dst_stream_handles`) across all
-    // checks and approval dialogs.
+    // Step 4 (cross-volume move): run the normal stream/`ChangeTime` pre-check first, mark the
+    // held source handle delete-pending (blocking new opens and new named streams), then
+    // re-enumerate streams through the held handle and commit only on an exact match against the
+    // verified destination manifest (otherwise clear the mark checking any error and keep source).
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref hook) = run.options.hooks.after_verify_before_delete {
         hook(&src_full.display_utf16());
@@ -4276,6 +4822,13 @@ fn transfer_regular_file<C: FileOpCallbacks>(
     if src_tag.is_readonly() {
         match run.ask_readonly(&src_full.display_utf16(), true) {
             Some(true) => {
+                if run.is_cancelled() {
+                    run.report.cancelled = true;
+                    if let Some(rec) = build_created_file_record(&mut dst_stream_handles) {
+                        run.report.unmoved_created_copies.push(rec);
+                    }
+                    return false;
+                }
                 // Re-check source streams BEFORE clearing read-only so we never clear read-only
                 // on a file that changed while the approval dialog was open.
                 let pre_clear = match read_source_snapshot_after(&src_h, src_full, run) {
@@ -4293,6 +4846,13 @@ fn transfer_regular_file<C: FileOpCallbacks>(
                     decide_source_delete(&before_snap, &written_manifest, &pre_clear)
                 {
                     record_partial(run, &mut dst_stream_handles, reason);
+                    return false;
+                }
+                if run.is_cancelled() {
+                    run.report.cancelled = true;
+                    if let Some(rec) = build_created_file_record(&mut dst_stream_handles) {
+                        run.report.unmoved_created_copies.push(rec);
+                    }
                     return false;
                 }
                 if let Err(e) = clear_readonly_on_handle(&src_h, src_tag.attrs) {
@@ -4338,9 +4898,16 @@ fn transfer_regular_file<C: FileOpCallbacks>(
     if let Some(ref hook) = run.options.hooks.after_first_check_before_final_check {
         hook(&src_full.display_utf16());
     }
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        if let Some(rec) = build_created_file_record(&mut dst_stream_handles) {
+            run.report.unmoved_created_copies.push(rec);
+        }
+        return false;
+    }
 
     // Re-verify that the pinned destination itself was not modified (e.g. an external
-    // ADS added while the approval dialog sat open) before we delete the source!
+    // ADS added while the approval dialog sat open) before marking source delete-pending!
     if !verify_committed_dest_unchanged(
         temp_guard.handle(),
         dst_committed_size,
@@ -4356,10 +4923,8 @@ fn transfer_regular_file<C: FileOpCallbacks>(
         return false;
     }
 
-    // FINAL confirmation check STRICTLY BEFORE requesting any delete disposition.
-    // If a stream was added after confirmation #1 (or while the approval dialog was open), we
-    // catch it right here without ever setting a delete mark on `src_h`.
-    let after_final = match read_source_snapshot_after(&src_h, src_full, run) {
+    // Step 4a: Final pre-mark stream/`ChangeTime` check BEFORE setting delete-pending.
+    let after_pre_mark = match read_source_snapshot_after(&src_h, src_full, run) {
         Ok(s) => s,
         Err(_) => {
             record_partial(
@@ -4371,20 +4936,115 @@ fn transfer_regular_file<C: FileOpCallbacks>(
         }
     };
     if let Step4Decision::KeepSource(reason) =
-        decide_source_delete(&check_before, &written_manifest, &after_final)
+        decide_source_delete(&check_before, &written_manifest, &after_pre_mark)
     {
         record_partial(run, &mut dst_stream_handles, reason);
         return false;
     }
 
-    // Request deletion ONLY after final confirmation succeeded, while `named_src_streams`,
-    // `temp_guard`, and `dst_stream_handles` are ALL STILL HELD OPEN!
-    if let Err(e) = delete_by_handle_posix(&src_h) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref hook) = run.options.hooks.after_final_precheck_before_delete_mark {
+        hook(&src_full.display_utf16());
+    }
+    if run.is_cancelled() {
+        run.report.cancelled = true;
+        if let Some(rec) = build_created_file_record(&mut dst_stream_handles) {
+            run.report.unmoved_created_copies.push(rec);
+        }
+        return false;
+    }
+
+    // Step 4b: Mark source delete-pending on the held handle so NTFS rejects all further opens of
+    // this file (including creation of any new named ADS).
+    if let Err(e) = set_delete_pending_classic(&src_h, true) {
         record_partial(
             run,
             &mut dst_stream_handles,
             PartialMoveReason::SourceDeleteFailed(e.code()),
         );
+        return false;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref hook) = run.options.hooks.after_delete_mark_before_recheck {
+        hook(&src_full.display_utf16());
+    }
+
+    // Step 4c: Re-enumerate streams through the held delete-pending handle and re-check cancel +
+    // destination; commit only on an exact match, otherwise clear delete-pending checking any error.
+    let mut rollback_reason: Option<PartialMoveReason> = None;
+    let mut rollback_cancelled = false;
+    if run.is_cancelled() {
+        rollback_cancelled = true;
+    } else if !verify_committed_dest_unchanged(
+        temp_guard.handle(),
+        dst_committed_size,
+        dst_committed_basic.as_ref(),
+        dst_committed_streams.as_deref(),
+        dst_vol_streams,
+    ) {
+        rollback_reason = Some(PartialMoveReason::DestinationChanged);
+    } else {
+        match read_source_snapshot_after(&src_h, src_full, run) {
+            Ok(after_marked) => {
+                if let Step4Decision::KeepSource(reason) =
+                    decide_source_delete(&check_before, &written_manifest, &after_marked)
+                {
+                    rollback_reason = Some(reason);
+                }
+            }
+            Err(_) => {
+                rollback_reason = Some(PartialMoveReason::StreamListUnavailable);
+            }
+        }
+    }
+
+    if rollback_cancelled || rollback_reason.is_some() {
+        if let Err(clear_err) = set_delete_pending_classic(&src_h, false) {
+            run.report.failed.push(FailedItem {
+                path: src_full.to_lossy_utf8(),
+                op: "clear_delete_pending",
+                code: clear_err.code(),
+            });
+            record_partial(
+                run,
+                &mut dst_stream_handles,
+                PartialMoveReason::ClearDeleteMarkFailed(clear_err.code()),
+            );
+            return false;
+        }
+        if rollback_cancelled {
+            run.report.cancelled = true;
+            if let Some(rec) = build_created_file_record(&mut dst_stream_handles) {
+                run.report.unmoved_created_copies.push(rec);
+            }
+        } else if let Some(reason) = rollback_reason {
+            record_partial(run, &mut dst_stream_handles, reason);
+        }
+        return false;
+    }
+
+    // Commit POSIX unlink ONLY after post-mark enumeration matched exactly, while
+    // `named_src_streams`, `temp_guard`, and `dst_stream_handles` are ALL STILL HELD OPEN!
+    if let Err(e) = delete_by_handle_posix(&src_h) {
+        if let Err(ce) = set_delete_pending_classic(&src_h, false) {
+            run.report.failed.push(FailedItem {
+                path: src_full.to_lossy_utf8(),
+                op: "clear_delete_pending",
+                code: ce.code(),
+            });
+            record_partial(
+                run,
+                &mut dst_stream_handles,
+                PartialMoveReason::ClearDeleteMarkFailed(ce.code()),
+            );
+        } else {
+            record_partial(
+                run,
+                &mut dst_stream_handles,
+                PartialMoveReason::SourceDeleteFailed(e.code()),
+            );
+        }
         return false;
     }
 
@@ -4640,6 +5300,224 @@ fn copy_stream_data<C: FileOpCallbacks>(
     Ok(total_written)
 }
 
+/// Minimal pure-Rust FIPS 180-4 SHA-256 hasher (zero external dependencies, zero `unsafe`).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (k, wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(*k)
+                .wrapping_add(*wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    // Feed in uneven pieces so the partial-block buffering is exercised too.
+    for chunk in data.chunks(37) {
+        h.update(chunk);
+    }
+    h.finalize()
+}
+
+fn sha256_handle(handle: &WinHandle, cancel: &AtomicBool) -> Result<[u8; 32], CopyStreamErr> {
+    seek_handle(handle, 0).map_err(|e| CopyStreamErr::Io(e.code()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CopyStreamErr::Cancelled);
+        }
+        let n = read_handle(handle, &mut buf).map_err(|e| CopyStreamErr::Io(e.code()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
 fn verify_written_temp_file(
     src_main_h: &WinHandle,
     src_named_streams: &[(Vec<u16>, WinHandle)],
@@ -4648,13 +5526,14 @@ fn verify_written_temp_file(
     manifest: &WrittenStreamManifest,
     dst_unbuffered: bool,
     cancel: &AtomicBool,
-) -> Result<(), CopyStreamErr> {
+) -> Result<([u8; 32], Vec<VerifiedStreamHash>), CopyStreamErr> {
     let dst_size = query_file_size(dst_main_h).map_err(|e| CopyStreamErr::Io(e.code()))?;
     if dst_size != manifest.main_size {
         return Err(CopyStreamErr::Io(13)); // ERROR_INVALID_DATA
     }
-    verify_streams_equal(src_main_h, dst_main_h, dst_size, dst_unbuffered, cancel)?;
+    let main_hash = verify_streams_equal(src_main_h, dst_main_h, dst_size, dst_unbuffered, cancel)?;
 
+    let mut named_hashes = Vec::with_capacity(src_named_streams.len());
     for (st_name, st_src_h) in src_named_streams {
         let lower = ascii_lower_utf16(st_name);
         let Some(entry) = manifest.streams.iter().find(|e| e.name_lower == lower) else {
@@ -4670,10 +5549,12 @@ fn verify_written_temp_file(
         if st_dst_size != entry.size {
             return Err(CopyStreamErr::Io(13));
         }
-        verify_streams_equal(st_src_h, st_dst_h, st_dst_size, false, cancel)?;
+        let h = verify_streams_equal(st_src_h, st_dst_h, st_dst_size, false, cancel)?;
+        named_hashes.push(VerifiedStreamHash::new(st_name, st_dst_size, h));
     }
+    named_hashes.sort();
 
-    Ok(())
+    Ok((main_hash, named_hashes))
 }
 
 fn verify_streams_equal(
@@ -4682,7 +5563,7 @@ fn verify_streams_equal(
     expected_len: u64,
     dst_unbuffered: bool,
     cancel: &AtomicBool,
-) -> Result<(), CopyStreamErr> {
+) -> Result<[u8; 32], CopyStreamErr> {
     seek_handle(src_h, 0).map_err(|e| CopyStreamErr::Io(e.code()))?;
     seek_handle(dst_h, 0).map_err(|e| CopyStreamErr::Io(e.code()))?;
 
@@ -4696,6 +5577,7 @@ fn verify_streams_equal(
     let mut dst_abuf =
         AlignedBuffer::new(chunk_size, sector).map_err(|e| CopyStreamErr::Io(e.code()))?;
     let dst_slice = dst_abuf.as_mut_slice();
+    let mut hasher = Sha256::new();
 
     let mut checked = 0u64;
     while checked < expected_len {
@@ -4726,56 +5608,114 @@ fn verify_streams_equal(
         if src_buf[..want] != dst_slice[..want] {
             return Err(CopyStreamErr::Io(13));
         }
+        hasher.update(&dst_slice[..want]);
         checked += want as u64;
     }
-    Ok(())
+    Ok(hasher.finalize())
 }
 
 /// Removes ONLY destination items explicitly recorded by a cancelled/partial cross-volume move
 /// as newly created by this operation (§3 lines 489–491). Never touches pre-existing items.
 pub fn cleanup_unmoved_destination_copies(records: &[CreatedDestRecord]) -> (u64, u64) {
-    let mut removed = 0u64;
-    let mut failed = 0u64;
-    // Remove files first, then newly created directories in reverse order (deepest first).
-    for rec in records.iter().filter(|r| !r.is_dir) {
-        if remove_single_recorded_copy(rec) {
-            removed += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    for rec in records.iter().rev().filter(|r| r.is_dir) {
-        if remove_single_recorded_copy(rec) {
-            removed += 1;
-        } else {
-            failed += 1;
-        }
-    }
+    let (removed, failed, _cancelled) =
+        cleanup_unmoved_destination_copies_cancellable(records, &AtomicBool::new(false));
     (removed, failed)
 }
 
+/// Cancellable variant of `cleanup_unmoved_destination_copies`: checks `cancel` before each item,
+/// during content hashing, and right before every delete commit. Returns `(removed, refused_or_failed, cancelled)`.
+pub fn cleanup_unmoved_destination_copies_cancellable(
+    records: &[CreatedDestRecord],
+    cancel: &AtomicBool,
+) -> (u64, u64, bool) {
+    let mut removed = 0u64;
+    let mut failed = 0u64;
+    let mut cancelled = false;
+    let mut dirs_with_deleted_children: HashSet<(u64, [u8; 16])> = HashSet::new();
+
+    // Remove files first, then newly created directories in reverse order (deepest first).
+    for rec in records.iter().filter(|r| !r.is_dir) {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        match remove_single_recorded_copy(rec, false, cancel) {
+            CleanupItemResult::Removed => {
+                removed += 1;
+                dirs_with_deleted_children.insert(rec.parent_identity);
+            }
+            CleanupItemResult::RefusedOrFailed => failed += 1,
+            CleanupItemResult::Cancelled => {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+    if !cancelled {
+        for rec in records.iter().rev().filter(|r| r.is_dir) {
+            if cancel.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            let children_removed_by_us = dirs_with_deleted_children.contains(&rec.item_identity);
+            match remove_single_recorded_copy(rec, children_removed_by_us, cancel) {
+                CleanupItemResult::Removed => {
+                    removed += 1;
+                    dirs_with_deleted_children.insert(rec.parent_identity);
+                }
+                CleanupItemResult::RefusedOrFailed => failed += 1,
+                CleanupItemResult::Cancelled => {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+    }
+    (removed, failed, cancelled)
+}
+
+enum CleanupItemResult {
+    Removed,
+    RefusedOrFailed,
+    Cancelled,
+}
+
 /// Safely deletes ONE recorded destination copy ONLY IF:
-/// 1. The parent folder's `(volume_serial, file_id)` matches `rec.parent_identity`;
-/// 2. The relative child's `(volume_serial, file_id)` matches `rec.item_identity` and is NOT a
+/// 1. `cancel` is not set before opening, during hashing, or right before deletion;
+/// 2. The parent folder's `(volume_serial, file_id)` matches `rec.parent_identity`;
+/// 3. The relative child's `(volume_serial, file_id)` matches `rec.item_identity` and is NOT a
 ///    name-surrogate reparse point;
-/// 3. For a directory, it is still empty;
-/// 4. For a file, its size, `ChangeTime`, `LastWriteTime`, and stream list are unchanged since
-///    creation (any user modification keeps the copy!).
-fn remove_single_recorded_copy(rec: &CreatedDestRecord) -> bool {
+/// 4. For a directory: it is still empty, its `ChangeTime`/`LastWriteTime` match (unless this
+///    cleanup call itself removed an unmoved child from inside it), AND its stream set matches by
+///    name, length, and SHA-256 content hash;
+/// 5. For a file: its size, `ChangeTime`, `LastWriteTime`, main stream SHA-256, and every named
+///    stream (name, length, and SHA-256) are unchanged since creation (even same-length edits
+///    keep the copy!).
+fn remove_single_recorded_copy(
+    rec: &CreatedDestRecord,
+    children_removed_by_us: bool,
+    cancel: &AtomicBool,
+) -> CleanupItemResult {
+    if cancel.load(Ordering::Acquire) {
+        return CleanupItemResult::Cancelled;
+    }
     let Ok(parent_cstr) = rec.parent.extended_cstr() else {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     };
     let Ok(parent_h) =
         open_existing_dir_follow(&parent_cstr, OpenAccess::DirHold, ShareMode::ReadWrite)
     else {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     };
+    if cancel.load(Ordering::Acquire) {
+        return CleanupItemResult::Cancelled;
+    }
     let Ok(actual_parent_id) = query_file_identity(&parent_h) else {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     };
     if (actual_parent_id.volume_serial, actual_parent_id.file_id) != rec.parent_identity {
         // Parent link was swapped or replaced -> refuse to delete!
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     }
 
     let share = if rec.is_dir {
@@ -4790,66 +5730,139 @@ fn remove_single_recorded_copy(rec: &CreatedDestRecord) -> bool {
         share,
         false,
     ) else {
-        return false; // missing or locked/replaced
+        return CleanupItemResult::RefusedOrFailed; // missing or locked/replaced
     };
+    if cancel.load(Ordering::Acquire) {
+        return CleanupItemResult::Cancelled;
+    }
 
     let Ok(tag) = query_attribute_tag(&item_h) else {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     };
     if tag.reparse_kind().is_name_surrogate() || tag.is_dir() != rec.is_dir {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     }
     let Ok(actual_item_id) = query_file_identity(&item_h) else {
-        return false;
+        return CleanupItemResult::RefusedOrFailed;
     };
     if (actual_item_id.volume_serial, actual_item_id.file_id) != rec.item_identity {
-        // File with the same name was replaced by a different file -> refuse to delete!
-        return false;
+        // Item with the same name was replaced -> refuse to delete!
+        return CleanupItemResult::RefusedOrFailed;
     }
 
+    let Ok(cur_basic) = query_basic_info(&item_h) else {
+        return CleanupItemResult::RefusedOrFailed;
+    };
+
     if rec.is_dir {
-        let cancel = AtomicBool::new(false);
-        if !list_dir_children_with_ids(&item_h, &cancel).is_ok_and(|c| c.is_empty()) {
-            return false;
+        if !list_dir_children_with_ids(&item_h, cancel).is_ok_and(|c| c.is_empty()) {
+            return if cancel.load(Ordering::Acquire) {
+                CleanupItemResult::Cancelled
+            } else {
+                CleanupItemResult::RefusedOrFailed
+            };
+        }
+        if !children_removed_by_us {
+            if cur_basic.last_write_time != rec.expected_last_write_time {
+                return CleanupItemResult::RefusedOrFailed;
+            }
+            if rec.expected_change_time != 0 && cur_basic.change_time != rec.expected_change_time {
+                return CleanupItemResult::RefusedOrFailed;
+            }
         }
     } else {
         let Ok(cur_size) = query_file_size(&item_h) else {
-            return false;
-        };
-        let Ok(cur_basic) = query_basic_info(&item_h) else {
-            return false;
+            return CleanupItemResult::RefusedOrFailed;
         };
         if cur_size != rec.expected_size
             || cur_basic.last_write_time != rec.expected_last_write_time
         {
-            return false;
+            return CleanupItemResult::RefusedOrFailed;
         }
         if rec.expected_change_time != 0 && cur_basic.change_time != rec.expected_change_time {
-            return false;
+            return CleanupItemResult::RefusedOrFailed;
+        }
+        let Some(exp_main_hash) = rec.expected_main_sha256 else {
+            return CleanupItemResult::RefusedOrFailed;
+        };
+        match sha256_handle(&item_h, cancel) {
+            Ok(h) if h == exp_main_hash => {}
+            Err(CopyStreamErr::Cancelled) => return CleanupItemResult::Cancelled,
+            _ => return CleanupItemResult::RefusedOrFailed,
         }
     }
 
-    if let Some(ref exp_streams) = rec.expected_streams {
-        let Ok(cur_list) = enumerate_streams(&item_h) else {
-            return false;
-        };
-        let mut cur_s: Vec<StreamManifestEntry> = cur_list
-            .into_iter()
-            .map(|s| StreamManifestEntry::new(&s.name, s.size))
-            .collect();
-        cur_s.sort();
-        if cur_s.as_slice() != exp_streams.as_slice() {
-            return false;
+    // Verify named streams by name, length, AND SHA-256 content hash, keeping every checked stream
+    // handle held (write-denied) across the delete commit!
+    let mut pinned_streams: Vec<WinHandle> = Vec::new();
+    let cur_vol_streams = query_volume_stream_support(&item_h);
+    match &rec.expected_streams {
+        ExpectedStreams::UnsupportedVolume => {
+            if cur_vol_streams != VolumeStreamSupport::Unsupported {
+                return CleanupItemResult::RefusedOrFailed;
+            }
         }
+        ExpectedStreams::Verified(exp_streams) => {
+            if cur_vol_streams != VolumeStreamSupport::Supported {
+                return CleanupItemResult::RefusedOrFailed;
+            }
+            let Ok(cur_list) = enumerate_streams(&item_h) else {
+                return CleanupItemResult::RefusedOrFailed;
+            };
+            let mut cur_hashes: Vec<VerifiedStreamHash> = Vec::new();
+            for st in cur_list {
+                if is_default_data_stream(&st.name) {
+                    continue;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return CleanupItemResult::Cancelled;
+                }
+                let Ok(sh) = open_relative_stream_existing(
+                    &item_h,
+                    &st.name,
+                    OpenAccess::StreamRead,
+                    ShareMode::ReadDelete,
+                ) else {
+                    return CleanupItemResult::RefusedOrFailed;
+                };
+                let Ok(sz) = query_file_size(&sh) else {
+                    return CleanupItemResult::RefusedOrFailed;
+                };
+                let hash = match sha256_handle(&sh, cancel) {
+                    Ok(h) => h,
+                    Err(CopyStreamErr::Cancelled) => return CleanupItemResult::Cancelled,
+                    Err(CopyStreamErr::Io(_)) => return CleanupItemResult::RefusedOrFailed,
+                };
+                cur_hashes.push(VerifiedStreamHash::new(&st.name, sz, hash));
+                pinned_streams.push(sh);
+            }
+            cur_hashes.sort();
+            if cur_hashes.as_slice() != exp_streams.as_slice() {
+                return CleanupItemResult::RefusedOrFailed;
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return CleanupItemResult::Cancelled;
     }
 
     if tag.is_readonly() {
         // Only clear read-only if we ourselves copied the read-only attribute at creation time.
         if !rec.expected_was_readonly || clear_readonly_on_handle(&item_h, tag.attrs).is_err() {
-            return false;
+            return CleanupItemResult::RefusedOrFailed;
         }
     }
-    delete_by_handle_posix(&item_h).is_ok()
+    if cancel.load(Ordering::Acquire) {
+        return CleanupItemResult::Cancelled;
+    }
+    let deleted = delete_by_handle_posix(&item_h).is_ok();
+    drop(pinned_streams);
+    if deleted {
+        CleanupItemResult::Removed
+    } else {
+        CleanupItemResult::RefusedOrFailed
+    }
 }
 
 /// Best-effort pre-scan of item count and total bytes (NEVER traverses name-surrogate links!).
