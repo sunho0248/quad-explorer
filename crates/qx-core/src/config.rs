@@ -239,6 +239,11 @@ impl Settings {
         load_toml_file(path, "settings", parse_settings_table)
     }
 
+    /// Non-mutating inspection of `settings.toml` (never renames or modifies `path`).
+    pub(crate) fn inspect(path: &Path) -> FileInspection<Self> {
+        inspect_toml_file(path, "settings", parse_settings_table)
+    }
+
     /// Serializes and atomically writes settings to `path`.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         let toml_str = self.to_toml_string()?;
@@ -253,20 +258,25 @@ impl Settings {
         gate: &SavePublishGate,
         #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
         #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+        #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
     ) -> Result<(), Error> {
         if gate.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let toml_str = self.to_toml_string()?;
-        atomic_write_cancellable(
+        let _ = atomic_write_cancellable(
             path,
             toml_str.as_bytes(),
             Some(gate),
+            None,
             #[cfg(any(test, feature = "test-hooks"))]
             before_publish,
             #[cfg(any(test, feature = "test-hooks"))]
             during_publish,
-        )
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_publish,
+        )?;
+        Ok(())
     }
 
     /// Renders settings to canonical TOML text.
@@ -457,60 +467,95 @@ impl SessionState {
 
     /// Validates any existing file at `path` before replacing it:
     /// - If the file is missing or valid, writes `self` atomically.
-    /// - If the file is corrupt or a newer schema version, keeps its original bytes aside first,
-    ///   then writes `self` atomically (or skips if moving aside failed).
+    /// - If the file is corrupt or a newer schema version, keeps its original bytes aside only as
+    ///   part of the commit, then writes `self` atomically (or skips if moving aside failed).
     /// - If the file has partial errors, is locked, or is not a regular file (`write_protected`),
     ///   leaves it untouched and returns `SessionSaveOutcome::SkippedWriteProtected`.
     pub fn save_checked(&self, path: &Path) -> Result<SessionSaveOutcome, Error> {
-        let existing = Self::load(path);
-        if existing.write_protected {
-            return Ok(SessionSaveOutcome::SkippedWriteProtected {
-                warnings: existing.warnings,
-            });
-        }
-        self.save(path)?;
-        Ok(SessionSaveOutcome::Saved {
-            moved_aside: existing.moved_aside,
-            warnings: existing.warnings,
-        })
+        let gate = SavePublishGate::new();
+        self.save_checked_cancellable(
+            path,
+            &gate,
+            #[cfg(any(test, feature = "test-hooks"))]
+            None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            None,
+        )
     }
 
-    /// Cancellable variant of `save_checked` used by `ConfigWorker` during shutdown: checks `gate`
-    /// before reading/moving aside AND atomically right before the replacing rename so a save that
-    /// timed out during shutdown never commits after the timeout.
+    /// Cancellable variant of `save_checked` used by `ConfigWorker` during shutdown:
+    /// - Validates any existing file at `path` WITHOUT renaming it during preparation.
+    /// - Moves a corrupt or newer-schema original aside ONLY as part of the commit, after `gate`
+    ///   allows publication. If shutdown cancels before the gate, `session.toml` stays at its
+    ///   original path with its exact original bytes unchanged.
     pub(crate) fn save_checked_cancellable(
         &self,
         path: &Path,
         gate: &SavePublishGate,
         #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
         #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+        #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
     ) -> Result<SessionSaveOutcome, Error> {
         if gate.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let existing = Self::load(path);
-        if existing.write_protected {
-            gate.mark_done();
-            return Ok(SessionSaveOutcome::SkippedWriteProtected {
-                warnings: existing.warnings,
-            });
-        }
+
+        // Pure non-mutating inspection: NEVER rename or modify `path` before `gate.begin_publish()`.
+        let (backup_suffix, mut warnings) =
+            match inspect_toml_file(path, "session", parse_session_table) {
+                FileInspection::Missing => (None, Vec::new()),
+                FileInspection::NotRegularFile { warning }
+                | FileInspection::ReadError { warning } => {
+                    gate.mark_failed();
+                    return Ok(SessionSaveOutcome::SkippedWriteProtected {
+                        warnings: vec![warning],
+                    });
+                }
+                FileInspection::Parsed {
+                    warnings,
+                    write_protected,
+                    ..
+                } => {
+                    if write_protected {
+                        gate.mark_failed();
+                        return Ok(SessionSaveOutcome::SkippedWriteProtected { warnings });
+                    }
+                    (None, warnings)
+                }
+                FileInspection::Corrupt { suffix, warning }
+                | FileInspection::NewerVersion { suffix, warning } => (Some(suffix), vec![warning]),
+            };
+
         if gate.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let toml_str = self.to_toml_string()?;
-        atomic_write_cancellable(
+        let outcome = atomic_write_cancellable(
             path,
             toml_str.as_bytes(),
             Some(gate),
+            backup_suffix.as_deref(),
             #[cfg(any(test, feature = "test-hooks"))]
             before_publish,
             #[cfg(any(test, feature = "test-hooks"))]
             during_publish,
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_publish,
         )?;
+        if !outcome.committed {
+            return Ok(SessionSaveOutcome::SkippedWriteProtected { warnings });
+        }
+        if let Some(ref aside) = outcome.moved_aside {
+            warnings.push(format!(
+                "preserved previous session file at '{}'",
+                aside.display()
+            ));
+        }
         Ok(SessionSaveOutcome::Saved {
-            moved_aside: existing.moved_aside,
-            warnings: existing.warnings,
+            moved_aside: outcome.moved_aside,
+            warnings,
         })
     }
 
@@ -712,14 +757,15 @@ pub(crate) enum SavePhase {
     Preparing = 0,
     Cancelled = 1,
     Publishing = 2,
-    Done = 3,
+    Committed = 3,
+    Failed = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SaveCancelResult {
     CancelledBeforePublish,
     PublishInFlightUnknown,
-    AlreadyDone,
+    AlreadyCommitted,
 }
 
 #[derive(Debug, Default)]
@@ -751,12 +797,19 @@ impl SavePublishGate {
             .is_ok()
     }
 
-    pub(crate) fn mark_done(&self) {
-        self.phase.store(SavePhase::Done as u8, Ordering::Release);
+    /// Records that the atomic replace succeeded on disk.
+    pub(crate) fn mark_committed(&self) {
+        self.phase
+            .store(SavePhase::Committed as u8, Ordering::Release);
     }
 
-    /// Called by shutdown on timeout: atomically cancels if still `Preparing`, or reports that
-    /// publication (`MoveFileExW`) is already underway and its outcome is unknown.
+    /// Records that the save ended without replacing the target file.
+    pub(crate) fn mark_failed(&self) {
+        self.phase.store(SavePhase::Failed as u8, Ordering::Release);
+    }
+
+    /// Called by shutdown on timeout: atomically cancels if still `Preparing`, reports
+    /// `PublishInFlightUnknown` if `Publishing`, or `AlreadyCommitted` if the replace succeeded.
     pub(crate) fn cancel_on_timeout(&self) -> SaveCancelResult {
         match self.phase.compare_exchange(
             SavePhase::Preparing as u8,
@@ -766,10 +819,15 @@ impl SavePublishGate {
         ) {
             Ok(_) => SaveCancelResult::CancelledBeforePublish,
             Err(v) if v == SavePhase::Publishing as u8 => SaveCancelResult::PublishInFlightUnknown,
-            Err(v) if v == SavePhase::Done as u8 => SaveCancelResult::AlreadyDone,
+            Err(v) if v == SavePhase::Committed as u8 => SaveCancelResult::AlreadyCommitted,
             Err(_) => SaveCancelResult::CancelledBeforePublish,
         }
     }
+}
+
+struct AtomicWriteOutcome {
+    committed: bool,
+    moved_aside: Option<PathBuf>,
 }
 
 /// Removes an exclusively created temp file on drop unless disarmed after a successful replace.
@@ -799,24 +857,30 @@ impl Drop for TempFileGuard {
 /// Atomically writes `bytes` to `target`: creates an exclusive sibling `.tmp` file, writes all
 /// bytes, flushes with `sync_all()`, and replaces `target` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
 pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), Error> {
-    atomic_write_cancellable(
+    let _ = atomic_write_cancellable(
         target,
         bytes,
         None,
+        None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        None,
         #[cfg(any(test, feature = "test-hooks"))]
         None,
         #[cfg(any(test, feature = "test-hooks"))]
         None,
-    )
+    )?;
+    Ok(())
 }
 
 fn atomic_write_cancellable(
     target: &Path,
     bytes: &[u8],
     gate: Option<&SavePublishGate>,
+    backup_before_replace: Option<&str>,
     #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
-) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
+) -> Result<AtomicWriteOutcome, Error> {
     atomic_write_with_seq_and_gate(
         target,
         bytes,
@@ -824,10 +888,13 @@ fn atomic_write_cancellable(
         MAX_ATOMIC_TMP_ATTEMPTS,
         || ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
         gate,
+        backup_before_replace,
         #[cfg(any(test, feature = "test-hooks"))]
         before_publish,
         #[cfg(any(test, feature = "test-hooks"))]
         during_publish,
+        #[cfg(any(test, feature = "test-hooks"))]
+        after_publish,
     )
 }
 
@@ -842,7 +909,7 @@ fn atomic_write_with_seq<F>(
 where
     F: FnMut() -> u64,
 {
-    atomic_write_with_seq_and_gate(
+    let _ = atomic_write_with_seq_and_gate(
         target,
         bytes,
         abort_mid_write,
@@ -851,7 +918,10 @@ where
         None,
         None,
         None,
-    )
+        None,
+        None,
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -862,9 +932,11 @@ fn atomic_write_with_seq_and_gate<F>(
     max_attempts: usize,
     mut next_seq: F,
     gate: Option<&SavePublishGate>,
+    backup_before_replace: Option<&str>,
     #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
-) -> Result<(), Error>
+    #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
+) -> Result<AtomicWriteOutcome, Error>
 where
     F: FnMut() -> u64,
 {
@@ -874,6 +946,9 @@ where
     // Defense-in-depth: never replace a non-regular path (e.g. a directory or symlink).
     match fs::symlink_metadata(target) {
         Ok(meta) if !meta.file_type().is_file() => {
+            if let Some(g) = gate {
+                g.mark_failed();
+            }
             return Err(Error::Config(format!(
                 "config target '{}' is not a regular file",
                 target.display()
@@ -882,6 +957,9 @@ where
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
+            if let Some(g) = gate {
+                g.mark_failed();
+            }
             return Err(Error::io(
                 "stat_config_target",
                 target.to_string_lossy().into_owned(),
@@ -983,7 +1061,7 @@ where
     }
 
     // Cancellation check immediately before atomic publication: if shutdown already timed out,
-    // abort WITHOUT committing the replace (TempFileGuard cleans up our temp file).
+    // abort WITHOUT backing up or replacing `target` (`TempFileGuard` cleans up our temp file).
     if let Some(g) = gate
         && !g.begin_publish()
     {
@@ -995,6 +1073,25 @@ where
         hook(target);
     }
 
+    // Back up a corrupt or newer-schema original ONLY here, as part of the commit after the gate
+    // allows publication. If moving aside fails, refuse to overwrite `target`.
+    let moved_aside = if let Some(suffix) = backup_before_replace {
+        match move_bad_file_aside(target, suffix) {
+            Some(aside) => Some(aside),
+            None => {
+                if let Some(g) = gate {
+                    g.mark_failed();
+                }
+                return Ok(AtomicWriteOutcome {
+                    committed: false,
+                    moved_aside: None,
+                });
+            }
+        }
+    } else {
+        None
+    };
+
     let rename_res = qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
         Error::io(
             "replace_config",
@@ -1002,12 +1099,28 @@ where
             e.code(),
         )
     });
-    if let Some(g) = gate {
-        g.mark_done();
+    match rename_res {
+        Ok(()) => {
+            if let Some(g) = gate {
+                g.mark_committed();
+            }
+            guard.disarm();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hook) = after_publish {
+                hook(target);
+            }
+            Ok(AtomicWriteOutcome {
+                committed: true,
+                moved_aside,
+            })
+        }
+        Err(e) => {
+            if let Some(g) = gate {
+                g.mark_failed();
+            }
+            Err(e)
+        }
     }
-    rename_res?;
-    guard.disarm();
-    Ok(())
 }
 
 /// Moves a corrupt, unreadable, or newer-version regular config file aside without ever
@@ -1040,35 +1153,52 @@ fn move_bad_file_aside(path: &Path, suffix: &str) -> Option<PathBuf> {
     None
 }
 
-fn load_toml_file<T: Default>(
+pub(crate) enum FileInspection<T> {
+    Missing,
+    NotRegularFile {
+        warning: String,
+    },
+    ReadError {
+        warning: String,
+    },
+    Corrupt {
+        suffix: String,
+        warning: String,
+    },
+    NewerVersion {
+        suffix: String,
+        warning: String,
+    },
+    Parsed {
+        value: T,
+        warnings: Vec<String>,
+        write_protected: bool,
+    },
+}
+
+/// Non-mutating read & classification of a TOML config/session file: never renames or modifies
+/// `path`. Callers decide whether and when to move a corrupt/newer file aside.
+fn inspect_toml_file<T: Default>(
     path: &Path,
     label: &str,
     parse_table: fn(&toml::Table, &mut Vec<String>) -> T,
-) -> LoadOutcome<T> {
+) -> FileInspection<T> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::missing(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileInspection::Missing,
         Ok(meta) if !meta.file_type().is_file() => {
-            return LoadOutcome {
-                value: T::default(),
-                existed: true,
-                write_protected: true,
-                moved_aside: None,
-                warnings: vec![format!(
+            return FileInspection::NotRegularFile {
+                warning: format!(
                     "{label} path '{}' is not a regular file; leaving untouched and using defaults",
                     path.display()
-                )],
+                ),
             };
         }
         Err(e) => {
-            return LoadOutcome {
-                value: T::default(),
-                existed: true,
-                write_protected: true,
-                moved_aside: None,
-                warnings: vec![format!(
+            return FileInspection::ReadError {
+                warning: format!(
                     "could not inspect {label} path '{}': {e}; leaving untouched and using defaults",
                     path.display()
-                )],
+                ),
             };
         }
         Ok(_) => {}
@@ -1076,19 +1206,15 @@ fn load_toml_file<T: Default>(
 
     let raw_bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::missing(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileInspection::Missing,
         Err(e) => {
             // Cancellation (`CancelSynchronousIo`) or any read I/O error is NOT corruption:
             // never move the file aside as `.bad`. Leave it untouched and write-protect it.
-            return LoadOutcome {
-                value: T::default(),
-                existed: true,
-                write_protected: true,
-                moved_aside: None,
-                warnings: vec![format!(
+            return FileInspection::ReadError {
+                warning: format!(
                     "could not read {label} file '{}': {e}; leaving file untouched and using defaults",
                     path.display()
-                )],
+                ),
             };
         }
     };
@@ -1096,23 +1222,12 @@ fn load_toml_file<T: Default>(
     let text = match String::from_utf8(raw_bytes) {
         Ok(s) => s,
         Err(e) => {
-            let moved = move_bad_file_aside(path, "bad");
-            let mut warnings = vec![format!(
-                "corrupt {label} file '{}' (invalid UTF-8: {e}); using defaults",
-                path.display()
-            )];
-            if let Some(ref aside) = moved {
-                warnings.push(format!(
-                    "moved corrupt {label} file to '{}'",
-                    aside.display()
-                ));
-            }
-            return LoadOutcome {
-                value: T::default(),
-                existed: true,
-                write_protected: moved.is_none(),
-                moved_aside: moved,
-                warnings,
+            return FileInspection::Corrupt {
+                suffix: "bad".into(),
+                warning: format!(
+                    "corrupt {label} file '{}' (invalid UTF-8: {e}); using defaults",
+                    path.display()
+                ),
             };
         }
     };
@@ -1120,23 +1235,12 @@ fn load_toml_file<T: Default>(
     let table: toml::Table = match toml::from_str(&text) {
         Ok(t) => t,
         Err(e) => {
-            let moved = move_bad_file_aside(path, "bad");
-            let mut warnings = vec![format!(
-                "corrupt {label} file '{}' (TOML parse error: {e}); using defaults",
-                path.display()
-            )];
-            if let Some(ref aside) = moved {
-                warnings.push(format!(
-                    "moved corrupt {label} file to '{}'",
-                    aside.display()
-                ));
-            }
-            return LoadOutcome {
-                value: T::default(),
-                existed: true,
-                write_protected: moved.is_none(),
-                moved_aside: moved,
-                warnings,
+            return FileInspection::Corrupt {
+                suffix: "bad".into(),
+                warning: format!(
+                    "corrupt {label} file '{}' (TOML parse error: {e}); using defaults",
+                    path.display()
+                ),
             };
         }
     };
@@ -1146,44 +1250,21 @@ fn load_toml_file<T: Default>(
         match ver_val.as_integer() {
             Some(v) if v >= 1 && v <= i64::from(CONFIG_VERSION) => {}
             Some(v) if v > i64::from(CONFIG_VERSION) => {
-                let suffix = format!("v{v}.bak");
-                let moved = move_bad_file_aside(path, &suffix);
-                let mut warnings = vec![format!(
-                    "{label} file '{}' has newer version {v} (supported: {CONFIG_VERSION}); using defaults",
-                    path.display()
-                )];
-                if let Some(ref aside) = moved {
-                    warnings.push(format!(
-                        "kept newer-version {label} file at '{}'",
-                        aside.display()
-                    ));
-                }
-                return LoadOutcome {
-                    value: T::default(),
-                    existed: true,
-                    write_protected: moved.is_none(),
-                    moved_aside: moved,
-                    warnings,
+                return FileInspection::NewerVersion {
+                    suffix: format!("v{v}.bak"),
+                    warning: format!(
+                        "{label} file '{}' has newer version {v} (supported: {CONFIG_VERSION}); using defaults",
+                        path.display()
+                    ),
                 };
             }
             _ => {
-                let moved = move_bad_file_aside(path, "bad");
-                let mut warnings = vec![format!(
-                    "{label} file '{}' has invalid `version` field; using defaults",
-                    path.display()
-                )];
-                if let Some(ref aside) = moved {
-                    warnings.push(format!(
-                        "moved invalid {label} file to '{}'",
-                        aside.display()
-                    ));
-                }
-                return LoadOutcome {
-                    value: T::default(),
-                    existed: true,
-                    write_protected: moved.is_none(),
-                    moved_aside: moved,
-                    warnings,
+                return FileInspection::Corrupt {
+                    suffix: "bad".into(),
+                    warning: format!(
+                        "{label} file '{}' has invalid `version` field; using defaults",
+                        path.display()
+                    ),
                 };
             }
         }
@@ -1192,12 +1273,74 @@ fn load_toml_file<T: Default>(
     let mut warnings = Vec::new();
     let value = parse_table(&table, &mut warnings);
     let has_errors = !warnings.is_empty();
-    LoadOutcome {
+    FileInspection::Parsed {
         value,
-        existed: true,
-        write_protected: has_errors,
-        moved_aside: None,
         warnings,
+        write_protected: has_errors,
+    }
+}
+
+fn load_toml_file<T: Default>(
+    path: &Path,
+    label: &str,
+    parse_table: fn(&toml::Table, &mut Vec<String>) -> T,
+) -> LoadOutcome<T> {
+    match inspect_toml_file(path, label, parse_table) {
+        FileInspection::Missing => LoadOutcome::missing(),
+        FileInspection::NotRegularFile { warning } | FileInspection::ReadError { warning } => {
+            LoadOutcome {
+                value: T::default(),
+                existed: true,
+                write_protected: true,
+                moved_aside: None,
+                warnings: vec![warning],
+            }
+        }
+        FileInspection::Corrupt { suffix, warning } => {
+            let moved = move_bad_file_aside(path, &suffix);
+            let mut warnings = vec![warning];
+            if let Some(ref aside) = moved {
+                warnings.push(format!(
+                    "moved corrupt {label} file to '{}'",
+                    aside.display()
+                ));
+            }
+            LoadOutcome {
+                value: T::default(),
+                existed: true,
+                write_protected: moved.is_none(),
+                moved_aside: moved,
+                warnings,
+            }
+        }
+        FileInspection::NewerVersion { suffix, warning } => {
+            let moved = move_bad_file_aside(path, &suffix);
+            let mut warnings = vec![warning];
+            if let Some(ref aside) = moved {
+                warnings.push(format!(
+                    "kept newer-version {label} file at '{}'",
+                    aside.display()
+                ));
+            }
+            LoadOutcome {
+                value: T::default(),
+                existed: true,
+                write_protected: moved.is_none(),
+                moved_aside: moved,
+                warnings,
+            }
+        }
+        FileInspection::Parsed {
+            value,
+            warnings,
+            write_protected,
+        } => LoadOutcome {
+            value,
+            existed: true,
+            write_protected,
+            moved_aside: None,
+            warnings,
+        },
     }
 }
 

@@ -32,7 +32,7 @@ pub use config::{
 };
 pub use config_worker::{
     ConfigEvent, ConfigStartupRequest, ConfigStartupResult, ConfigWorker,
-    DEFAULT_CONFIG_SHUTDOWN_TIMEOUT, ShutdownSaveStatus,
+    DEFAULT_CONFIG_SHUTDOWN_TIMEOUT, SettingsEdit, ShutdownSaveStatus,
 };
 pub use error::{Error, Lang};
 pub use history::NavHistory;

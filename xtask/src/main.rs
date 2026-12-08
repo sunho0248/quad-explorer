@@ -1118,6 +1118,12 @@ const SOAK_DEFAULT_SAMPLE_EVERY: u64 = 100;
 const SOAK_DEFAULT_WARMUP: u64 = 200;
 /// Max stall time waiting for the next sample checkpoint before aborting.
 const SOAK_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Idle settle wait before sampling quiesced threads at baseline and end (> 2 s worker idle exit).
+const SOAK_QUIESCE_WAIT: Duration = Duration::from_millis(3_000);
+/// Number of idle samples taken at both baseline and end under the same quiesced condition.
+const SOAK_QUIESCE_SAMPLES: usize = 3;
+/// Spacing between consecutive quiesced idle samples.
+const SOAK_QUIESCE_STEP: Duration = Duration::from_millis(500);
 
 /// §4.6 growth caps (from post-warmup baseline to the end) plus per-1k-iteration slope caps.
 const SOAK_MAX_PRIVATE_GROWTH_BYTES: f64 = 2.0 * 1_048_576.0;
@@ -1129,12 +1135,62 @@ const SOAK_MAX_GDI_SLOPE_PER_1K: f64 = 1.0;
 const SOAK_MAX_USER_GROWTH: f64 = 10.0;
 const SOAK_MAX_USER_SLOPE_PER_1K: f64 = 1.0;
 const SOAK_MAX_THREADS_GROWTH: f64 = 0.0;
-const SOAK_MAX_THREADS_SLOPE_PER_1K: f64 = 0.0;
 
 #[derive(Debug, Clone, Copy)]
 struct SoakSample {
     iter: u64,
     metrics: qx_win::metrics::ProcessMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct ThreadRiseEvent {
+    iter: u64,
+    phase: &'static str,
+    prev_threads: u32,
+    threads: u32,
+    added: Vec<qx_win::metrics::ThreadSample>,
+    all: Vec<qx_win::metrics::ThreadSample>,
+}
+
+#[derive(Debug, Clone)]
+struct SoakThreadVerdict {
+    baseline_idle_samples: Vec<u32>,
+    end_idle_samples: Vec<u32>,
+    baseline_idle_median: f64,
+    end_idle_median: f64,
+    retained_growth: f64,
+    peak_active: u32,
+    peak_delta_from_idle: f64,
+    ok: bool,
+}
+
+fn format_thread_entry(t: &qx_win::metrics::ThreadSample) -> String {
+    match (t.name.is_empty(), t.start_address) {
+        (false, Some(addr)) => format!("tid={} name=\"{}\" start=0x{addr:016x}", t.tid, t.name),
+        (false, None) => format!("tid={} name=\"{}\"", t.tid, t.name),
+        (true, Some(addr)) => format!("tid={} start=0x{addr:016x}", t.tid),
+        (true, None) => format!("tid={}", t.tid),
+    }
+}
+
+fn format_thread_list(threads: &[qx_win::metrics::ThreadSample]) -> String {
+    if threads.is_empty() {
+        return "(none)".to_string();
+    }
+    threads
+        .iter()
+        .map(format_thread_entry)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Parses `sample=<iter>` or `sample=<iter> final=1`.
+fn parse_soak_sample_line(line: &str) -> Option<(u64, bool)> {
+    let rest = line.strip_prefix("sample=")?.trim();
+    let mut parts = rest.split_whitespace();
+    let iter = parts.next()?.parse::<u64>().ok()?;
+    let is_final = parts.any(|p| p == "final=1");
+    Some((iter, is_final))
 }
 
 #[derive(Debug, Clone)]
@@ -1263,18 +1319,63 @@ fn evaluate_soak(samples: &[SoakSample], warmup: u64) -> Result<Vec<SoakMetricVe
             SOAK_MAX_USER_GROWTH,
             SOAK_MAX_USER_SLOPE_PER_1K,
         ),
-        check(
-            "threads",
-            "",
-            1.0,
-            measured
-                .iter()
-                .map(|s| f64::from(s.metrics.threads))
-                .collect(),
-            SOAK_MAX_THREADS_GROWTH,
-            SOAK_MAX_THREADS_SLOPE_PER_1K,
-        ),
     ])
+}
+
+/// Evaluates B10 thread-leak gate by comparing multiple idle samples taken after the exact same
+/// quiesced condition at baseline and at the end of the run, failing on ANY retained growth
+/// (`<= 0`, zero allowance), while preserving the active-run peak for visibility in the report.
+fn evaluate_soak_threads_quiesced(
+    samples: &[SoakSample],
+    warmup: u64,
+    baseline_idle: &[u32],
+    end_idle: &[u32],
+) -> Result<SoakThreadVerdict, String> {
+    let measured: Vec<&SoakSample> = samples.iter().filter(|s| s.iter >= warmup).collect();
+    if measured.len() < 2 {
+        return Err(format!(
+            "need at least 2 post-warmup samples (iter >= {warmup}), got {}",
+            measured.len()
+        ));
+    }
+    if baseline_idle.is_empty() || end_idle.is_empty() {
+        return Err(format!(
+            "need quiesced idle thread samples at both baseline (got {}) and end (got {})",
+            baseline_idle.len(),
+            end_idle.len()
+        ));
+    }
+    let mut base_f: Vec<f64> = baseline_idle.iter().map(|&x| f64::from(x)).collect();
+    let mut end_f: Vec<f64> = end_idle.iter().map(|&x| f64::from(x)).collect();
+    let baseline_idle_median = median(&mut base_f);
+    let end_idle_median = median(&mut end_f);
+    let retained_growth = end_idle_median - baseline_idle_median;
+
+    let base_min = baseline_idle.iter().copied().min().unwrap_or(0);
+    let end_min = end_idle.iter().copied().min().unwrap_or(0);
+    let peak_active = measured
+        .iter()
+        .map(|s| s.metrics.threads)
+        .chain(baseline_idle.iter().copied())
+        .chain(end_idle.iter().copied())
+        .max()
+        .unwrap_or(0);
+    let peak_delta_from_idle = f64::from(peak_active) - baseline_idle_median;
+
+    // Zero-growth budget: ANY retained growth at idle fails (no allowance).
+    let eps = 1e-9;
+    let ok = retained_growth <= SOAK_MAX_THREADS_GROWTH + eps && end_min <= base_min;
+
+    Ok(SoakThreadVerdict {
+        baseline_idle_samples: baseline_idle.to_vec(),
+        end_idle_samples: end_idle.to_vec(),
+        baseline_idle_median,
+        end_idle_median,
+        retained_growth,
+        peak_active,
+        peak_delta_from_idle,
+        ok,
+    })
 }
 
 struct ScratchCleanup(PathBuf);
@@ -1475,6 +1576,48 @@ fn cmd_soak(args: &[String]) -> Res<()> {
     let mut last_sampled_iter = 0u64;
     let mut done_iters: Option<u64> = None;
     let mut last_progress = Instant::now();
+    let mut prev_threads: Option<u32> = None;
+    let mut seen_tids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut thread_rise_events: Vec<ThreadRiseEvent> = Vec::new();
+    let mut baseline_idle_threads: Vec<u32> = Vec::new();
+    let mut end_idle_threads: Vec<u32> = Vec::new();
+    let mut baseline_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
+    let mut end_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
+
+    let mut record_thread_rise = |iter: u64, phase: &'static str, count: u32| {
+        let raised = prev_threads.is_some_and(|p| count > p);
+        if prev_threads.is_none() {
+            if let Ok(ts) = qx_win::metrics::process_thread_samples(pid) {
+                for t in &ts {
+                    seen_tids.insert(t.tid);
+                }
+            }
+        } else if raised {
+            let prev = prev_threads.unwrap_or(0);
+            let all = qx_win::metrics::process_thread_samples(pid).unwrap_or_default();
+            let added: Vec<qx_win::metrics::ThreadSample> = all
+                .iter()
+                .filter(|t| !seen_tids.contains(&t.tid))
+                .cloned()
+                .collect();
+            for t in &all {
+                seen_tids.insert(t.tid);
+            }
+            println!(
+                "    [thread rise @ iter {iter} ({phase})]: {prev} -> {count} | new: {}",
+                format_thread_list(&added),
+            );
+            thread_rise_events.push(ThreadRiseEvent {
+                iter,
+                phase,
+                prev_threads: prev,
+                threads: count,
+                added,
+                all,
+            });
+        }
+        prev_threads = Some(count);
+    };
 
     let run_res: Res<()> = (|| {
         loop {
@@ -1483,8 +1626,7 @@ fn cmd_soak(args: &[String]) -> Res<()> {
                 return Err(format!("soak workload verification failed: {err_msg}").into());
             }
             for line in content.lines() {
-                if let Some(val) = line.strip_prefix("sample=")
-                    && let Ok(iter) = val.trim().parse::<u64>()
+                if let Some((iter, is_final)) = parse_soak_sample_line(line)
                     && iter > last_sampled_iter
                 {
                     let snap = qx_win::metrics::process_snapshot(&child, pid)?;
@@ -1494,7 +1636,6 @@ fn cmd_soak(args: &[String]) -> Res<()> {
                     });
                     last_sampled_iter = iter;
                     last_progress = Instant::now();
-                    std::fs::write(&ack_file, iter.to_string())?;
                     println!(
                         "  iter {:>6} ({:>6.1}s): private {:>6.2} MB | handles {:>4} | GDI {:>3} | USER {:>3} | threads {:>2}",
                         iter,
@@ -1505,6 +1646,45 @@ fn cmd_soak(args: &[String]) -> Res<()> {
                         snap.user_objects,
                         snap.threads,
                     );
+                    record_thread_rise(iter, "active", snap.threads);
+
+                    let is_baseline_quiesce = baseline_idle_threads.is_empty() && iter >= warmup;
+                    let is_end_quiesce = is_final || (target_iters > 0 && iter >= target_iters);
+                    if is_baseline_quiesce || is_end_quiesce {
+                        let phase_label = if is_baseline_quiesce && !is_end_quiesce {
+                            "baseline-idle"
+                        } else {
+                            "end-idle"
+                        };
+                        // Pause while the app sits idle in `WaitAck` so elastic background
+                        // workers exit under the exact same idle condition at baseline and end.
+                        std::thread::sleep(SOAK_QUIESCE_WAIT);
+                        let mut idle_counts = Vec::with_capacity(SOAK_QUIESCE_SAMPLES);
+                        for idx in 0..SOAK_QUIESCE_SAMPLES {
+                            if idx > 0 {
+                                std::thread::sleep(SOAK_QUIESCE_STEP);
+                            }
+                            let tcount = qx_win::metrics::count_process_threads(pid)?;
+                            idle_counts.push(tcount);
+                            record_thread_rise(iter, phase_label, tcount);
+                            last_progress = Instant::now();
+                        }
+                        let idle_threads =
+                            qx_win::metrics::process_thread_samples(pid).unwrap_or_default();
+                        println!(
+                            "    [{phase_label} @ iter {iter}]: quiesced threads = {idle_counts:?}"
+                        );
+                        if is_baseline_quiesce {
+                            baseline_idle_threads = idle_counts.clone();
+                            baseline_idle_snapshot = idle_threads.clone();
+                        }
+                        if is_end_quiesce {
+                            end_idle_threads = idle_counts;
+                            end_idle_snapshot = idle_threads;
+                        }
+                    }
+
+                    std::fs::write(&ack_file, iter.to_string())?;
                 } else if let Some(val) = line.strip_prefix("done=")
                     && let Ok(total) = val.trim().parse::<u64>()
                 {
@@ -1563,14 +1743,18 @@ fn cmd_soak(args: &[String]) -> Res<()> {
         return Err("soak workload check failed: dst/soak-seed.txt was not deleted".into());
     }
     let verdicts = evaluate_soak(&samples, warmup).map_err(Box::<dyn std::error::Error>::from)?;
+    let thread_verdict =
+        evaluate_soak_threads_quiesced(&samples, warmup, &baseline_idle_threads, &end_idle_threads)
+            .map_err(Box::<dyn std::error::Error>::from)?;
 
     let mut md = format!(
         "# quad-explorer soak report (B10)\n\n\
          Mode: **{mode_label}**. Completed **{total_iters}** iterations in **{:.1} s** \
-         (warmup ignored: first {warmup} iterations, sampled every {sample_every}; private bytes measured uncompacted without soak-only heap compaction).\n\n\
-         | metric | baseline (@{warmup}) | end | max delta | slope / 1k iters | budget | result |\n\
+         (warmup ignored: first {warmup} iterations, sampled every {sample_every}; private bytes measured uncompacted without soak-only heap compaction; threads compared across {SOAK_QUIESCE_SAMPLES} quiesced idle samples after {} ms at baseline and end with zero retained-growth budget).\n\n\
+         | metric | baseline (@{warmup}) | end | max delta / peak | slope / 1k iters | budget | result |\n\
          |---|---|---|---|---|---|---|\n",
-        elapsed.as_secs_f64()
+        elapsed.as_secs_f64(),
+        SOAK_QUIESCE_WAIT.as_millis()
     );
 
     let mut failures = Vec::new();
@@ -1627,6 +1811,88 @@ fn cmd_soak(args: &[String]) -> Res<()> {
                 fmt_val(v.max_growth_limit),
                 fmt_val(v.slope_limit_per_1k),
             ));
+        }
+    }
+
+    let thread_status = if thread_verdict.ok {
+        "pass"
+    } else {
+        "**FAIL**"
+    };
+    println!(
+        "  {:<14} base {:>5.1} {:?} | end {:>5.1} {:?} | retained {:>+5.1} | peak {} ({:+.1}) | {thread_status}",
+        "threads",
+        thread_verdict.baseline_idle_median,
+        thread_verdict.baseline_idle_samples,
+        thread_verdict.end_idle_median,
+        thread_verdict.end_idle_samples,
+        thread_verdict.retained_growth,
+        thread_verdict.peak_active,
+        thread_verdict.peak_delta_from_idle,
+    );
+    md += &format!(
+        "| threads | {:.1} (idle {:?}) | {:.1} (idle {:?}) | retained {:+.1} (peak {}, {:+.1}) | n/a (quiesced) | retained Δ ≤ 0.0 (zero growth) | {} |\n",
+        thread_verdict.baseline_idle_median,
+        thread_verdict.baseline_idle_samples,
+        thread_verdict.end_idle_median,
+        thread_verdict.end_idle_samples,
+        thread_verdict.retained_growth,
+        thread_verdict.peak_active,
+        thread_verdict.peak_delta_from_idle,
+        thread_status,
+    );
+    if !thread_verdict.ok {
+        let base_tids: std::collections::HashSet<u32> =
+            baseline_idle_snapshot.iter().map(|t| t.tid).collect();
+        let retained_new: Vec<qx_win::metrics::ThreadSample> = end_idle_snapshot
+            .iter()
+            .filter(|t| !base_tids.contains(&t.tid))
+            .cloned()
+            .collect();
+        failures.push(format!(
+            "threads: retained={:+.1} (baseline idle {:?}, end idle {:?}, peak={}, limit Δ ≤ 0.0); new end threads: {}",
+            thread_verdict.retained_growth,
+            thread_verdict.baseline_idle_samples,
+            thread_verdict.end_idle_samples,
+            thread_verdict.peak_active,
+            format_thread_list(&retained_new),
+        ));
+    }
+
+    md += "\n## Thread Rise Diagnostics\n\n";
+    md += &format!(
+        "- Peak thread count observed: **{}** ({:+.1} vs quiesced baseline median {:.1})\n",
+        thread_verdict.peak_active,
+        thread_verdict.peak_delta_from_idle,
+        thread_verdict.baseline_idle_median,
+    );
+    md += &format!(
+        "- Baseline quiesced idle samples: `{:?}` -> {}\n",
+        thread_verdict.baseline_idle_samples,
+        format_thread_list(&baseline_idle_snapshot),
+    );
+    md += &format!(
+        "- End quiesced idle samples: `{:?}` -> {}\n",
+        thread_verdict.end_idle_samples,
+        format_thread_list(&end_idle_snapshot),
+    );
+    if thread_rise_events.is_empty() {
+        md += "- Thread count rises during run: none\n";
+    } else {
+        md += &format!(
+            "- Thread count rises during run: **{}** event(s)\n\n| iter | phase | threads | newly observed threads (TID / name / start address) | all threads at rise |\n|---|---|---|---|---|\n",
+            thread_rise_events.len()
+        );
+        for ev in &thread_rise_events {
+            md += &format!(
+                "| {} | {} | {} -> {} | {} | {} |\n",
+                ev.iter,
+                ev.phase,
+                ev.prev_threads,
+                ev.threads,
+                format_thread_list(&ev.added),
+                format_thread_list(&ev.all),
+            );
         }
     }
 
@@ -1942,15 +2208,71 @@ mod tests {
     }
 
     #[test]
-    fn soak_gate_rejects_any_thread_growth() {
+    fn soak_gate_rejects_any_retained_thread_growth_and_reports_transient_peak() {
+        // 1) Any retained +1 thread across quiesced idle samples MUST fail (zero allowance).
         let samples = vec![
             mk_sample(200, 12.0, 240, 42, 22, 6),
             mk_sample(300, 12.0, 240, 42, 22, 6),
             mk_sample(400, 12.0, 240, 42, 22, 7),
         ];
-        let verdicts = evaluate_soak(&samples, 200).unwrap();
-        let threads = verdicts.iter().find(|v| v.name == "threads").unwrap();
-        assert!(!threads.ok, "thread growth of +1 must fail: {threads:?}");
+        let leak = evaluate_soak_threads_quiesced(&samples, 200, &[6, 6, 6], &[7, 7, 7]).unwrap();
+        assert!(!leak.ok, "retained thread growth of +1 must fail: {leak:?}");
+        assert_eq!(leak.retained_growth, 1.0);
+        assert_eq!(leak.peak_active, 7);
+
+        // Even a +1 shift in two of three end idle samples fails (zero allowance).
+        let leak_partial =
+            evaluate_soak_threads_quiesced(&samples, 200, &[6, 6, 6], &[6, 7, 7]).unwrap();
+        assert!(
+            !leak_partial.ok,
+            "retained median +1 must fail: {leak_partial:?}"
+        );
+
+        // 2) Mid-run transient OS threadpool spike (6 -> 10 -> 6) that quiesces back to exact
+        // baseline across all end idle samples passes while keeping peak visible!
+        let transient = vec![
+            mk_sample(200, 12.0, 240, 42, 22, 6),
+            mk_sample(1400, 12.0, 240, 42, 22, 10),
+            mk_sample(1900, 12.0, 240, 42, 22, 10),
+            mk_sample(2000, 12.0, 240, 42, 22, 6),
+        ];
+        let pass = evaluate_soak_threads_quiesced(&transient, 200, &[6, 6, 6], &[6, 6, 6]).unwrap();
+        assert!(
+            pass.ok,
+            "zero retained growth at idle should pass: {pass:?}"
+        );
+        assert_eq!(pass.retained_growth, 0.0);
+        assert_eq!(pass.peak_active, 10);
+        assert_eq!(pass.peak_delta_from_idle, 4.0);
+
+        // 3) Sample line parser and thread diagnostic formatting (TID + name + hex start address).
+        assert_eq!(parse_soak_sample_line("sample=200"), Some((200, false)));
+        assert_eq!(
+            parse_soak_sample_line("sample=2000 final=1"),
+            Some((2000, true))
+        );
+        let named = qx_win::metrics::ThreadSample {
+            tid: 4242,
+            cycles: 0,
+            created: 0,
+            name: "qx-io-0".to_string(),
+            start_address: Some(0x7ff8_1234_5678),
+        };
+        assert_eq!(
+            format_thread_entry(&named),
+            "tid=4242 name=\"qx-io-0\" start=0x00007ff812345678"
+        );
+        let unnamed = qx_win::metrics::ThreadSample {
+            tid: 9001,
+            cycles: 0,
+            created: 0,
+            name: String::new(),
+            start_address: Some(0x7ff8_abcd_0000),
+        };
+        assert_eq!(
+            format_thread_entry(&unnamed),
+            "tid=9001 start=0x00007ff8abcd0000"
+        );
     }
 
     #[test]

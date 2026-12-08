@@ -19,8 +19,8 @@ use qx_core::{
     CancelToken, ClosedTabHistory, ColumnWidths, ConfigEvent, ConfigPaths, ConfigStartupRequest,
     ConfigStartupResult, ConfigWorker, DEFAULT_CONFIG_SHUTDOWN_TIMEOUT, FolderSet, FolderSetPane,
     IoPool, LayoutMode, LoadEvent, NavKey, PaneLayout, PaneTabs, Rect, SessionPane, SessionState,
-    SessionTab, Settings, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher, WidePath,
-    WindowBounds, evict_excess_hidden_listings, is_valid_folder_set_name, move_selection,
+    SessionTab, Settings, SettingsEdit, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher,
+    WidePath, WindowBounds, evict_excess_hidden_listings, is_valid_folder_set_name, move_selection,
 };
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
@@ -300,6 +300,8 @@ struct App {
     config_paths: Option<ConfigPaths>,
     resolve_default_config: bool,
     config_pending: bool,
+    settings_loaded: bool,
+    session_loaded: bool,
     settings_save_in_flight: bool,
     cli_override: bool,
     user_interacted: bool,
@@ -721,12 +723,16 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         session_write_protected: bool,
         restored_session: Option<SessionState>,
         config_pending: bool,
+        settings_loaded: bool,
+        session_loaded: bool,
     }
     impl StartupResolved {
         fn apply(&mut self, res: Box<ConfigStartupResult>, cli_override: bool, is_soak: bool) {
             self.config_paths = Some(res.paths);
             self.settings = res.settings.value;
             self.settings_write_protected = res.settings.write_protected;
+            self.settings_loaded = true;
+            self.session_loaded = true;
             if let Some(sess_out) = res.session {
                 self.session_write_protected = sess_out.write_protected;
                 if !cli_override
@@ -749,6 +755,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         session_write_protected: false,
         restored_session: None,
         config_pending,
+        settings_loaded: !persistence_enabled,
+        session_loaded: !persistence_enabled,
     };
 
     // Non-blocking poll: if local config already finished while classes registered, use it directly.
@@ -877,6 +885,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         session_write_protected,
         restored_session,
         config_pending,
+        settings_loaded,
+        session_loaded,
     } = resolved;
 
     let mut layout = match restored_session.as_ref() {
@@ -1033,6 +1043,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         config_paths,
         resolve_default_config: config.resolve_default_config,
         config_pending,
+        settings_loaded,
+        session_loaded,
         settings_save_in_flight: false,
         cli_override: config.cli_override,
         user_interacted: false,
@@ -3449,6 +3461,8 @@ fn drain_config_events() {
                     app.config_paths = Some(res.paths);
                     app.settings = res.settings.value;
                     app.settings_write_protected = res.settings.write_protected;
+                    app.settings_loaded = true;
+                    app.session_loaded = true;
                     app.evict_hidden_tabs();
 
                     #[cfg(feature = "soak")]
@@ -3489,31 +3503,60 @@ fn drain_config_events() {
                     }
                 }
             }
-            ConfigEvent::SettingsSaved { paths, result } => match result {
-                Ok(saved_settings) => {
-                    APP.with_borrow_mut(|slot| {
-                        if let Some(app) = slot.as_mut() {
-                            if let Some(p) = paths {
-                                app.config_paths = Some(p);
+            ConfigEvent::SettingsSaved(ev) => {
+                let qx_core::config_worker::SettingsSaveEvent {
+                    paths,
+                    settings_loaded,
+                    write_protected,
+                    reloaded_settings,
+                    result,
+                } = *ev;
+                match result {
+                    Ok(saved_settings) => {
+                        APP.with_borrow_mut(|slot| {
+                            if let Some(app) = slot.as_mut() {
+                                if let Some(p) = paths {
+                                    app.config_paths = Some(p);
+                                }
+                                if settings_loaded {
+                                    app.settings_loaded = true;
+                                }
+                                if let Some(wp) = write_protected {
+                                    app.settings_write_protected = wp;
+                                }
+                                app.settings_save_in_flight = false;
+                                app.settings = saved_settings;
                             }
-                            app.settings_save_in_flight = false;
-                            app.settings = saved_settings;
-                        }
-                    });
-                    rebuild_menu_bar();
-                }
-                Err(e) => {
-                    APP.with_borrow_mut(|slot| {
-                        if let Some(app) = slot.as_mut() {
-                            if let Some(p) = paths {
-                                app.config_paths = Some(p);
+                        });
+                        rebuild_menu_bar();
+                    }
+                    Err(e) => {
+                        let mut should_rebuild_menu = false;
+                        APP.with_borrow_mut(|slot| {
+                            if let Some(app) = slot.as_mut() {
+                                if let Some(p) = paths {
+                                    app.config_paths = Some(p);
+                                }
+                                if settings_loaded {
+                                    app.settings_loaded = true;
+                                }
+                                if let Some(wp) = write_protected {
+                                    app.settings_write_protected = wp;
+                                }
+                                if let Some(reloaded) = reloaded_settings {
+                                    app.settings = reloaded;
+                                    should_rebuild_menu = true;
+                                }
+                                app.settings_save_in_flight = false;
                             }
-                            app.settings_save_in_flight = false;
+                        });
+                        if should_rebuild_menu {
+                            rebuild_menu_bar();
                         }
-                    });
-                    show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                        show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                    }
                 }
-            },
+            }
         }
     }
 }
@@ -3671,6 +3714,34 @@ fn save_current_folder_set(name: &str) -> bool {
             split_y: app.layout.split_y,
             panes,
         };
+        if !is_valid_folder_set_name(&set.name) || set.panes.is_empty() {
+            return Some(Err(
+                "Could not save folder set (invalid name or empty panes).".to_string(),
+            ));
+        }
+
+        let persistent = app.config_paths.is_some() || app.resolve_default_config;
+        if persistent && !app.settings_loaded {
+            // Never overwrite an unloaded settings.toml with defaults: first retry reading the
+            // real file on the config worker, then apply this edit on top of it (or refuse if the
+            // read fails or encounters a newer schema).
+            let override_paths = app.config_paths.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker
+                    .submit_reload_and_edit_settings(override_paths, SettingsEdit::UpsertFolderSet(set))
+                {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not load/save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
+
         // Transactional: mutate ONLY a candidate copy; publish to live settings + menu ONLY after
         // off-UI-thread atomic save succeeds.
         let mut candidate = app.settings.clone();
@@ -3791,6 +3862,25 @@ fn delete_folder_set_by_index(idx: usize) -> bool {
                     .to_string(),
             ));
         }
+        let persistent = app.config_paths.is_some() || app.resolve_default_config;
+        if persistent && !app.settings_loaded {
+            let override_paths = app.config_paths.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker.submit_reload_and_edit_settings(
+                    override_paths,
+                    SettingsEdit::DeleteFolderSetByIndex(idx),
+                ) {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not load/save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
         if idx >= app.settings.folder_sets.len() {
             return None;
         }
@@ -3838,9 +3928,15 @@ fn delete_folder_set_by_index(idx: usize) -> bool {
 }
 
 fn dispatch_command(cmd: usize) {
+    let changes_session = !matches!(
+        cmd,
+        CMD_EXIT | CMD_FOLDER_SET_SAVE | CMD_FOLDER_SET_DELETE_BASE..=6264
+    );
     let active = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
-        app.user_interacted = true;
+        if changes_session {
+            app.user_interacted = true;
+        }
         Some(app.active_pane)
     });
     let Some(active_idx) = active else {
@@ -4412,9 +4508,12 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             // logger on the UI thread during shutdown.
             let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
                 let save = slot.as_ref().and_then(|app| {
+                    // Never overwrite an unloaded session.toml when the user made no changes.
+                    let may_persist_session = app.session_loaded || app.user_interacted;
                     if app.save_session_on_exit
                         && !app.config_pending
                         && !app.session_write_protected
+                        && may_persist_session
                     {
                         let path_opt = app.config_paths.as_ref().map(|p| p.session_path.clone());
                         if path_opt.is_some() || app.resolve_default_config {
@@ -5732,7 +5831,11 @@ fn step_soak() {
                 if let Some(app) = slot.as_mut()
                     && let Some(soak) = app.soak.as_mut()
                 {
-                    soak.write_mark(&format!("sample={iter}"));
+                    if finished {
+                        soak.write_mark(&format!("sample={iter} final=1"));
+                    } else {
+                        soak.write_mark(&format!("sample={iter}"));
+                    }
                     if wait_ack {
                         if soak.ack_timer.is_none() {
                             soak.ack_timer =
@@ -9781,25 +9884,101 @@ mod tests {
     #[test]
     fn config_worker_spawn_failure_keeps_defaults_allows_retry_and_saves_on_exit() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cfg_dir = TempDir::create("qx-spawn-fail-cfg", 0);
         let dir_a = TempDir::create("qx-spawn-fail-a", 1);
+        let dir_b = TempDir::create("qx-spawn-fail-b", 2);
+        let dir_c = TempDir::create("qx-spawn-fail-c", 3);
         let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
-        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
 
-        let fail_spawn = Arc::new(AtomicBool::new(true));
-        let fail_c = Arc::clone(&fail_spawn);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
-            ..Default::default()
+        let make_nonempty_session = || SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.42,
+            split_y: 0.5,
+            active_pane: 1,
+            window: None,
+            panes: vec![
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_b.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_c.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+            ],
         };
 
         let before = qx_win::LiveCounters::snapshot();
+
+        // Sub-case A: pre-existing settings with multiple folder sets + non-default preferences
+        // AND pre-existing nonempty session. Startup spawn fails -> failed retry preserves disk ->
+        // recovered retry reloads the real file, merges the new folder set on top of it, and
+        // closing without session changes leaves session.toml byte-identical.
         {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-a", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let mut existing_settings = Settings {
+                lang: qx_core::Lang::Ko,
+                log_level: log::LevelFilter::Debug,
+                max_cached_hidden_tabs: 48,
+                restore_session: true,
+                ..Settings::default()
+            };
+            assert!(existing_settings.upsert_folder_set(FolderSet {
+                name: "Work".to_string(),
+                layout: LayoutMode::TwoSideBySide,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![
+                    FolderSetPane {
+                        tabs: vec![path_a.clone()],
+                        active_tab: 0,
+                    },
+                    FolderSetPane {
+                        tabs: vec![path_b.clone()],
+                        active_tab: 0,
+                    },
+                ],
+            }));
+            assert!(existing_settings.upsert_folder_set(FolderSet {
+                name: "Personal".to_string(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_c.clone()],
+                    active_tab: 0,
+                }],
+            }));
+            existing_settings.save(&paths.settings_path).unwrap();
+            let orig_settings_bytes = std::fs::read(&paths.settings_path).unwrap();
+
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
             let main_win = create_main_window(
                 StartupConfig {
                     layout: LayoutMode::Single,
-                    paths: vec![path_a],
-                    cli_override: true,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
                     config_paths: Some(paths.clone()),
                     config_hooks,
                     ..StartupConfig::default()
@@ -9809,22 +9988,34 @@ mod tests {
             .unwrap();
             let main_hwnd = main_win.hwnd();
 
-            // Startup worker spawn failed: UI must clear config_pending and stay on defaults.
+            // Startup worker spawn failed: UI must clear config_pending, record unloaded state,
+            // stay on defaults, and leave both files untouched on disk.
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(!app.config_pending);
+                assert!(!app.settings_loaded);
+                assert!(!app.session_loaded);
                 assert!(!app.settings_save_in_flight);
                 assert_eq!(app.settings, Settings::default());
             });
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
             }));
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                orig_settings_bytes
+            );
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes
+            );
 
-            // Folder-set save while spawn still fails: clears in-flight, leaves state/menu untouched.
+            // Folder-set save while spawn still fails: refused, tells user, leaves disk untouched.
             assert!(!save_current_folder_set("RetrySet"));
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(!app.settings_save_in_flight);
+                assert!(!app.settings_loaded);
                 assert!(app.settings.folder_sets.is_empty());
                 assert!(app.file_op_banner.is_visible());
             });
@@ -9832,31 +10023,196 @@ mod tests {
                 qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32),
                 None
             );
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                orig_settings_bytes
+            );
 
-            // Allow worker thread creation again and verify retry succeeds!
+            // Allow worker thread creation again: retry MUST read the real settings.toml first
+            // and merge "RetrySet" on top of it, preserving "Work", "Personal", and preferences!
             fail_spawn.store(false, Ordering::Release);
             assert!(save_current_folder_set("RetrySet"));
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref().is_some_and(|a| {
-                        !a.settings_save_in_flight && a.settings.folder_sets.len() == 1
+                        !a.settings_save_in_flight
+                            && a.settings_loaded
+                            && a.settings.folder_sets.len() == 3
                     })
                 })
             }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.settings.lang, qx_core::Lang::Ko);
+                assert_eq!(app.settings.log_level, log::LevelFilter::Debug);
+                assert_eq!(app.settings.max_cached_hidden_tabs, 48);
+                assert!(app.settings.restore_session);
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Work", "Personal", "RetrySet"]);
+            });
             assert_eq!(
                 qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
                     .as_deref(),
+                Some("Work")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Personal")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 2) as u32
+                )
+                .as_deref(),
                 Some("RetrySet")
             );
 
-            // Exit must still run session save cleanly.
+            // Verify exact settings.toml contents on disk after merge.
+            let disk_settings = Settings::load(&paths.settings_path);
+            assert!(!disk_settings.write_protected);
+            assert_eq!(disk_settings.value.lang, qx_core::Lang::Ko);
+            assert_eq!(disk_settings.value.log_level, log::LevelFilter::Debug);
+            assert_eq!(disk_settings.value.max_cached_hidden_tabs, 48);
+            let disk_names: Vec<&str> = disk_settings
+                .value
+                .folder_sets
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            assert_eq!(disk_names, vec!["Work", "Personal", "RetrySet"]);
+
+            // Close WITHOUT any session/navigation changes: unloaded session.toml MUST stay
+            // byte-identical!
             shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "unloaded session.toml must remain untouched on close when user made no changes"
+            );
         }
 
-        assert!(
-            paths.session_path.is_file(),
-            "exit save must still run after earlier startup worker spawn failure"
-        );
+        // Sub-case B: newer-schema settings.toml (version = 99) + nonempty session.toml.
+        // Startup spawn fails -> worker recovers -> folder-set save refuses to replace the
+        // newer-schema file and marks settings write-protected; close leaves both files exact.
+        {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-b", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let newer_bytes = b"version = 99\nlang = \"ko\"\nfuture_field = \"preserve-me\"\n";
+            std::fs::write(&paths.settings_path, newer_bytes).unwrap();
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            fail_spawn.store(false, Ordering::Release);
+            assert!(save_current_folder_set("ShouldBeRefused"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_write_protected);
+                assert!(app.settings.folder_sets.is_empty());
+                assert!(app.file_op_banner.is_visible());
+            });
+
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                newer_bytes,
+                "newer-schema settings.toml must never be replaced or moved after spawn-failure retry"
+            );
+            assert!(
+                !paths.settings_path.with_extension("toml.v99.bak").exists(),
+                "newer-schema settings.toml must not be backed up/moved"
+            );
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "unloaded session.toml must remain untouched on close without changes"
+            );
+        }
+
+        // Sub-case C: startup spawn fails -> worker recovers -> user explicitly navigates pane 0
+        // (`user_interacted = true`) -> exit DOES persist the user's new session.
+        {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-c", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            fail_spawn.store(false, Ordering::Release);
+            navigate_pane(0, path_b.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            APP.with_borrow(|s| {
+                assert!(s.as_ref().unwrap().user_interacted);
+            });
+
+            shutdown_main_window(main_win);
+            let saved = SessionState::load(&paths.session_path);
+            assert!(saved.existed);
+            assert_eq!(saved.value.layout, LayoutMode::Single);
+            assert_eq!(saved.value.panes.len(), 1);
+            assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        }
+
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
