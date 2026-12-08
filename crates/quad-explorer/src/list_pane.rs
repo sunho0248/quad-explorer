@@ -144,6 +144,7 @@ pub struct InlineRename {
     pub orig_proc: WNDPROC,
     pub old_name: Vec<u16>,
     pub parent_path: WidePath,
+    pub expected_identity: Option<qx_core::file_ops::VerifiedIdentity>,
 }
 
 impl Drop for InlineRename {

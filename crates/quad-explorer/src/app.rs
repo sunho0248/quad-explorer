@@ -13,13 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
-use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply};
+use qx_core::file_ops::{
+    FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity, snapshot_items_identities,
+};
 use qx_core::{
     ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey, PaneLayout,
     PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
     evict_excess_hidden_listings, move_selection,
 };
-use qx_win::shell_ops::show_windows_context_menu;
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
     client_to_screen, confirm_yes_no_default_no, defer_window_positions, drag_threshold,
@@ -113,6 +114,7 @@ const CMD_WINDOWS_MENU: usize = 5012;
 #[derive(Debug, Clone)]
 struct ClipboardItems {
     items: Vec<(WidePath, Vec<u16>)>,
+    expected_identities: Vec<Option<VerifiedIdentity>>,
     is_cut: bool,
 }
 
@@ -120,7 +122,9 @@ struct ClipboardItems {
 struct InternalDrag {
     src_pane_idx: usize,
     src_path: WidePath,
+    src_local_dir: Option<Vec<u16>>,
     items: Vec<Vec<u16>>,
+    expected_identities: Vec<Option<VerifiedIdentity>>,
     clicked_row: usize,
     preserve_multi_until_up: bool,
     start_screen: POINT,
@@ -1560,11 +1564,32 @@ fn close_all_inline_renames() {
     drop(taken);
 }
 
+fn snapshot_pane_item_identities(
+    local_dir: Option<&[u16]>,
+    names: &[Vec<u16>],
+) -> Vec<Option<VerifiedIdentity>> {
+    let Some(dir) = local_dir else {
+        return Vec::new();
+    };
+    let Ok(wp) = WidePath::from_utf16(dir) else {
+        return Vec::new();
+    };
+    snapshot_items_identities(&wp, names)
+}
+
 fn submit_file_op(request: FileOpRequest) {
+    submit_file_op_with_identities(request, Vec::new());
+}
+
+fn submit_file_op_with_identities(
+    request: FileOpRequest,
+    expected_identities: Vec<Option<VerifiedIdentity>>,
+) {
     let _ = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let opts = FileOpOptions {
             owner_hwnd_raw: app.main_hwnd.0 as usize,
+            expected_identities,
             ..Default::default()
         };
         Some(app.file_ops.submit(request, opts))
@@ -1572,20 +1597,30 @@ fn submit_file_op(request: FileOpRequest) {
 }
 
 fn copy_or_cut_selected(pane_index: usize, is_cut: bool) {
-    APP.with_borrow_mut(|slot| {
-        let Some(app) = slot.as_mut() else {
-            return;
-        };
-        let Some(pane) = app.panes.get(pane_index) else {
-            return;
-        };
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
         let parent = pane.path().clone();
+        let local_dir = pane.listing().local_dir.clone();
         let names = pane.selected_entry_names();
         if names.is_empty() {
-            return;
+            return None;
         }
-        let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
-        app.clipboard = Some(ClipboardItems { items, is_cut });
+        Some((parent, local_dir, names))
+    });
+    let Some((parent, local_dir, names)) = info else {
+        return;
+    };
+    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
+    let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() {
+            app.clipboard = Some(ClipboardItems {
+                items,
+                expected_identities,
+                is_cut,
+            });
+        }
     });
 }
 
@@ -1597,26 +1632,33 @@ fn paste_into_pane(pane_index: usize) {
         if clip.items.is_empty() {
             return None;
         }
+        let ids = clip.expected_identities;
         if clip.is_cut {
             app.clipboard = None;
-            Some(FileOpRequest::Move {
-                items: clip.items,
-                dst_dir: dst,
-            })
+            Some((
+                FileOpRequest::Move {
+                    items: clip.items,
+                    dst_dir: dst,
+                },
+                ids,
+            ))
         } else {
-            Some(FileOpRequest::Copy {
-                items: clip.items,
-                dst_dir: dst,
-            })
+            Some((
+                FileOpRequest::Copy {
+                    items: clip.items,
+                    dst_dir: dst,
+                },
+                ids,
+            ))
         }
     });
-    if let Some(r) = req {
-        submit_file_op(r);
+    if let Some((r, ids)) = req {
+        submit_file_op_with_identities(r, ids);
     }
 }
 
 fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
-    let req = APP.with_borrow(|slot| {
+    let info = APP.with_borrow(|slot| {
         let app = slot.as_ref()?;
         let visible = app.visible_panes.min(app.panes.len());
         if visible < 2 || src_pane_index >= visible {
@@ -1626,27 +1668,31 @@ fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
         let src_pane = app.panes.get(src_pane_index)?;
         let dst_pane = app.panes.get(dst_pane_index)?;
         let parent = src_pane.path().clone();
+        let local_dir = src_pane.listing().local_dir.clone();
         let dst = dst_pane.path().clone();
         let names = src_pane.selected_entry_names();
         if names.is_empty() {
             return None;
         }
-        let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
-        Some(if is_move {
-            FileOpRequest::Move {
-                items,
-                dst_dir: dst,
-            }
-        } else {
-            FileOpRequest::Copy {
-                items,
-                dst_dir: dst,
-            }
-        })
+        Some((parent, local_dir, dst, names))
     });
-    if let Some(r) = req {
-        submit_file_op(r);
-    }
+    let Some((parent, local_dir, dst, names)) = info else {
+        return;
+    };
+    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
+    let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
+    let req = if is_move {
+        FileOpRequest::Move {
+            items,
+            dst_dir: dst,
+        }
+    } else {
+        FileOpRequest::Copy {
+            items,
+            dst_dir: dst,
+        }
+    };
+    submit_file_op_with_identities(req, expected_identities);
 }
 
 fn delete_selected(pane_index: usize, permanent: bool) {
@@ -1654,17 +1700,21 @@ fn delete_selected(pane_index: usize, permanent: bool) {
         let app = slot.as_ref()?;
         let pane = app.panes.get(pane_index)?;
         let parent = pane.path().clone();
+        let local_dir = pane.listing().local_dir.clone();
         let names = pane.selected_entry_names();
         if names.is_empty() {
             return None;
         }
-        let items: Vec<(WidePath, Vec<u16>)> =
-            names.into_iter().map(|n| (parent.clone(), n)).collect();
-        Some((app.main_hwnd, items))
+        Some((app.main_hwnd, parent, local_dir, names))
     });
-    let Some((owner, items)) = info else {
+    let Some((owner, parent, local_dir, names)) = info else {
         return;
     };
+
+    // Snapshot verified parent + item File IDs BEFORE any confirmation dialog or queue wait so
+    // retargeting a parent junction or replacing an item during confirmation skips safely.
+    let expected_identities = snapshot_pane_item_identities(local_dir.as_deref(), &names);
+    let items: Vec<(WidePath, Vec<u16>)> = names.into_iter().map(|n| (parent.clone(), n)).collect();
 
     if permanent {
         let msg = if items.len() == 1 {
@@ -1687,9 +1737,15 @@ fn delete_selected(pane_index: usize, permanent: bool) {
         if !confirm_yes_no_default_no(owner, &title_w, &msg_w) {
             return;
         }
-        submit_file_op(FileOpRequest::PermanentDelete { items });
+        submit_file_op_with_identities(
+            FileOpRequest::PermanentDelete { items },
+            expected_identities,
+        );
     } else {
-        submit_file_op(FileOpRequest::RecycleBinDelete { items });
+        submit_file_op_with_identities(
+            FileOpRequest::RecycleBinDelete { items },
+            expected_identities,
+        );
     }
 }
 
@@ -1719,12 +1775,14 @@ fn start_inline_rename(pane_index: usize) {
         let app = slot.as_mut()?;
         let pane = app.panes.get_mut(pane_index)?;
         let (row, old_name, is_dir) = pane.selected_single_entry()?;
+        let local_dir = pane.listing().local_dir.clone();
         let sync = pane.select_row(Some(row), &app.theme);
         let rc = pane.rename_edit_rect(row, &app.theme)?;
         Some((
             pane.id,
             pane.hwnd(),
             pane.path().clone(),
+            local_dir,
             old_name,
             is_dir,
             rc,
@@ -1732,9 +1790,15 @@ fn start_inline_rename(pane_index: usize) {
             sync,
         ))
     });
-    let Some((pane_id, pane_hwnd, parent_path, old_name, is_dir, rc, font, sync)) = plan else {
+    let Some((pane_id, pane_hwnd, parent_path, local_dir, old_name, is_dir, rc, font, sync)) = plan
+    else {
         return;
     };
+    let expected_identity =
+        snapshot_pane_item_identities(local_dir.as_deref(), std::slice::from_ref(&old_name))
+            .into_iter()
+            .next()
+            .flatten();
     if let Some(s) = sync {
         s.apply();
     }
@@ -1768,6 +1832,7 @@ fn start_inline_rename(pane_index: usize) {
         orig_proc,
         old_name: old_name.clone(),
         parent_path,
+        expected_identity,
     };
 
     let installed = APP.with_borrow_mut(|slot| {
@@ -1819,6 +1884,7 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
     };
     let parent = inline.parent_path.clone();
     let old_name = inline.old_name.clone();
+    let expected_identity = inline.expected_identity;
     drop(inline);
 
     if refocus_pane {
@@ -1830,11 +1896,14 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
         && !new_name.is_empty()
         && new_name != old_name
     {
-        submit_file_op(FileOpRequest::Rename {
-            parent,
-            old_name,
-            new_name,
-        });
+        submit_file_op_with_identities(
+            FileOpRequest::Rename {
+                parent,
+                old_name,
+                new_name,
+            },
+            vec![expected_identity],
+        );
     }
 }
 
@@ -1906,10 +1975,19 @@ fn select_all_in_pane(pane_index: usize) {
 }
 
 fn open_windows_shell_menu(pane_index: usize, screen_pt: POINT) {
-    let info = APP.with_borrow(|slot| {
-        let app = slot.as_ref()?;
-        let pane = app.panes.get(pane_index)?;
-        let parent = pane.path();
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let Some(pane) = app.panes.get(pane_index) else {
+            return;
+        };
+        let verified_parent = pane
+            .listing()
+            .local_dir
+            .as_deref()
+            .and_then(|d| WidePath::from_utf16(d).ok());
+        let parent = verified_parent.as_ref().unwrap_or_else(|| pane.path());
         let names = pane.selected_entry_names();
         let plain_paths: Vec<WideCString> = if names.is_empty() {
             parent.plain_shell_cstr().into_iter().collect()
@@ -1920,14 +1998,13 @@ fn open_windows_shell_menu(pane_index: usize, screen_pt: POINT) {
                 .collect()
         };
         if plain_paths.is_empty() {
-            return None;
+            return;
         }
-        Some((app.main_hwnd, plain_paths))
+        // Runs off the UI thread on the dedicated STA `"qx-shell"` thread (§3.3) so a slow or
+        // broken third-party shell extension can never stall the main window or block shutdown.
+        app.icons
+            .show_context_menu(screen_pt.x, screen_pt.y, plain_paths);
     });
-    let Some((owner, plain_paths)) = info else {
-        return;
-    };
-    let _ = show_windows_context_menu(owner, screen_pt.x, screen_pt.y, &plain_paths);
 }
 
 fn show_pane_context_menu(pane_index: usize, screen_pt: POINT, on_row: bool) {
@@ -2294,6 +2371,10 @@ fn update_internal_drag(screen_pt: POINT) {
                 return Vec::new();
             }
             drag.active = true;
+            if drag.expected_identities.is_empty() {
+                drag.expected_identities =
+                    snapshot_pane_item_identities(drag.src_local_dir.as_deref(), &drag.items);
+            }
         }
 
         let main_pt = screen_to_client(app.main_hwnd, screen_pt);
@@ -2398,17 +2479,21 @@ fn finish_internal_drag() {
                     .into_iter()
                     .map(|n| (drag.src_path.clone(), n))
                     .collect();
-                req = Some(if drag.is_copy {
-                    FileOpRequest::Copy {
-                        items,
-                        dst_dir: dst,
-                    }
-                } else {
-                    FileOpRequest::Move {
-                        items,
-                        dst_dir: dst,
-                    }
-                });
+                let ids = drag.expected_identities;
+                req = Some((
+                    if drag.is_copy {
+                        FileOpRequest::Copy {
+                            items,
+                            dst_dir: dst,
+                        }
+                    } else {
+                        FileOpRequest::Move {
+                            items,
+                            dst_dir: dst,
+                        }
+                    },
+                    ids,
+                ));
             }
         } else if drag.preserve_multi_until_up
             && let Some(pane) = app.panes.get_mut(drag.src_pane_idx)
@@ -2427,8 +2512,8 @@ fn finish_internal_drag() {
         for h in dirty {
             invalidate_rect(h, None);
         }
-        if let Some(r) = req {
-            submit_file_op(r);
+        if let Some((r, ids)) = req {
+            submit_file_op_with_identities(r, ids);
         }
     }
 }
@@ -3184,7 +3269,9 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                             app.drag = Some(InternalDrag {
                                 src_pane_idx: pane_idx,
                                 src_path: pane.path().clone(),
+                                src_local_dir: pane.listing().local_dir.clone(),
                                 items,
+                                expected_identities: Vec::new(),
                                 clicked_row: row,
                                 preserve_multi_until_up: already_multi,
                                 start_screen: screen_pt,
@@ -5777,7 +5864,9 @@ mod tests {
             app.drag = Some(InternalDrag {
                 src_pane_idx: 0,
                 src_path: wp_a.clone(),
+                src_local_dir: app.panes[0].listing().local_dir.clone(),
                 items: vec!["beta.txt".encode_utf16().collect()],
+                expected_identities: Vec::new(),
                 clicked_row: 0,
                 preserve_multi_until_up: false,
                 start_screen: POINT { x: 0, y: 0 },
@@ -5928,8 +6017,15 @@ mod tests {
                 is_warning: true,
                 unmoved_created_copies: vec![qx_core::file_ops::CreatedDestRecord {
                     parent: WidePath::from_os_str(dir.0.as_os_str()).unwrap(),
+                    parent_identity: (1, [1u8; 16]),
                     leaf_name: "x.txt".encode_utf16().collect(),
+                    item_identity: (1, [2u8; 16]),
                     is_dir: false,
+                    expected_size: 0,
+                    expected_change_time: 0,
+                    expected_last_write_time: 0,
+                    expected_streams: None,
+                    expected_was_readonly: false,
                 }],
             };
             assert_eq!(
@@ -6056,6 +6152,102 @@ mod tests {
             qx_win::LiveCounters::snapshot(),
             before,
             "debug RAII counters leaked after repeated UI file operations"
+        );
+    }
+
+    /// Closing the main app window while a `FileOpQueue` operation is stalled in
+    /// blocking work must return within the bounded shutdown timeout instead of hanging the UI.
+    #[test]
+    fn closing_app_during_stalled_file_op_returns_within_bound() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let root = TempDir::create("qx-ui-stall-close", 0);
+        let src = root.0.join("src");
+        let dst = root.0.join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("hang.txt"), b"hang").unwrap();
+
+        let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
+        let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![wp_src.clone()],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+
+        let gate = Arc::new((
+            std::sync::Mutex::new((false, false)),
+            std::sync::Condvar::new(),
+        ));
+        let gate_hook = Arc::clone(&gate);
+        APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut().unwrap();
+            let opts = FileOpOptions {
+                hooks: qx_core::file_ops::FileOpTestHooks {
+                    before_child_open: Some(Arc::new(move |_| {
+                        let (lock, cvar) = &*gate_hook;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.0 = true;
+                        cvar.notify_all();
+                        let _g = cvar
+                            .wait_while(st, |s| !s.1)
+                            .unwrap_or_else(|e| e.into_inner());
+                    })),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let _ = app.file_ops.submit(
+                FileOpRequest::Copy {
+                    items: vec![(wp_src.clone(), "hang.txt".encode_utf16().collect())],
+                    dst_dir: wp_dst.clone(),
+                },
+                opts,
+            );
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (st, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.0)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(st.0, "file-op worker never reached stalled hook");
+        }
+
+        let t0 = Instant::now();
+        shutdown_main_window(main_win);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "app close hung while file operation was stalled ({elapsed:?})"
+        );
+
+        // Unblock detached worker so live counters return cleanly to baseline.
+        {
+            let (lock, cvar) = &*gate;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while qx_win::LiveCounters::snapshot() != before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        qx_win::uia::disconnect_all();
+        assert_eq!(
+            qx_win::LiveCounters::snapshot(),
+            before,
+            "counters must return to baseline after detached worker finishes"
         );
     }
 }

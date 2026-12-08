@@ -9,20 +9,23 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use qx_win::OwnedThread;
+use qx_win::{OwnedThread, WinHandle};
 
 use crate::WidePath;
 use crate::file_ops::{
     ConflictChoice, ConflictDecision, CreatedDestRecord, FileOpCallbacks, FileOpOptions,
     FileOpPrompt, FileOpReport, NonRecyclableDecision, OpKind, ProgressUpdate, PromptReply,
     ReadOnlyDecision, alloc_op_id, cleanup_unmoved_destination_copies, copy_items,
-    create_new_folder, move_items, permanent_delete, recycle_bin_delete, rename_entry,
+    create_new_folder, move_items, permanent_delete, recycle_bin_delete, rename_entry_verified,
 };
 
 /// The file-operation worker thread exits after this long with an empty queue (keeps B6 <= 6).
 const IDLE_EXIT: Duration = Duration::from_secs(2);
+/// Maximum time `FileOpQueue::drop` waits for an active operation to unwind before detaching a
+/// stuck worker thread (matches the bounded-shutdown guarantee of `IoPool` and `ShellThread`).
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Request submitted to `FileOpQueue`.
 #[derive(Clone)]
@@ -114,6 +117,7 @@ struct SharedState {
     jobs: VecDeque<QueuedJob>,
     active_cancel: Option<Arc<AtomicBool>>,
     active_prompt: Option<Arc<PendingPrompt>>,
+    active_thread: Option<Arc<WinHandle>>,
     stop: bool,
     worker_alive: bool,
 }
@@ -124,6 +128,7 @@ struct Shared {
 }
 
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+type DoneSignal = Arc<(Mutex<bool>, Condvar)>;
 
 /// Dedicated on-demand single-queue file operation manager.
 pub struct FileOpQueue {
@@ -131,11 +136,19 @@ pub struct FileOpQueue {
     tx: mpsc::Sender<FileOpEvent>,
     rx: mpsc::Receiver<FileOpEvent>,
     wake: WakeFn,
-    worker: Option<OwnedThread>,
+    shutdown_timeout: Duration,
+    worker: Option<(OwnedThread, DoneSignal)>,
 }
 
 impl FileOpQueue {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_shutdown_timeout(wake, DEFAULT_SHUTDOWN_TIMEOUT)
+    }
+
+    pub fn with_shutdown_timeout(
+        wake: impl Fn() + Send + Sync + 'static,
+        shutdown_timeout: Duration,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             shared: Arc::new(Shared {
@@ -145,6 +158,7 @@ impl FileOpQueue {
             tx,
             rx,
             wake: Arc::new(wake),
+            shutdown_timeout,
             worker: None,
         }
     }
@@ -175,15 +189,17 @@ impl FileOpQueue {
         };
 
         if need_spawn {
-            // Reap any previously exited thread handle cleanly before spawning a new one.
-            self.worker = None;
+            // Reap any previously exited thread handle cleanly (bounded) before spawning a new one.
+            self.join_or_detach_worker();
             let shared = Arc::clone(&self.shared);
             let tx = self.tx.clone();
             let wake = Arc::clone(&self.wake);
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let done_for_worker = Arc::clone(&done);
             match OwnedThread::spawn("qx-file-ops", move || {
-                worker_loop(shared, tx, wake);
+                worker_loop(shared, tx, wake, done_for_worker);
             }) {
-                Ok(t) => self.worker = Some(t),
+                Ok(t) => self.worker = Some((t, done)),
                 Err(e) => {
                     log::error!("failed to spawn qx-file-ops worker: {e}");
                     let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,34 +210,101 @@ impl FileOpQueue {
         (op_id, cancel)
     }
 
-    /// Cancels the currently running operation (and unblocks any pending prompt with `Cancel`).
+    /// Cancels the currently running operation (unblocks any pending prompt and requests
+    /// `CancelSynchronousIo` on the worker thread).
     pub fn cancel_current(&self) {
-        let (cancel, prompt) = {
+        let (cancel, prompt, thread) = {
             let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.active_cancel.clone(), st.active_prompt.clone())
+            (
+                st.active_cancel.clone(),
+                st.active_prompt.clone(),
+                st.active_thread.clone(),
+            )
         };
         if let Some(c) = cancel {
             c.store(true, Ordering::Release);
         }
         if let Some(p) = prompt {
             p.reply(cancel_reply_for(&p.prompt));
+        }
+        if let Some(th) = thread {
+            let _ = th.cancel_synchronous_io();
         }
     }
 
     /// Cancels the currently active operation and drops all queued waiting operations.
     pub fn cancel_all(&self) {
-        let (cancel, prompt) = {
+        let (cancel, prompt, thread) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             for j in st.jobs.drain(..) {
                 j.cancel.store(true, Ordering::Release);
             }
-            (st.active_cancel.clone(), st.active_prompt.clone())
+            (
+                st.active_cancel.clone(),
+                st.active_prompt.clone(),
+                st.active_thread.clone(),
+            )
         };
         if let Some(c) = cancel {
             c.store(true, Ordering::Release);
         }
         if let Some(p) = prompt {
             p.reply(cancel_reply_for(&p.prompt));
+        }
+        if let Some(th) = thread {
+            let _ = th.cancel_synchronous_io();
+        }
+    }
+
+    /// Waits up to `self.shutdown_timeout` for the worker thread to exit, issuing
+    /// `CancelSynchronousIo` periodically; detaches the thread if it remains stuck in an
+    /// uninterruptible kernel call so UI shutdown never hangs.
+    fn join_or_detach_worker(&mut self) {
+        let Some((thread, done)) = self.worker.take() else {
+            return;
+        };
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let (lock, cvar) = &*done;
+        let mut finished = false;
+        loop {
+            let (prompt, active_thread) = {
+                let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.active_prompt.clone(), st.active_thread.clone())
+            };
+            if let Some(p) = prompt {
+                p.reply(cancel_reply_for(&p.prompt));
+            }
+            if let Some(th) = active_thread {
+                let _ = th.cancel_synchronous_io();
+            }
+
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                finished = true;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(25));
+            let (after, _) = cvar
+                .wait_timeout_while(guard, slice, |d| !*d)
+                .unwrap_or_else(|e| e.into_inner());
+            if *after {
+                finished = true;
+                break;
+            }
+        }
+
+        if finished {
+            let _ = thread.join();
+        } else {
+            log::warn!(
+                "qx-file-ops worker stayed blocked past {:?} at shutdown; detaching it",
+                self.shutdown_timeout
+            );
+            thread.detach_stuck();
         }
     }
 
@@ -258,9 +341,7 @@ impl Drop for FileOpQueue {
         if let Some(p) = prompt {
             p.reply(cancel_reply_for(&p.prompt));
         }
-        if let Some(t) = self.worker.take() {
-            let _ = t.join();
-        }
+        self.join_or_detach_worker();
     }
 }
 
@@ -334,17 +415,33 @@ impl FileOpCallbacks for QueueCallbacks<'_> {
     }
 }
 
-fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn) {
-    struct AliveGuard(Arc<Shared>);
+fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn, done: DoneSignal) {
+    struct AliveGuard {
+        shared: Arc<Shared>,
+        done: DoneSignal,
+    }
     impl Drop for AliveGuard {
         fn drop(&mut self) {
-            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_cancel = None;
-            st.active_prompt = None;
-            st.worker_alive = false;
+            {
+                let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_cancel = None;
+                st.active_prompt = None;
+                st.active_thread = None;
+                st.worker_alive = false;
+            }
+            let (lock, cvar) = &*self.done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
         }
     }
-    let _guard = AliveGuard(Arc::clone(&shared));
+    let _guard = AliveGuard {
+        shared: Arc::clone(&shared),
+        done,
+    };
+    if let Ok(th) = WinHandle::open_current_thread() {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_thread = Some(Arc::new(th));
+    }
 
     loop {
         let (job, remaining_queued) = {
@@ -442,7 +539,8 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn)
                     unmoved_created_copies: Vec::new(),
                     dst_display: None,
                 };
-                match rename_entry(&parent, &old_name, &new_name) {
+                let expected_id = job.options.expected_identities.first().copied().flatten();
+                match rename_entry_verified(&parent, &old_name, &new_name, expected_id) {
                     Ok(_) => rep.succeeded = 1,
                     Err(e) => {
                         let code = match e {

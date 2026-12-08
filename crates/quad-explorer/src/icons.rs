@@ -48,6 +48,11 @@ enum Job {
         path: Vec<u16>,
         ext_path: WideCString,
     },
+    ContextMenu {
+        screen_x: i32,
+        screen_y: i32,
+        plain_paths: Vec<WideCString>,
+    },
 }
 
 /// Shell reply. `Icon` (HICON) and the image list are process-wide handles, so they may cross
@@ -67,6 +72,7 @@ enum Reply {
 struct Queue {
     jobs: VecDeque<Job>,
     file_jobs: usize,
+    context_menu_active: bool,
     stop: bool,
     exited: bool,
 }
@@ -122,6 +128,12 @@ impl ShellThread {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.exited || q.stop {
             return Err(job);
+        }
+        if matches!(job, Job::ContextMenu { .. }) {
+            if q.context_menu_active {
+                return Ok(None);
+            }
+            q.context_menu_active = true;
         }
         let mut evicted = None;
         if matches!(job, Job::File { .. }) {
@@ -230,6 +242,24 @@ fn shell_loop(shared: &Shared, tx: &mpsc::Sender<Reply>, wake: &Wake) {
                 path,
                 icon: file_small_icon(&ext_path),
             },
+            Job::ContextMenu {
+                screen_x,
+                screen_y,
+                plain_paths,
+            } => {
+                struct MenuActiveGuard<'a>(&'a Shared);
+                impl Drop for MenuActiveGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut q = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.context_menu_active = false;
+                    }
+                }
+                let _menu_guard = MenuActiveGuard(shared);
+                let _ =
+                    qx_win::shell_ops::show_windows_context_menu(screen_x, screen_y, &plain_paths);
+                idle_since = Instant::now();
+                continue;
+            }
         };
         if tx.send(reply).is_err() {
             return;
@@ -408,6 +438,24 @@ impl IconCache {
             Some(&(list, index, _)) => RowIcon::System(list, index),
             None => RowIcon::None,
         }
+    }
+
+    /// Displays the native Windows shell context menu (`IContextMenu3`) off the UI thread on the
+    /// dedicated STA `"qx-shell"` thread (§3.3). Returns immediately without blocking UI input.
+    pub fn show_context_menu(
+        &mut self,
+        screen_x: i32,
+        screen_y: i32,
+        plain_paths: Vec<WideCString>,
+    ) {
+        if plain_paths.is_empty() {
+            return;
+        }
+        self.submit(Job::ContextMenu {
+            screen_x,
+            screen_y,
+            plain_paths,
+        });
     }
 
     /// Moves shell replies into the caches. Returns `true` if anything new can be drawn.
@@ -640,5 +688,51 @@ mod tests {
         );
         let handles1 = qx_win::metrics::current_process_handle_count().unwrap();
         assert!(handles1 <= handles0 + 2, "handles {handles0} -> {handles1}");
+    }
+
+    /// The native Windows shell context menu runs off the UI thread on `"qx-shell"`, returns
+    /// immediately to the UI caller, clears its active guard when finished, and returns all
+    /// RAII counters cleanly to baseline on drop.
+    #[test]
+    fn context_menu_runs_off_ui_thread_and_returns_counters_to_baseline() {
+        let _guard = crate::app::UI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let mut cache = IconCache::new(Arc::new(|| {}));
+            let missing =
+                WideCString::new(r"C:\qx_nonexistent_context_menu_probe_9f8e7d6c.bin").unwrap();
+            let t0 = Instant::now();
+            cache.show_context_menu(0, 0, vec![missing]);
+            assert!(
+                t0.elapsed() < Duration::from_millis(50),
+                "show_context_menu must not block the UI thread"
+            );
+
+            // Wait for the `"qx-shell"` STA worker to process the job and clear `context_menu_active`.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut cleared = false;
+            while Instant::now() < deadline {
+                if let Some(ref sh) = cache.shell {
+                    let q = sh.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if !q.context_menu_active && q.jobs.is_empty() {
+                        cleared = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                cleared,
+                "qx-shell thread must complete context menu job and clear active guard"
+            );
+        }
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.threads, before.threads);
+        assert_eq!(after.com_inits, before.com_inits);
+        assert_eq!(after.windows, before.windows);
+        assert_eq!(after.menus, before.menus);
+        assert_eq!(after.pidls, before.pidls);
     }
 }

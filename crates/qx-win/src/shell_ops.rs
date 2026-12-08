@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{
     SHQueryRecycleBinW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_USERDATA, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WS_POPUP,
+    DefWindowProcW, GWLP_USERDATA, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM,
+    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, implement};
 
@@ -599,10 +599,11 @@ extern "system" fn shell_menu_host_wndproc(
 /// Shows the native Windows shell context menu (`IContextMenu` / `IContextMenu3`) for `plain_paths`
 /// (all items must share the same parent folder) at `(screen_x, screen_y)` (§3.3).
 ///
-/// Runs only when explicitly invoked ("Windows menu" or Shift+right-click). Destroys the popup
-/// menu, drops all COM objects and PIDLs, and calls `CoFreeUnusedLibrariesEx` before returning.
+/// Must be called on an STA shell thread (never the UI thread). Uses an unowned `WS_POPUP |
+/// WS_EX_TOOLWINDOW` helper window created on the calling STA thread so the shell thread never
+/// attaches its input queue to the main UI window. Destroys the popup menu and helper window,
+/// drops all COM objects and PIDLs, and calls `CoFreeUnusedLibrariesEx` before returning.
 pub fn show_windows_context_menu(
-    owner_hwnd: HWND,
     screen_x: i32,
     screen_y: i32,
     plain_paths: &[WideCString],
@@ -645,10 +646,31 @@ pub fn show_windows_context_menu(
             }
         }
 
+        let class_name = WideCString::new(SHELL_MENU_HOST_CLASS)?;
+        register_window_class(
+            &class_name,
+            Some(shell_menu_host_wndproc),
+            Default::default(),
+            SharedCursor::arrow()?,
+        )?;
+        let helper_win = OwnedWindow::create(&WindowSpec {
+            ex_style: WS_EX_TOOLWINDOW,
+            class_name: &class_name,
+            title: WideCStr::empty(),
+            style: WS_POPUP,
+            x: screen_x,
+            y: screen_y,
+            width: 0,
+            height: 0,
+            parent: None,
+            child_id: None,
+            create_param: None,
+        })?;
+        let host_hwnd = helper_win.hwnd();
+
         // SAFETY: `parent_folder` and `child_ptrs` are valid on this STA thread.
-        let cm: IContextMenu =
-            unsafe { parent_folder.GetUIObjectOf(owner_hwnd, &child_ptrs, None) }
-                .map_err(|e| WinError::from_windows(&e))?;
+        let cm: IContextMenu = unsafe { parent_folder.GetUIObjectOf(host_hwnd, &child_ptrs, None) }
+            .map_err(|e| WinError::from_windows(&e))?;
         let cm3 = cm.cast::<IContextMenu3>().ok();
         let cm2 = if cm3.is_none() {
             cm.cast::<IContextMenu2>().ok()
@@ -673,27 +695,6 @@ pub fn show_windows_context_menu(
             return Err(WinError(hr.0 as u32));
         }
 
-        let class_name = WideCString::new(SHELL_MENU_HOST_CLASS)?;
-        register_window_class(
-            &class_name,
-            Some(shell_menu_host_wndproc),
-            Default::default(),
-            SharedCursor::arrow()?,
-        )?;
-        let helper_win = OwnedWindow::create(&WindowSpec {
-            ex_style: WINDOW_EX_STYLE::default(),
-            class_name: &class_name,
-            title: WideCStr::empty(),
-            style: WS_POPUP,
-            x: screen_x,
-            y: screen_y,
-            width: 0,
-            height: 0,
-            parent: Some(owner_hwnd),
-            child_id: None,
-            create_param: None,
-        })?;
-
         let fwd = ContextMenuForwarder { cm2, cm3 };
         // Guard unconditionally clears `GWLP_USERDATA` before `fwd` drops.
         struct UserDataGuard(HWND);
@@ -708,30 +709,35 @@ pub fn show_windows_context_menu(
         // SAFETY: `helper_win` is owned by us on this thread; `fwd` outlives `TrackPopupMenuEx`.
         unsafe {
             let _ = SetWindowLongPtrW(
-                helper_win.hwnd(),
+                host_hwnd,
                 GWLP_USERDATA,
                 (&fwd as *const ContextMenuForwarder) as isize,
             );
         }
-        let _ud_guard = UserDataGuard(helper_win.hwnd());
+        let _ud_guard = UserDataGuard(host_hwnd);
 
-        // SAFETY: Bring owner to foreground so menu dismisses cleanly on outside click.
+        // SAFETY: Bring our STA-owned host window to foreground so menu dismisses cleanly on
+        // outside clicks without attaching to the main UI thread's input queue.
         unsafe {
-            let _ = SetForegroundWindow(owner_hwnd);
+            let _ = SetForegroundWindow(host_hwnd);
         }
-        // SAFETY: `menu` and `helper_win` are valid; `TPM_RETURNCMD` returns selected ID.
+        // SAFETY: `menu` and `host_hwnd` are valid; `TPM_RETURNCMD` returns selected ID.
         let chosen = unsafe {
             TrackPopupMenuEx(
                 menu.as_raw(),
                 (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                 screen_x,
                 screen_y,
-                helper_win.hwnd(),
+                host_hwnd,
                 None,
             )
         };
+        // SAFETY: Standard Win32 post-menu message flush on our own helper window.
+        unsafe {
+            let _ = PostMessageW(Some(host_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
         drop(_ud_guard);
-        drop(helper_win);
+        drop(fwd);
 
         let cmd = chosen.0 as u32;
         if (ID_FIRST..=ID_LAST).contains(&cmd) {
@@ -739,7 +745,7 @@ pub fn show_windows_context_menu(
             let ici = CMINVOKECOMMANDINFOEX {
                 cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
                 fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
-                hwnd: owner_hwnd,
+                hwnd: host_hwnd,
                 lpVerb: PCSTR(offset as *const u8),
                 lpVerbW: PCWSTR(offset as *const u16),
                 nShow: SW_SHOWNORMAL.0,
