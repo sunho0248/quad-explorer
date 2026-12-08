@@ -103,7 +103,7 @@ pub enum FileOpEvent {
     },
     Progress(ProgressUpdate),
     Prompt(Arc<PendingPrompt>),
-    Completed(FileOpReport),
+    Completed(Box<FileOpReport>),
 }
 
 struct QueuedJob {
@@ -672,7 +672,7 @@ fn worker_loop(shared: Arc<Shared>, tx: mpsc::Sender<FileOpEvent>, wake: WakeFn,
             }
         };
 
-        if tx.send(FileOpEvent::Completed(report)).is_err() {
+        if tx.send(FileOpEvent::Completed(Box::new(report))).is_err() {
             return;
         }
         wake();

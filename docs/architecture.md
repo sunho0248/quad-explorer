@@ -365,7 +365,9 @@ detaches it like a stuck I/O worker.
    - Before calling the shell we check each item. Network shares, drives whose Recycle Bin is
      turned off (`SHQueryRecycleBinW` fails for the root, or `NukeOnDelete` is set), and files
      larger than the volume's Recycle Bin can hold (its `MaxCapacity`, or Windows' default
-     quota) cannot recycle. Those items are taken out of the request and listed in our dialog:
+     quota) cannot recycle. Neither can a folder with named data streams, or one whose streams
+     cannot be listed: the protection below does not cover a folder the shell deletes as one
+     item (a childless one), so its stream data needs the user's consent. Those items are taken out of the request and listed in our dialog:
      "These 3 items cannot go to the Recycle Bin. Delete them permanently / Skip them". Skip is
      the default. An approved item is deleted by our own permanent delete, bound to the file ID
      shown in the dialog: if it was replaced while the dialog was open, the replacement is
@@ -381,30 +383,41 @@ detaches it like a stuck I/O worker.
      - **Files** get a second name first: a hard link `~qx-keep-<pid>-<n>.tmp` in the same
        folder, created through the verified handle (`FileLinkInformation`). Recycling moves the
        selected name into the bin; a permanent delete removes only that name, and the data stays
-       under the keep link. After the shell call the keep link is removed if the file still has
-       another name (recycled, untouched, or moved aside); if it is the only name left, it is
-       renamed back to the selected name and the item is reported as skipped (not recyclable)
-       instead of deleted. A file that cannot get a keep link (a file system without hard
-       links) is not handed to the shell and is reported as skipped.
+       under the keep link. After the shell call the keep link is removed only if the selected
+       name still holds the file (same file ID) or the file was really recycled (its pinned
+       handle now lives at the Recycle Bin path the shell reported). A link count is never used:
+       a file can have other hard links. Otherwise the keep link is renamed back to the
+       selected name and the item is reported as skipped (not recyclable) instead of deleted.
+       A keep link that cannot be removed, or cannot be renamed back because the name was taken,
+       stays where it is and is listed with its path in the banner; the item's outcome is then
+       reported as unknown, never as deleted. A file that cannot get a keep link (a file system
+       without hard links) is not handed to the shell and is reported as skipped.
      - **Folders:** the shell walks a folder's children only when it deletes the folder
        permanently (recycling moves it as one item). `PreDeleteItem` refuses any child of a
        selected folder, which stops the operation before anything in it is deleted. The folder
        is reported as skipped; items after it in the same shell call are reported as not
        touched. A stop caused by such a refusal is not reported as a user cancel.
-     - **Residual:** an empty folder (no children to walk) and a folder link (junction or
-       directory symlink, which is deleted as one item) are still deleted permanently if the
-       shell decides so at delete time, after our check said the volume can recycle. Both carry
-       no file data. Such a result is reported as "deleted permanently", never as recycled.
+     - **Residual:** an empty folder without named streams (no children to walk) and a folder
+       link (junction or directory symlink, which is deleted as one item) are still deleted
+       permanently if the shell decides so at delete time, after our check said the volume can
+       recycle. Neither carries file data. Such a result is reported as "deleted permanently",
+       never as recycled.
    - Each item is bound to the object the user selected: its file ID is checked, and a handle to
      it (read + delete sharing, no write sharing) stays open from that check through the shell's
      delete, so the object can be moved or deleted but not rewritten. `PreDeleteItem` checks
      through that handle that the object is still at the path, and `PostDeleteItem` checks that
      the object the shell acted on was ours: a recycled item must now be at the new Recycle Bin
-     path. Otherwise the item is reported as replaced, with what happened: where the shell put
-     the replacement (restorable from the bin) and where the selected item is now. **Residual:**
-     the shell offers no handle-based delete, so an object swapped in between `PreDeleteItem` and
-     the shell's own delete is what the shell acts on. It is recycled (restorable) and the
-     original stays untouched under its new name; this is detected and shown, not prevented.
+     path, a deleted one must be gone. Otherwise the item is reported as replaced, with what
+     happened: where the shell put the replacement (restorable from the bin) and where the
+     selected item is now. When that cannot be read, the outcome is reported as unknown; it is
+     never claimed that the selected item was recycled or deleted.
+   - **Threat model.** In scope: changes while the user waits (confirmation dialogs, the
+     operation queue), the shell turning a recycle into a permanent delete because conditions
+     changed, and our own bookkeeping. Out of scope: another process of the same user renaming
+     and replacing an item in the microseconds between `PreDeleteItem` and the shell's own
+     path-based delete; Explorer has the same window, and that process could delete the file
+     directly anyway. Such a replacement is detected and reported when the pinned handle shows
+     it, as above, but nothing more is built to prevent it.
    - Results are reported as they really happened. An `IFileOperationProgressSink` classifies
      every `PostDeleteItem(flags, item, hrDelete, psiNewlyCreated)` call:
      - success with `psiNewlyCreated` **not NULL**: **recycled**, which is restorable;

@@ -422,13 +422,19 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
             || acc.not_reached > 0
             || acc.aborted
             || !acc.replaced.is_empty()
+            || !acc.uncertain.is_empty()
+            || !acc.guards_left.is_empty()
             || report.cancelled;
         if !interesting {
             return FileOpBanner::Hidden;
         }
         return FileOpBanner::Summary {
             text: acc.format_summary().encode_utf16().collect(),
-            is_warning: acc.failed > 0 || acc.deleted_permanently > 0 || !acc.replaced.is_empty(),
+            is_warning: acc.failed > 0
+                || acc.deleted_permanently > 0
+                || !acc.replaced.is_empty()
+                || !acc.uncertain.is_empty()
+                || !acc.guards_left.is_empty(),
             unmoved_created_copies: Vec::new(),
         };
     }
@@ -1237,6 +1243,8 @@ mod tests {
                 original_now_at: Some(w(r"C:\d\aside.txt")),
             }],
             refused_not_recyclable: Vec::new(),
+            uncertain: Vec::new(),
+            guards_left: Vec::new(),
             aborted: false,
             overall_hr: 0,
         };
@@ -1246,6 +1254,32 @@ mod tests {
         assert!(text.contains(r"C:\d\victim.txt was replaced"), "{text}");
         assert!(text.contains(r"$RAB12.txt"), "{text}");
         assert!(text.contains(r"now at C:\d\aside.txt"), "{text}");
+    }
+
+    /// A keep link that could not be removed, and an item whose outcome is unknown, are named.
+    #[test]
+    fn banner_names_leftover_guard_and_uncertain_item() {
+        let shell = ShellRecycleResult {
+            events: Vec::new(),
+            parse_failures: Vec::new(),
+            identity_mismatches: Vec::new(),
+            replaced_after_check: Vec::new(),
+            refused_not_recyclable: Vec::new(),
+            uncertain: vec![w(r"C:\d\big.bin")],
+            guards_left: vec![w(r"C:\d\~qx-keep-1-0.tmp")],
+            aborted: false,
+            overall_hr: 0,
+        };
+        let acc = classify_recycle_results(1, 0, 0, 0, &shell);
+        assert_eq!(acc.not_reached, 0);
+        let mut rep = report(OpKind::RecycleBinDelete);
+        rep.recycle = Some(acc);
+        let text = summary_text(&banner_from_report(rep));
+        assert!(
+            text.contains(r"Outcome unknown: 1 (C:\d\big.bin)"),
+            "{text}"
+        );
+        assert!(text.contains(r"C:\d\~qx-keep-1-0.tmp"), "{text}");
     }
 
     /// A cleanup copy whose delete mark could not be cleared is named in the banner.

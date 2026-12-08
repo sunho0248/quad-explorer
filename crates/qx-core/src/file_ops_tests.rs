@@ -421,7 +421,7 @@ fn file_op_queue_runs_fifo_prompts_and_returns_counters_to_baseline() {
                         }));
                     }
                     FileOpEvent::Completed(rep) => {
-                        done = Some(rep);
+                        done = Some(*rep);
                     }
                     _ => {}
                 }
@@ -1548,6 +1548,8 @@ fn recycle_bin_accounting_unit_test_every_combination() {
         identity_mismatches: Vec::new(),
         replaced_after_check: Vec::new(),
         refused_not_recyclable: Vec::new(),
+        uncertain: Vec::new(),
+        guards_left: Vec::new(),
         aborted: true,
         overall_hr: -2144927744,
     };
@@ -3957,4 +3959,62 @@ fn junction_move_cancelled_after_destination_check_keeps_source() {
     assert!(rep.cancelled, "{rep:?}");
     assert_eq!(rep.succeeded, 0, "{rep:?}");
     assert!(fs::symlink_metadata(src.join("j")).is_ok());
+}
+
+/// Round 5, item 4: a childless folder that holds a named stream is never handed to the shell
+/// (which would delete it as one item if it decided not to recycle it). It goes to our
+/// non-recyclable dialog; skipped or cancelled, it stays with its stream.
+#[test]
+fn folder_with_named_stream_needs_consent_before_any_delete() {
+    let root = TempRoot::create("r5-dir-stream");
+    let dir = root.path().join("tagged");
+    fs::create_dir(&dir).unwrap();
+    write_ads(&dir, ":tag:$DATA", b"FOLDER_DATA");
+    // The volume check alone would send it to the shell.
+    let opts = FileOpOptions {
+        hooks: FileOpTestHooks {
+            can_recycle_override: Some(Arc::new(|_| true)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for decision in [
+        NonRecyclableDecision::SkipAll,
+        NonRecyclableDecision::Cancel,
+    ] {
+        let prompted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompted_c = Arc::clone(&prompted);
+        let mut cb = SimpleCallbacks::new(move |p| match p {
+            FileOpPrompt::NonRecyclable { items } => {
+                prompted_c
+                    .lock()
+                    .unwrap()
+                    .extend(items.iter().map(|i| String::from_utf16_lossy(i)));
+                PromptReply::NonRecyclable(decision)
+            }
+            _ => default_prompt(p),
+        });
+        let rep = recycle_bin_delete(
+            alloc_op_id(),
+            &[(wp(root.path()), w("tagged"))],
+            Arc::new(AtomicBool::new(false)),
+            &opts,
+            &mut cb,
+            0,
+        );
+        let acc = rep.recycle.as_ref().unwrap();
+        assert!(
+            prompted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("tagged")),
+            "{rep:?}"
+        );
+        assert_eq!((acc.recycled, acc.deleted_permanently), (0, 0), "{rep:?}");
+        assert_eq!(
+            read_dir_ads(&dir, ":tag:$DATA").as_deref(),
+            Some(b"FOLDER_DATA".as_slice())
+        );
+    }
 }

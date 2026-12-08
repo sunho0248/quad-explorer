@@ -2549,7 +2549,7 @@ fn drain_file_op_events() {
                         };
                     }
                     FileOpEvent::Completed(report) => {
-                        app.file_op_banner = banner_from_report(report);
+                        app.file_op_banner = banner_from_report(*report);
                         // Local panes update automatically via `Watcher`; refresh visible network
                         // panes because network folders skip watching (§2.4).
                         let visible = app.visible_panes.min(app.panes.len());

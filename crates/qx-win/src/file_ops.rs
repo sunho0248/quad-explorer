@@ -902,23 +902,6 @@ pub fn query_is_deleted(handle: &WinHandle) -> Result<bool, WinError> {
     Ok(info.DeletePending != 0 || info.NumberOfLinks == 0)
 }
 
-/// Number of names (hard links) the object open as `handle` currently has.
-pub fn query_link_count(handle: &WinHandle) -> Result<u32, WinError> {
-    use windows::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo};
-    let mut info = FILE_STANDARD_INFO::default();
-    // SAFETY: `handle` is valid; `info` matches `FileStandardInfo`.
-    unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw(),
-            FileStandardInfo,
-            (&mut info as *mut FILE_STANDARD_INFO).cast(),
-            size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    }
-    .map_err(|e| WinError::from_windows(&e))?;
-    Ok(info.NumberOfLinks)
-}
-
 /// Sets the logical end-of-file position via `FileEndOfFileInfo` (works even on `NO_BUFFERING` handles).
 pub fn set_end_of_file(handle: &WinHandle, size: u64) -> Result<(), WinError> {
     let info = FILE_END_OF_FILE_INFO {
