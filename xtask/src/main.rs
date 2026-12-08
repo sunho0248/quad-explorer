@@ -13,7 +13,29 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Fixture folders made by `cargo xtask fixtures` (name, entry count).
-const FIXTURES: [(&str, usize); 3] = [("f1k", 1_000), ("f10k", 10_000), ("f100k", 100_000)];
+const FIXTURES: [(&str, usize, Entries); 4] = [
+    ("f1k", 1_000, listing_entry),
+    ("f10k", 10_000, listing_entry),
+    ("f100k", 100_000, listing_entry),
+    ("ficons", 1_000, icon_churn_entry),
+];
+/// Name of entry `i` and whether it is a folder.
+type Entries = fn(usize) -> (String, bool);
+
+/// Mixed Korean/English names from `qx_core::listing::fixture_name`, 1 in 50 a folder.
+fn listing_entry(i: usize) -> (String, bool) {
+    (qx_core::listing::fixture_name(i), i.is_multiple_of(50))
+}
+
+/// 700 distinct extensions (more than the 512-entry type cache) and 300 `.ico` files (more than
+/// the 256-entry per-file icon cache), so paging through it fills and evicts both caches.
+fn icon_churn_entry(i: usize) -> (String, bool) {
+    if i < 700 {
+        (format!("t{i:04}.x{i}"), false)
+    } else {
+        (format!("i{i:04}.ico"), false)
+    }
+}
 /// `spikes/ui-bench` load guard: above this whole-machine CPU load timings are not comparable.
 const MAX_BACKGROUND_LOAD: f64 = 25.0;
 /// `SW_SHOWNOACTIVATE`: the app paints but never takes the foreground, so the OS input stack
@@ -57,13 +79,14 @@ fn default_fixtures_dir() -> PathBuf {
     workspace_root().join("target").join("qx-fixtures")
 }
 
-/// Fills a NEW folder `dir` with `count` entries: names from `qx_core::listing::fixture_name`,
-/// 1 in 50 a folder, files under 600 bytes (resident in the MFT, so 100k files stay small).
-fn make_fixture(dir: &Path, count: usize) -> Res<()> {
+/// Fills a NEW folder `dir` with `count` entries named by `entries`; files are under 600 bytes
+/// (resident in the MFT, so 100k files stay small).
+fn make_fixture(dir: &Path, count: usize, entries: Entries) -> Res<()> {
     std::fs::create_dir(dir)?; // refuse to reuse an existing folder: never clobber user data
     for i in 0..count {
-        let path = dir.join(qx_core::listing::fixture_name(i));
-        if i % 50 == 0 {
+        let (name, is_dir) = entries(i);
+        let path = dir.join(name);
+        if is_dir {
             std::fs::create_dir(path)?;
         } else {
             std::fs::File::create_new(path)?.set_len((i as u64 * 7919) % 600)?;
@@ -75,7 +98,7 @@ fn make_fixture(dir: &Path, count: usize) -> Res<()> {
 fn cmd_fixtures(args: &[String]) -> Res<()> {
     if let [dir, count] = args {
         let count: usize = count.parse()?;
-        make_fixture(Path::new(dir), count)?;
+        make_fixture(Path::new(dir), count, listing_entry)?;
         println!("Created {count} entries in {dir}");
         return Ok(());
     }
@@ -88,7 +111,7 @@ fn cmd_fixtures(args: &[String]) -> Res<()> {
 /// Creates the standard set under `root`, skipping folders that are already complete.
 fn ensure_fixtures(root: &Path) -> Res<()> {
     std::fs::create_dir_all(root)?;
-    for (name, count) in FIXTURES {
+    for (name, count, entries) in FIXTURES {
         let dir = root.join(name);
         if dir.is_dir() && std::fs::read_dir(&dir)?.count() == count {
             continue;
@@ -101,7 +124,7 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
             }
         }
         let t = Instant::now();
-        make_fixture(&tmp, count)?;
+        make_fixture(&tmp, count, entries)?;
         std::fs::rename(&tmp, &dir)?;
         println!(
             "Created {} ({count} entries) in {:.1} s",
@@ -361,6 +384,7 @@ fn cmd_perf(args: &[String]) -> Res<()> {
     perf_startup_and_navigation(&cfg, &mut r)?;
     perf_tab_switch(&cfg, &mut r)?;
     perf_idle(&cfg, &mut r)?;
+    perf_churn(&cfg, &mut r)?;
     perf_scroll(&cfg, &mut r)?;
     perf_in_process(&cfg, &mut r)?;
 
@@ -583,7 +607,9 @@ fn perf_idle(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         true,
     );
     r.count("B6", "threads", f64::from(snap.threads), 6.0, "", true);
-    r.count("B6", "handles", f64::from(snap.handles), 250.0, "", true);
+    // 300: about 70 of these are the OS-owned shell icon cache, created once (§5 B6 note);
+    // `perf_churn` proves the count does not grow.
+    r.count("B6", "handles", f64::from(snap.handles), 300.0, "", true);
     r.count(
         "B6",
         "GDI objects",
@@ -620,6 +646,41 @@ fn perf_idle(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         "     OS threads: {os_cycles} cycles; process times {:.3} ms",
         cpu1 - cpu0
     );
+    Ok(())
+}
+
+/// B6 zero growth: the app opens the icon-churn folder, pages through it (filling and evicting
+/// the type and per-file icon caches, starting and stopping the shell thread), goes back and
+/// settles, six times. Counts after the warm-up cycle (which initialises the OS icon cache) are
+/// the baseline; every later cycle must match it exactly.
+fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let out = cfg.work.join("marks.txt");
+    let f1k = cfg.fixtures.join("f1k");
+    let ficons = cfg.fixtures.join("ficons");
+    let mut run = Run::start(
+        &cfg.exe,
+        &[&f1k],
+        &[("QX_PERF_CHURN", path_str(&ficons)?)],
+        &out,
+    )?;
+    let m = run.wait_for("churn_done", Duration::from_secs(120))?;
+    for (key, what) in [
+        ("churn_handles", "handles"),
+        ("churn_gdi", "GDI objects"),
+        ("churn_user", "USER objects"),
+    ] {
+        let v = m.get(key).cloned().unwrap_or_default();
+        let (base, rest) = v.split_first().ok_or("no churn samples")?;
+        let growth = rest.iter().map(|x| x - base).fold(0.0, f64::max);
+        r.row(
+            "B6",
+            &format!("{what} growth over 5 icon/folder churn cycles"),
+            format!("{growth:+} (baseline {base}, samples {rest:?})"),
+            "0".into(),
+            rest.iter().all(|x| x == base),
+            true,
+        );
+    }
     Ok(())
 }
 

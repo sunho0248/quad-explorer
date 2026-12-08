@@ -5,7 +5,9 @@
 //! launches the app). `QX_PERF_SCRIPT=tab_switch` makes the app open a second tab and switch
 //! between the two (B5); `QX_PERF_NAV=<folder>` navigates pane 1 there once the start folder is
 //! painted, marking `nav2_*` (B2/B3 in a running app); `QX_PERF_SCROLL=1` scrolls every visible
-//! pane by 7 px per frame (B8).
+//! pane by 7 px per frame (B8); `QX_PERF_CHURN=<folder>` repeats "open that folder, page
+//! through it (filling and evicting the icon caches), go back, settle 4 s" and writes the
+//! process's handle / GDI / USER counts after each cycle (B6 zero-growth check).
 //! Nothing here runs, allocates or wakes when the variable is not set.
 
 #![deny(unsafe_code)]
@@ -22,6 +24,16 @@ const SCROLL_MEASURED_FRAMES: usize = 750;
 /// Pixels per frame; not a multiple of the row height, so partial rows are drawn.
 pub const SCROLL_PX_PER_FRAME: i32 = 7;
 
+/// Open/page/back cycles for the churn script (the first one is warm-up: it initialises the
+/// shell's icon cache, so its counts are the baseline the rest must match exactly).
+const CHURN_CYCLES: u32 = 6;
+/// Settle after each cycle: longer than the shell thread's 2 s idle exit.
+pub const CHURN_SETTLE_MS: u32 = 4_000;
+/// Pixels per churn page; smaller than any pane, so every row gets painted.
+pub const CHURN_PAGE_PX: i32 = 300;
+/// Timer id on the main window for the churn settle.
+pub const CHURN_TIMER_ID: usize = 0x5158_0001;
+
 /// What the app should do next (posted to itself, never run inside `WM_PAINT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -29,6 +41,9 @@ pub enum Action {
     OpenTab,
     SwitchTab,
     ScrollFrame,
+    PageDown,
+    GoBack,
+    StartSettleTimer,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +59,11 @@ enum Phase {
     },
     WaitRefresh,
     Scrolling,
+    /// Churn: navigation into / back from the churn folder posted (`nav_seen` once it began).
+    ChurnIn,
+    ChurnPaging,
+    ChurnBack,
+    ChurnSettle,
     Done,
 }
 
@@ -62,6 +82,10 @@ pub struct Probe {
     frames: u32,
     last_frame: Option<Instant>,
     intervals: Vec<f32>,
+    churn_dir: Option<PathBuf>,
+    churn_cycles: u32,
+    nav_seen: bool,
+    settle_timer: Option<qx_win::user::TimerGuard>,
 }
 
 pub fn now_us() -> u128 {
@@ -88,6 +112,10 @@ impl Probe {
             frames: 0,
             last_frame: None,
             intervals: Vec::new(),
+            churn_dir: std::env::var_os("QX_PERF_CHURN").map(PathBuf::from),
+            churn_cycles: 0,
+            nav_seen: false,
+            settle_timer: None,
         })
     }
 
@@ -107,7 +135,9 @@ impl Probe {
 
     /// Pane 1 started a navigation (startup or later).
     pub fn on_nav_start(&mut self) {
-        if self.phase == Phase::NavPosted {
+        if matches!(self.phase, Phase::ChurnIn | Phase::ChurnBack) {
+            self.nav_seen = true;
+        } else if self.phase == Phase::NavPosted {
             self.nav_round = 1;
             self.rows_marked = false;
             self.complete_marked = false;
@@ -120,7 +150,43 @@ impl Probe {
 
     /// The `QX_PERF_NAV` folder, once (the app posts the navigation for `Action::Navigate`).
     pub fn nav_target(&self) -> Option<&std::path::Path> {
-        self.nav_target.as_deref()
+        if self.phase == Phase::ChurnIn {
+            self.churn_dir.as_deref()
+        } else {
+            self.nav_target.as_deref()
+        }
+    }
+
+    /// Churn paging reached the bottom of the folder: go back next.
+    pub fn churn_paged_to_end(&mut self) {
+        self.phase = Phase::ChurnBack;
+        self.nav_seen = false;
+    }
+
+    pub fn set_settle_timer(&mut self, timer: Option<qx_win::user::TimerGuard>) {
+        self.settle_timer = timer;
+    }
+
+    /// The churn settle timer fired: record the counts, then start the next cycle or finish.
+    pub fn churn_settled(&mut self) -> Option<Action> {
+        if self.phase != Phase::ChurnSettle {
+            return None;
+        }
+        self.settle_timer = None;
+        let (gdi, user) = qx_win::metrics::current_process_gui_counts();
+        let handles = qx_win::metrics::current_process_handle_count().unwrap_or(0);
+        self.write(&format!(
+            "churn_handles={handles}\nchurn_gdi={gdi}\nchurn_user={user}"
+        ));
+        self.churn_cycles += 1;
+        if self.churn_cycles >= CHURN_CYCLES {
+            self.phase = Phase::Done;
+            self.write("churn_done=1");
+            return None;
+        }
+        self.phase = Phase::ChurnIn;
+        self.nav_seen = false;
+        Some(Action::Navigate)
     }
 
     /// Called after every pane paint. `first_pane` is pane 1; `all_visible_complete` says every
@@ -154,6 +220,19 @@ impl Probe {
             ));
         }
         match self.phase {
+            Phase::Loading if self.complete_marked && self.churn_dir.is_some() => {
+                self.phase = Phase::ChurnIn;
+                self.nav_seen = false;
+                Some(Action::Navigate)
+            }
+            Phase::ChurnIn if self.nav_seen && !loading => {
+                self.phase = Phase::ChurnPaging;
+                Some(Action::PageDown)
+            }
+            Phase::ChurnBack if self.nav_seen && !loading => {
+                self.phase = Phase::ChurnSettle;
+                Some(Action::StartSettleTimer)
+            }
             Phase::Loading
                 if self.complete_marked && self.nav_round == 0 && self.nav_target.is_some() =>
             {

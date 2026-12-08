@@ -1306,6 +1306,52 @@ fn run_perf_action(action: usize) {
         if let Some(path) = target {
             navigate_pane(0, path, true);
         }
+    } else if action == Action::PageDown as usize {
+        let (sync, hwnd, main, at_end) = APP.with_borrow_mut(|slot| {
+            let Some(app) = slot.as_mut() else {
+                return (None, None, None, true);
+            };
+            let p = &mut app.panes[0];
+            let max = p.max_scroll_y(&app.theme);
+            let next = (p.scroll_y() + crate::perf::CHURN_PAGE_PX).min(max);
+            let at_end = p.scroll_y() >= max;
+            let sync = p.set_scroll_y(next, &app.theme);
+            if at_end && let Some(probe) = app.perf.as_mut() {
+                probe.churn_paged_to_end();
+            }
+            (sync, Some(p.hwnd()), Some(app.main_hwnd), at_end)
+        });
+        if let Some(s) = sync {
+            s.apply();
+        }
+        if let Some(h) = hwnd {
+            invalidate_rect(h, None);
+            qx_win::user::update_window(h);
+        }
+        let next = if at_end {
+            Action::GoBack
+        } else {
+            Action::PageDown
+        };
+        if let Some(m) = main {
+            post_message(m, WM_APP_PERF, WPARAM(next as usize), LPARAM(0));
+        }
+    } else if action == Action::GoBack as usize {
+        go_back(0);
+    } else if action == Action::StartSettleTimer as usize {
+        APP.with_borrow_mut(|slot| {
+            if let Some(app) = slot.as_mut() {
+                let t = qx_win::user::TimerGuard::start(
+                    app.main_hwnd,
+                    crate::perf::CHURN_TIMER_ID,
+                    crate::perf::CHURN_SETTLE_MS,
+                )
+                .ok();
+                if let Some(p) = app.perf.as_mut() {
+                    p.set_settle_timer(t);
+                }
+            }
+        });
     } else if action == Action::OpenTab as usize {
         open_tab_in_pane(0, None);
     } else if action == Action::SwitchTab as usize {
@@ -1781,6 +1827,13 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_APP_PERF => {
             run_perf_action(wp.0);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == crate::perf::CHURN_TIMER_ID => {
+            let next = APP.with_borrow_mut(|slot| slot.as_mut()?.perf.as_mut()?.churn_settled());
+            if let Some(a) = next {
+                post_message(hwnd, WM_APP_PERF, WPARAM(a as usize), LPARAM(0));
+            }
             LRESULT(0)
         }
         WM_APP_ICONS => {

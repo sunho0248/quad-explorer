@@ -631,7 +631,7 @@ How a target is checked:
 | B3 | 100,000-entry folder: first rows painted **≤ 50 ms**, complete and sorted **≤ 200 ms** | 47 + 29 + 8 = 84 ms off the UI thread | `first-batch` and `complete` marks |
 | B4 | re-sort 100,000 entries by name **≤ 15 ms**, by size/date/type **≤ 5 ms** | 8.1 ms / 3.2 ms | ignored-by-default perf test in `qx-core` (`cargo test --release -- --ignored perf`) |
 | B5 | tab switch with the listing in memory: **≤ 16 ms** (one frame at 60 Hz) | not measured | `navigate→painted` mark |
-| B6 | idle, 4 panes x 10,000 entries: private **≤ 25 MB**, working set **≤ 35 MB**, threads **≤ 6**, handles **≤ 250**, GDI **≤ 100**, USER **≤ 60** | 10.4 / 19.2 MB, 4 threads, 131 handles, 14 GDI, 10 USER | process counters read from outside after 3 s settle |
+| B6 | idle, 4 panes x 10,000 entries: private **≤ 25 MB**, working set **≤ 35 MB**, threads **≤ 6**, handles **≤ 300** (250 until PR 3, see note), GDI **≤ 100**, USER **≤ 60** | 10.4 / 19.2 MB, 4 threads, 131 handles, 14 GDI, 10 USER | process counters read from outside after 3 s settle |
 | B7 | idle CPU: **0 ms** of CPU time over 10 s with 4 panes open and nothing changing | GDI: 0 in every run | `GetProcessTimes` delta |
 | B8 | scrolling 4 panes: ≥ 99 % of display refresh, **≤ 1 % janky frames** (≤ 7 of 750), **≤ 25 %** of one core | 75.0 fps, 0 janky, 17 % at 20 % background load; a QA run at 84–100 % load got 71.7 fps and 33 late frames | `--scroll` mode, as in `bench`, under the load guard |
 | B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design estimate in §2.1 | debug counter of listing bytes, checked in a unit test |
@@ -641,6 +641,18 @@ Note on B6 counts and OS IME/Text Services injection (measured on PR 1 release b
 - **App-owned share (idle):** 3 threads (1 UI + 2 fixed `IoPool` workers), 2 kernel handles (worker thread handles for `CancelSynchronousIo`), 19 GDI objects (11 in `Theme` + 8 across four pane `BackBuffer`s when painted; 11 before paint), and 8 USER objects (1 main window + 4 pane child windows + 3 menu handles).
 - **Without foreground OS IME injection (minimized, 19 loaded DLLs):** 0.00 ms idle CPU, 5.67 MB private, 11.34 MB working set, 95 handles, 14 GDI, 12 USER, 6 threads (3 app + 3 OS threadpool) — all within B6/B7.
 - **With Windows 11 Korean IME / Language Bar active in the foreground (visible, 56 loaded DLLs):** activating the top-level window causes Windows TSF/Cicero to inject `msctfmonitor.dll`, `MSUTB.dll`, `InputSwitch.dll`, `textinputframework.dll`, `CoreMessaging.dll`, `DUI70.dll`, `SHELL32.dll`, `d3d11.dll`, `D3D10Warp.dll`, and `dcomp.dll` into the process, bringing totals to 0.00 ms idle CPU, 9.05 MB private, 28.84 MB working set, 62 GDI, 54 USER, 375 handles (+280 OS), and 15 threads (+9 OS). Those extra handles and threads belong to Windows's IME/Language Bar stack outside app control; B6 handle/thread limits apply to the app + standard Win32 baseline (no IME bar injection, such as CI runners and non-IME sessions).
+
+Note on B6 handles and the shell icon cache (PR 3): the first `SHGetFileInfoW(SHGFI_SYSICONINDEX)`
+call initialises the system image list and the shell's icon cache, which adds about 70 OS-owned
+handles once (ETW registrations, mutants, `iconcache_*.db` files, HKCR keys, COM catalog sections;
+the type-name lookup adds 4). They stay for the life of the process, whether or not our shell
+thread is running. Measured idle with 4 x 10k: 150 handles without icons and 242 with them on
+the test PC, and 272 on the CI runner, so the limit was raised from 250 to 300. So that the higher
+limit cannot hide a leak, `xtask perf` also runs six cycles of "open a 1,000-entry folder with 700
+extensions and 300 `.ico` files, page through every row (filling and evicting both icon caches,
+starting and stopping the shell thread), go back, settle 4 s" and requires handles, GDI and USER
+objects after every cycle to equal the counts after the first (warm-up) cycle exactly. Measured:
+365 handles / 833 GDI / 275 USER after each cycle (with 256 cached per-file icons), zero growth.
 
 How `xtask perf` measures (PR 3). `cargo xtask fixtures` makes `target/qx-fixtures/{f1k,f10k,f100k}`
 (names from `qx_core::listing::fixture_name`, 1 in 50 a folder, files under 600 bytes so they
@@ -671,7 +683,8 @@ injected and the counts are the app's own, as on a CI runner.
 
 PR 3 result on the test PC (local, exact budgets, median of 7): B1 48 ms, B2 23 ms, B3 first rows
 29 ms / complete 86 ms (16 MB private with 100k listed), B4 name 0.3 ms / size, date, type ≤ 3.5 ms,
-B5 3.3 ms, B6 9.9 MB private / 23.9 MB working set / 6 threads / 243 handles / 74 GDI / 24 USER,
+B5 3.3 ms, B6 10.3 MB private / 24.0 MB working set / 6 threads / 242 handles / 74 GDI / 24 USER
+and zero growth over the churn cycles,
 B7 0 cycles on app and OS threads (0.000 ms process time), B8 74.8 fps at 75 Hz with 1 janky
 frame and 18 % of a core, B9 79 bytes per entry.
 
