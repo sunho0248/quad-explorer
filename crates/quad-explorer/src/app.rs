@@ -17,7 +17,7 @@ use qx_win::user::{
     run_message_loop, screen_to_client, send_notify, set_capture, set_focus, set_window_bounds,
     wparam_wheel_delta,
 };
-use qx_win::{Menu, OwnedWindow, PaintDc, SharedCursor, WinError};
+use qx_win::{Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -86,8 +86,8 @@ fn to_win_rect(r: Rect) -> RECT {
     }
 }
 
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+fn to_wide_cstr(s: &str) -> Result<WideCString, WinError> {
+    WideCString::new(s)
 }
 
 fn layout_to_cmd(mode: LayoutMode) -> u32 {
@@ -104,27 +104,27 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     let mut bar = Menu::new_bar()?;
 
     let mut file_menu = Menu::new_popup()?;
-    file_menu.append_string(CMD_EXIT, &to_wide_nul("E&xit\tAlt+F4"))?;
-    bar.append_popup(file_menu, &to_wide_nul("&File"))?;
+    file_menu.append_string(CMD_EXIT, &to_wide_cstr("E&xit\tAlt+F4")?)?;
+    bar.append_popup(file_menu, &to_wide_cstr("&File")?)?;
 
     let mut layout_menu = Menu::new_popup()?;
-    layout_menu.append_string(CMD_LAYOUT_1, &to_wide_nul("&1 Pane\tCtrl+1"))?;
+    layout_menu.append_string(CMD_LAYOUT_1, &to_wide_cstr("&1 Pane\tCtrl+1")?)?;
     layout_menu.append_string(
         CMD_LAYOUT_2H,
-        &to_wide_nul("&2 Panes (Side by Side)\tCtrl+2"),
+        &to_wide_cstr("&2 Panes (Side by Side)\tCtrl+2")?,
     )?;
     layout_menu.append_string(
         CMD_LAYOUT_2V,
-        &to_wide_nul("2 Panes (&Stacked)\tCtrl+Shift+2"),
+        &to_wide_cstr("2 Panes (&Stacked)\tCtrl+Shift+2")?,
     )?;
-    layout_menu.append_string(CMD_LAYOUT_3, &to_wide_nul("&3 Panes\tCtrl+3"))?;
-    layout_menu.append_string(CMD_LAYOUT_4, &to_wide_nul("&4 Panes (Quad)\tCtrl+4"))?;
+    layout_menu.append_string(CMD_LAYOUT_3, &to_wide_cstr("&3 Panes\tCtrl+3")?)?;
+    layout_menu.append_string(CMD_LAYOUT_4, &to_wide_cstr("&4 Panes (Quad)\tCtrl+4")?)?;
     layout_menu.check_radio_item(
         CMD_LAYOUT_1 as u32,
         CMD_LAYOUT_4 as u32,
         layout_to_cmd(initial_mode),
     );
-    bar.append_popup(layout_menu, &to_wide_nul("&Layout"))?;
+    bar.append_popup(layout_menu, &to_wide_cstr("&Layout")?)?;
 
     Ok(bar)
 }
@@ -132,13 +132,13 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
 fn register_classes() -> Result<(), WinError> {
     let arrow = SharedCursor::arrow()?;
     register_window_class(
-        &to_wide_nul(MAIN_CLASS_NAME),
+        &to_wide_cstr(MAIN_CLASS_NAME)?,
         Some(main_wndproc),
         CS_DBLCLKS,
         arrow,
     )?;
     register_window_class(
-        &to_wide_nul(PANE_CLASS_NAME),
+        &to_wide_cstr(PANE_CLASS_NAME)?,
         Some(list_pane_wndproc),
         CS_DBLCLKS,
         arrow,
@@ -154,10 +154,12 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let ex_style = WINDOW_EX_STYLE::default();
     let (win_w, win_h) = adjust_window_rect_for_dpi(1280, 800, style, true, ex_style, 96);
 
+    let main_class = to_wide_cstr(MAIN_CLASS_NAME)?;
+    let main_title = to_wide_cstr("quad-explorer")?;
     let mut main_window = OwnedWindow::create(&WindowSpec {
         ex_style,
-        class_name_nul: &to_wide_nul(MAIN_CLASS_NAME),
-        title_nul: &to_wide_nul("quad-explorer"),
+        class_name: &main_class,
+        title: &main_title,
         style,
         x: CW_USEDEFAULT,
         y: CW_USEDEFAULT,
@@ -1154,30 +1156,53 @@ mod tests {
             for round in 0..15usize {
                 for &mode in &modes {
                     switch_layout(mode);
-                    let target_path = if round % 2 == 0 {
-                        path_b.clone()
+                    let (target_path, expected_rows) = if round % 2 == 0 {
+                        (path_b.clone(), 250usize)
                     } else {
-                        path_a.clone()
+                        (path_a.clone(), 120usize)
                     };
                     navigate_pane(0, target_path);
 
-                    // Exercise back buffer allocation & blit scrolling on pane 0.
+                    // Wait for pane 0's folder rows to load before exercising blit scrolling.
+                    let load_deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < load_deadline {
+                        pump_pending_messages();
+                        let loaded = APP.with_borrow(|slot| {
+                            slot.as_ref()
+                                .and_then(|a| a.panes.first())
+                                .is_some_and(|p| !p.loading && p.view.len() == expected_rows)
+                        });
+                        if loaded {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+
+                    // Exercise back buffer allocation & verify BOTH down and up blit scrolling ran.
                     let syncs = APP.with_borrow_mut(|slot| {
                         let mut out = Vec::new();
-                        if let Some(app) = slot.as_mut()
-                            && let Some(p) = app.panes.first_mut()
-                        {
-                            out.push(p.on_resize(600, 400, &app.theme));
-                            p.paint(&app.theme);
-                            if let Some(s) = p.set_scroll_y(44, &app.theme) {
-                                out.push(s);
-                            }
-                            p.paint(&app.theme);
-                            if let Some(s) = p.set_scroll_y(22, &app.theme) {
-                                out.push(s);
-                            }
-                            p.paint(&app.theme);
-                        }
+                        let app = slot.as_mut().unwrap();
+                        let p = app.panes.first_mut().unwrap();
+                        assert_eq!(p.view.len(), expected_rows, "pane 0 rows did not load");
+                        out.push(p.on_resize(600, 400, &app.theme));
+                        p.paint(&app.theme);
+                        assert!(!p.last_paint_was_blit, "initial paint after resize is full");
+
+                        let down_sync = p
+                            .set_scroll_y(44, &app.theme)
+                            .expect("scroll down to 44 must change scroll_y");
+                        assert_eq!(p.scroll_y, 44);
+                        out.push(down_sync);
+                        p.paint(&app.theme);
+                        assert!(p.last_paint_was_blit, "scroll down must use blit scrolling");
+
+                        let up_sync = p
+                            .set_scroll_y(22, &app.theme)
+                            .expect("scroll up to 22 must change scroll_y");
+                        assert_eq!(p.scroll_y, 22);
+                        out.push(up_sync);
+                        p.paint(&app.theme);
+                        assert!(p.last_paint_was_blit, "scroll up must use blit scrolling");
                         out
                     });
                     for s in syncs {

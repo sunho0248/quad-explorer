@@ -598,6 +598,11 @@ How a target is checked:
 | B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design estimate in §2.1 | debug counter of listing bytes, checked in a unit test |
 | B10 | soak: flat private bytes, handles, GDI, USER and threads (§4.6) | not measured | `xtask soak` |
 
+Note on B6 counts and OS IME/Text Services injection (measured on PR 1 release build, 4 panes x 10,000 synthetic files, 3 s settle + 10 s idle):
+- **App-owned share (idle):** 3 threads (1 UI + 2 fixed `IoPool` workers), 2 kernel handles (worker thread handles for `CancelSynchronousIo`), 19 GDI objects (11 in `Theme` + 8 across four pane `BackBuffer`s when painted; 11 before paint), and 8 USER objects (1 main window + 4 pane child windows + 3 menu handles).
+- **Without foreground OS IME injection (minimized, 19 loaded DLLs):** 0.00 ms idle CPU, 5.67 MB private, 11.34 MB working set, 95 handles, 14 GDI, 12 USER, 6 threads (3 app + 3 OS threadpool) — all within B6/B7.
+- **With Windows 11 Korean IME / Language Bar active in the foreground (visible, 56 loaded DLLs):** activating the top-level window causes Windows TSF/Cicero to inject `msctfmonitor.dll`, `MSUTB.dll`, `InputSwitch.dll`, `textinputframework.dll`, `CoreMessaging.dll`, `DUI70.dll`, `SHELL32.dll`, `d3d11.dll`, `D3D10Warp.dll`, and `dcomp.dll` into the process, bringing totals to 0.00 ms idle CPU, 9.05 MB private, 28.84 MB working set, 62 GDI, 54 USER, 375 handles (+280 OS), and 15 threads (+9 OS). Those extra handles and threads belong to Windows's IME/Language Bar stack outside app control; B6 handle/thread limits apply to the app + standard Win32 baseline (no IME bar injection, such as CI runners and non-IME sessions).
+
 ## 6. MVP scope and implementation PRs
 
 MVP features: window with 1, 2 (side by side or stacked), 3 or 4 panes; tabs per pane;

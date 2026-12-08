@@ -93,8 +93,10 @@ pub unsafe fn decode_pane_notify(
 /// code units written (excluding NUL), or `None` if validation rejected the message.
 ///
 /// # Safety
-/// `lparam` must be 0 or a valid `WM_NOTIFY` pointer to an `NMHDR` (and `NmQueryText` when
-/// `code == QXN_QUERY_TEXT`).
+/// `lparam` must be 0 or a valid `WM_NOTIFY` pointer to an `NMHDR`. When `hdr.hwndFrom` matches
+/// one of our own child panes, `hdr.code == QXN_QUERY_TEXT`, `req.buf` is non-null, and
+/// `req.buf_cap > 0`, the internal sender guarantees `req.buf` is a properly aligned, writable
+/// buffer of at least `req.buf_cap` `u16` code units valid for the duration of this call.
 pub unsafe fn handle_query_text<F>(
     lparam: LPARAM,
     pane_hwnds: &[HWND],

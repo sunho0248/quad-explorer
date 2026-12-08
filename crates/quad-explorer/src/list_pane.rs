@@ -7,7 +7,7 @@
 use qx_core::{CancelToken, Listing, View, WidePath};
 use qx_win::fs::filetime_to_local_parts;
 use qx_win::user::{WindowSpec, get_client_rect, set_vscroll_info};
-use qx_win::{BackBuffer, MemDc, OwnedWindow, PaintDc, WinError};
+use qx_win::{BackBuffer, MemDc, OwnedWindow, PaintDc, WideCStr, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
@@ -52,6 +52,8 @@ pub struct Pane {
     pub error_text: Option<Vec<u16>>,
     pub scroll_y: i32,
     pub last_painted_scroll_y: Option<i32>,
+    #[cfg(test)]
+    pub last_paint_was_blit: bool,
     pub full_repaint: bool,
     pub selected_row: Option<usize>,
     pub active: bool,
@@ -69,12 +71,11 @@ impl Pane {
         path: WidePath,
         active: bool,
     ) -> Result<Self, WinError> {
-        let class_nul: Vec<u16> = PANE_CLASS_NAME.encode_utf16().chain([0]).collect();
-        let empty_nul: [u16; 1] = [0];
+        let class_name = WideCString::new(PANE_CLASS_NAME)?;
         let window = OwnedWindow::create(&WindowSpec {
             ex_style: WINDOW_EX_STYLE::default(),
-            class_name_nul: &class_nul,
-            title_nul: &empty_nul,
+            class_name: &class_name,
+            title: WideCStr::empty(),
             style: WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_VSCROLL,
             x: rect.left,
             y: rect.top,
@@ -101,6 +102,8 @@ impl Pane {
             error_text: None,
             scroll_y: 0,
             last_painted_scroll_y: None,
+            #[cfg(test)]
+            last_paint_was_blit: false,
             full_repaint: true,
             selected_row: None,
             active,
@@ -399,6 +402,10 @@ impl Pane {
                 }
             };
             self.paint_rows_in_strip(dc, theme, list_top, strip);
+            #[cfg(test)]
+            {
+                self.last_paint_was_blit = true;
+            }
         } else {
             self.paint_header(dc, theme, w, list_top);
             let list_rect = RECT {
@@ -411,6 +418,10 @@ impl Pane {
                 self.paint_status_body(dc, theme, list_rect);
             } else {
                 self.paint_rows_in_strip(dc, theme, list_top, list_rect);
+            }
+            #[cfg(test)]
+            {
+                self.last_paint_was_blit = false;
             }
         }
 

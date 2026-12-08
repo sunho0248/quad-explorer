@@ -8,25 +8,50 @@ mod notify;
 mod theme;
 
 use std::backtrace::Backtrace;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qx_core::{LayoutMode, WidePath};
+
+/// Writes a crash report exclusively (`create_new(true)`) with a unique name so concurrent or
+/// same-second crashes never overwrite earlier reports.
+fn write_unique_crash_report(log_dir: &Path, report: &[u8]) {
+    let _ = fs::create_dir_all(log_dir);
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for seq in 0..100u32 {
+        let name = if seq == 0 {
+            format!("crash-{secs}-{pid}.txt")
+        } else {
+            format!("crash-{secs}-{pid}-{seq}.txt")
+        };
+        let crash_path = log_dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&crash_path)
+        {
+            Ok(mut f) => {
+                let _ = f.write_all(report);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+}
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let bt = Backtrace::force_capture();
         let report = format!("quad-explorer panic: {info}\n\nBacktrace:\n{bt}\n");
         log::error!("{report}");
-
-        let log_dir = qx_core::logging::default_log_dir();
-        let _ = fs::create_dir_all(&log_dir);
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let crash_path = log_dir.join(format!("crash-{secs}.txt"));
-        let _ = fs::write(&crash_path, report.as_bytes());
+        write_unique_crash_report(&qx_core::logging::default_log_dir(), report.as_bytes());
     }));
 }
 
@@ -75,5 +100,31 @@ fn main() {
     if let Err(e) = app::run(config) {
         log::error!("fatal startup error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_reports_do_not_overwrite_same_second_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("qx-crash-test-{}-{nanos}", std::process::id()));
+        write_unique_crash_report(&dir, b"first crash");
+        write_unique_crash_report(&dir, b"second crash");
+
+        let mut contents: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents, vec!["first crash", "second crash"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
