@@ -16,6 +16,9 @@ CPU load below 25 % before every timed run. Each table states its own conditions
 - **파일 목록 읽기**는 `GetFileInformationByHandleEx`(10만 개 47 ms, `std::fs`는 78 ms)로 하고, 항상 UI 스레드 밖에서 읽습니다. 다른 폴더로 이동하면 바로 취소되며, 큰 폴더는 읽는 도중에도 정렬된 상태로 보여 줍니다.
 - **이름 정렬**은 Windows 탐색기와 같은 순서(`file2` < `file10`, 한글 포함)를 미리 만든 정렬 키로 처리합니다. 10만 개 기준 37 ms로, 일반 비교 방식(161 ms)보다 4배 이상 빠르고, 테스트한 두 이름 세트에서는 결과 순서가 100 % 같았습니다.
 - **Windows 셸은 세 곳에서만, 필요할 때만** 씁니다. 파일 아이콘(크기 제한이 있는 캐시), 휴지통 삭제, 선택 메뉴인 "Windows 메뉴"입니다. 복사/이동/이름 바꾸기/새 폴더/영구 삭제는 모두 직접 구현합니다.
+  삭제와 복사는 링크(심볼릭 링크, 정션 등 이름을 다른 곳으로 돌리는 모든 재분석 지점)를 절대 따라가지 않습니다. 하위 항목은 확인한 부모 핸들 기준으로만 열기 때문에, 작업 중에 폴더가 바뀌어도 선택한 폴더 밖은 건드리지 않습니다.
+  다른 드라이브로 이동할 때는 복사한 바로 그 버전만 원본에서 지웁니다. 보장할 수 없는 항목은 원본에 남기고 "일부만 이동됨"으로 알립니다.
+  휴지통 삭제 결과는 복원 가능한 항목, 영구 삭제된 항목, 건너뛴 항목을 따로 셉니다.
 - **누수 방지:** 모든 핸들과 COM 객체를 해제를 보장하는 래퍼 타입으로만 다루고, 직접 해제 호출은 clippy로 금지합니다. 캐시는 모두 상한이 있습니다. 탭과 폴더를 수천 번 열고 닫으면서 메모리, 핸들, GDI/USER 객체, 스레드 수가 늘지 않는지 확인하는 soak 테스트를 CI(짧게)와 로컬(24시간)에서 돌립니다.
 - **성능 목표(§5)는 실제 앱이 지켜야 할 목표치이고, 스파이크 결과가 아닙니다.** 시작 ≤ 120 ms, 1만 개 폴더 표시 ≤ 30 ms, 10만 개 폴더 첫 화면 ≤ 50 ms / 정렬 완료 ≤ 200 ms, 4개 창 유휴 메모리 ≤ 25 MB, 유휴 CPU 0입니다. 시간 목표에는 허용 오차가 있고, 모두 자동으로 측정합니다.
 - **MVP는 PR 5개로 나눕니다:** ① 뼈대·창 배치 ② 탭·주소창·키보드·변경 감지 ③ 열·정렬·큰 폴더·아이콘·접근성 ④ 파일 작업 ⑤ 설정·폴더 세트·세션 복원.
@@ -310,11 +313,31 @@ a channel. The thread exits after 60 s idle, which unloads what the shell pulled
      `FOF_WANTNUKEWARNING` overrides it whenever the shell decides on its own that an item
      cannot be recycled, for example when it is larger than the bin. In that case the shell
      still asks, and its "No" keeps the file.
-   - Results are reported as they really happened. An `IFileOperationProgressSink` records
-     `PostDeleteItem` for each item: recycled, failed with its HRESULT, or not reached.
-     `GetAnyOperationsAborted` tells us the user cancelled. The pane then reports, for example,
-     "Cancelled: 12 of 40 moved to the Recycle Bin, 28 not touched"; nothing is reported as deleted
-     that was not.
+   - Results are reported as they really happened. An `IFileOperationProgressSink` classifies
+     every `PostDeleteItem(flags, item, hrDelete, psiNewlyCreated)` call:
+     - success with `psiNewlyCreated` **not NULL**: **recycled**, which is restorable;
+     - success with `psiNewlyCreated` **NULL**: **deleted permanently** by the shell, for example
+       after the user accepted its nuke warning, which is not restorable;
+     - failure: **failed**, with its HRESULT.
+
+     Items with no `PostDeleteItem` call were **not reached**. Items taken out by our pre-check
+     and skipped by the user are **skipped**. `GetAnyOperationsAborted` tells us the user
+     cancelled.
+   - The report shows each group separately, and only the recycled count is called restorable.
+     For example: "Cancelled. Recycle Bin: 30 (can be restored). Deleted permanently: 2.
+     Skipped: 3. Failed: 1. Not touched: 4." Nothing is reported as recycled that was not, and
+     nothing as deleted that was not.
+   - Acceptance tests (PR 4):
+     - A unit test feeds the sink every combination of `PostDeleteItem` results, plus missing
+       calls and an abort, and checks each count.
+     - An integration test deletes one batch that mixes: files that are recycled; one file
+       deleted permanently by choice in our pre-check dialog (from a volume with the Recycle Bin
+       turned off); one file skipped in that dialog; and one file the shell nukes. A test hook
+       answers "Yes" to the shell's nuke warning, which forces the `psiNewlyCreated == NULL` path.
+       Expected: the restorable count equals the number of items whose
+       `psiNewlyCreated` was not NULL, and equals the increase in `SHQueryRecycleBinW`'s item
+       count. The skipped file still exists, and the permanently deleted ones are gone and are
+       not counted as restorable.
    - Shift+Delete is the explicit permanent delete. It is native and uses no shell (below).
 3. **"Windows menu" (optional).** Our own right-click menu is native. It has an entry, also
    reachable with Shift+right-click, that shows the shell context menu:
@@ -331,51 +354,107 @@ COM pointers never leave the shell thread or go into a `static`. PIDLs are wrapp
 type that calls `CoTaskMemFree` in `Drop`, and the `HMENU` in a `Menu` type that calls
 `DestroyMenu` in `Drop`.
 
-**Native (no shell):** copy `CopyFileExW` (progress callback, cancel flag,
-`COPY_FILE_NO_BUFFERING` above 256 MB); rename `MoveFileExW`; new folder `CreateDirectoryW`;
+**Native (no shell):** copy is our own read/write loop on handles opened relative to verified
+parents (see below), with a progress callback, a cancel flag, and unbuffered I/O above 256 MB.
+It is the same engine that cross-volume move uses. Rename uses `MoveFileExW`; new folder `CreateDirectoryW`;
 permanent delete (below). Name conflicts, retry, skip and cancel are our own dialogs. Operations
 run on a dedicated file-operation thread, one queue, with a progress strip in the window.
 
-**Links and reparse points.** Recursive delete and copy **never follow a link**:
-- A link is a reparse point with tag `IO_REPARSE_TAG_SYMLINK` or `IO_REPARSE_TAG_MOUNT_POINT`
-  (junction). Other reparse tags, such as cloud placeholders, dedup and WOF-compressed files,
-  are ordinary files and folders to us.
-- Traversal opens every directory with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
-  and reads `FileAttributeTagInfo` from **that handle** before descending. If an entry that was
-  listed as a plain folder is now a link, or its file ID changed, the subtree was swapped while
-  we worked: the operation stops there and reports it. It never descends.
-- Delete removes the link itself. Each item is deleted through the handle that was checked
-  (`SetFileInformationByHandle(FileDispositionInfoEx, DELETE | POSIX_SEMANTICS)`, opened with
-  `FILE_FLAG_OPEN_REPARSE_POINT`), so what was checked is what gets deleted. Read-only items are
-  cleared only after the user agrees.
-- Copy reproduces the link, not its target. File symlinks use `COPY_FILE_COPY_SYMLINK`.
-  Directory symlinks are recreated with `CreateSymbolicLinkW`, and junctions with
-  `FSCTL_SET_REPARSE_POINT` and the same target. If that is not allowed (no symlink privilege
-  and no developer mode), the item is skipped and listed.
+**Links and reparse points.** Recursive delete and copy **never leave the selected tree**:
+- Classification uses only the reparse tag read from an open handle (`FileAttributeTagInfo`).
+  **Any tag with the name-surrogate bit set** (`IsReparseTagNameSurrogate`, bit 29) points
+  somewhere else by name. That covers symlinks and junctions, but also every other tag of that
+  kind, including ones we do not know. Such an item is **never traversed or opened through**. The
+  operation acts on the link itself or skips it and lists it as skipped. Tags without that bit
+  (cloud placeholders, dedup, WOF-compressed files and the like) describe how data is stored, not
+  where a name points, so they are ordinary files and folders to us.
+- **Relative opens through verified parents.** The root of the operation is opened once, with
+  `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, and checked. Every child is then
+  opened **relative to its parent's handle**: `NtCreateFile` with `OBJECT_ATTRIBUTES.RootDirectory`
+  set to the parent handle and only the child's name, with `FILE_OPEN_REPARSE_POINT`, so the open
+  itself never follows a link. Each directory is checked (attributes, tag, file ID) through its own
+  new handle before anything inside it is opened. A path string is never resolved again below the
+  root, so renaming or replacing an ancestor after it was checked cannot redirect the operation.
+- **Ancestors are held.** Each directory on the current descent path stays open, without
+  `FILE_SHARE_DELETE`, until its subtree is finished. While we work in it, nobody else can rename,
+  delete or replace it. At most one handle is held per level of depth, and all are released in
+  `Drop` when unwinding.
+- If an entry that was listed as a plain folder turns out to be a name surrogate when opened, or
+  its file ID differs from the listing, the subtree changed while we worked. That item is skipped
+  and reported; nothing below it is touched.
+- **Delete** removes the link itself. Each item is deleted through the handle that was opened and
+  checked: `SetFileInformationByHandle(FileDispositionInfoEx, DELETE | POSIX_SEMANTICS)` on a handle
+  opened with `DELETE` access and `FILE_OPEN_REPARSE_POINT`. What was checked is what gets deleted.
+  Read-only items are cleared only after the user agrees.
+- **Copy** reproduces the link, not its target, for the two link kinds whose data we understand.
+  The target is read from the link's own handle (`FSCTL_GET_REPARSE_POINT`). Symlinks are
+  recreated with `CreateSymbolicLinkW` and junctions with `FSCTL_SET_REPARSE_POINT`, with that
+  same target. Any
+  other name-surrogate item, or a symlink we are not allowed to create (no symlink privilege and no
+  developer mode), is skipped and listed.
 - Acceptance tests (PR 4) run on a temp folder that contains a junction (`mklink /J`, no admin
   needed) to a mock folder **outside** it:
   - Permanent delete of the folder leaves the outside folder and its files byte-identical.
   - Copy of the folder creates a junction, not a second copy of the files.
-  - A test hook swaps a subfolder for a junction in the middle of a delete. The operation
-    stops and the outside folder is untouched.
+  - **Unknown name-surrogate tag:** a folder carrying a reparse point with a tag the app does not
+    know but that has the name-surrogate bit (set with `FSCTL_SET_REPARSE_POINT`, which needs admin:
+    CI runners are elevated, and locally the test is skipped when not elevated). Delete and copy do
+    not traverse it; it is removed as a link or reported as skipped. A unit test also checks the
+    classifier for every known tag and for the bit alone.
+  - **Parent swapped after verification:** a test hook pauses the delete right after a subfolder
+    was opened and checked. The test then tries to rename that subfolder away and put a junction to
+    the outside folder in its place. The rename fails with a sharing violation because the folder
+    is held. Even if the test hook forces the swap through first, the relative opens never reach the
+    junction's target. Expected: the outside folder is byte-identical, and the swapped item is
+    reported as skipped.
 
 **Move.** Same volume, decided by volume serial and file ID of both parents: `MoveFileExW`, a
 rename, which is atomic and instant. Across volumes, `MoveFileWithProgressW` cannot move folders,
-so a move is **copy, verify, then remove the source**:
-1. Copy the whole tree with the copy engine above, recording every item this operation creates.
-2. Verify each copied file: size and last-write time equal to the source, re-read through the
-   destination handle.
-3. Only after the whole tree is copied and verified, delete the source items bottom-up, with the
-   same link rules as delete.
+so a move is **copy, verify, then remove the source**. The rule is that **the version deleted is the
+version that was copied**:
+1. Each source file is opened, relative to its verified parent as above, with
+   `GENERIC_READ | DELETE` and share mode `FILE_SHARE_READ` only. From then until it is deleted, no
+   one can write to it, rename it or delete it. If that open fails, for example because another
+   program has the file open for writing, the file is not moved: it stays at the source and is
+   reported.
+2. The data is copied **through that same handle** with a read/write loop that has the same
+   progress and cancel hooks as copy. Attributes and timestamps are copied too. Named streams (for
+   example `Zone.Identifier`) are opened relative to the held file handle and copied the same way.
+   At this moment we also record the size and `ChangeTime` (`FILE_BASIC_INFO`). NTFS updates
+   `ChangeTime` on any write or metadata change, to any stream of the file.
+3. The destination is verified: size, then a re-read through the destination handle.
+4. Right before deleting, size and `ChangeTime` are read again **through the held handle**. If
+   anything differs (possible only through paths the share mode does not cover), the source is
+   kept, the copy is kept as well, and the item is reported as "source changed during the move,
+   both kept". Otherwise the file is deleted through the held handle
+   (`FileDispositionInfoEx`, `DELETE | POSIX_SEMANTICS`).
+   On volumes without `ChangeTime` (FAT/exFAT), the last-write time and size are used, and the share
+   mode is the main protection.
+5. Source folders are removed bottom-up only once they are empty, through their held handles.
+   There is no recursive force delete. A file that appeared in a source folder during the move
+   keeps that folder, and both are reported.
 
-On cancel or any failure before step 3, the source is left complete. The user sees exactly what
-happened, for example "Cancelled: 120 of 300 items copied to D:\Work, the source is unchanged",
-with a choice to remove the partial copy. That removes only the items this operation recorded as
-created, never anything that was already in the destination. A failure during step 3 lists the
-source items that are still there. Acceptance test (PR 4): cancel in the middle of a cross-volume
-move of a tree. Expected: the source is byte-identical, and the destination holds only
-fully-verified items or nothing. CI has one volume, so the test forces the cross-volume code path
-with a test switch; it also runs by hand against a real second drive before each release.
+Anything that cannot be guaranteed this way stays at the source, and the result is reported as a
+**partial move**: what moved, what stayed and why. On cancel, nothing more is deleted. The user
+sees exactly what happened, for example "Cancelled: 120 of 300 items moved to D:\Work, 180 still
+at the source", with a choice to remove destination copies of items that were not moved. That
+removes only items this operation recorded as created, never anything that was already in the
+destination.
+
+Acceptance tests (PR 4):
+- Cancel in the middle of a cross-volume move of a tree. Every source file that was not moved is
+  byte-identical, every moved file exists only at the destination, and the report matches both.
+- **Modify after verify:** a test hook pauses right after a source file was copied and verified.
+  The test then tries to append to that file. The write fails with a sharing violation, and the
+  deleted source equals the destination copy.
+- A source file held open for writing by another process before the move starts stays at the
+  source with its newest content, and is reported as not moved.
+- A unit test of the step 4 check with injected metadata (changed size, changed `ChangeTime`, FAT
+  without `ChangeTime`) always keeps the source.
+
+CI has one volume, so the tests force the cross-volume code path with a test switch. They also run
+by hand against a real second drive before each release.
+
 Drag between our own panes is internal (no OLE). Drag to or from other applications needs OLE
 `IDropTarget` / `DoDragDrop` and is out of MVP scope.
 
@@ -480,7 +559,8 @@ PRs, in order. Each one is shippable, keeps CI green and adds its checks:
    icons (shell thread), the minimal UI Automation provider (§1.2), `xtask fixtures` + `xtask perf`
    with the budgets in CI.
 4. **File operations.** Copy/move/delete/rename/new folder, conflict dialog, progress and cancel,
-   Recycle Bin, drag between panes, optional Windows menu.
+   Recycle Bin, drag between panes, optional Windows menu, and every file-operation acceptance
+   test in §3: links, swapped parents, modify-after-verify, partial moves, Recycle Bin accounting.
 5. **Persistence.** Settings file, saved folder sets, session restore, `xtask soak` in CI.
 
 Out of scope for the MVP: drag and drop with other applications (OLE), preview pane, search,
