@@ -246,7 +246,7 @@ pub struct ReplacedRecycleItem {
 }
 
 /// Raw result returned by `recycle_bin_delete_items`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellRecycleResult {
     /// Events reported via `PostDeleteItem` in delivery order.
     pub events: Vec<ShellDeleteEvent>,
@@ -265,13 +265,21 @@ pub struct ShellRecycleResult {
     /// Items whose outcome cannot be known (for example, the object the shell acted on could not
     /// be compared with the selected one). Never counted as recycled or deleted.
     pub uncertain: Vec<Vec<u16>>,
-    /// Full paths of temporary keep links that could not be removed. Each is a second name of
-    /// the selected file (never its last copy is dropped); the user decides what to do with it.
+    /// Full paths of temporary keep links that could not be removed although the selected file
+    /// was confirmed elsewhere (same file ID): each is a spare second name of that file.
     pub guards_left: Vec<Vec<u16>>,
+    /// Keep links (same file ID) that could not be renamed back to the selected name: each may
+    /// now be the only name of the selected file.
+    pub guards_only_copy: Vec<Vec<u16>>,
+    /// Keep-link names that could not be opened or no longer hold the selected file: what is at
+    /// each is unverified.
+    pub unverified_names: Vec<Vec<u16>>,
     /// True if `GetAnyOperationsAborted` returned TRUE or user cancelled.
     pub aborted: bool,
     /// Overall HRESULT of `PerformOperations` (0 on success).
     pub overall_hr: i32,
+    /// A shell call that could not be set up; the fields above still hold the earlier batches.
+    pub setup_error: Option<WinError>,
 }
 
 fn read_shell_item_path(item: &IShellItem) -> Option<Vec<u16>> {
@@ -305,10 +313,14 @@ struct PinnedSlot {
     expected_item_id: (u64, [u8; 16]),
     expected_is_dir: bool,
     expected_is_surrogate: bool,
+    /// `PreDeleteItem` cleared the shell to delete it: it must end with one outcome.
+    approved: bool,
 }
 
 #[cfg(test)]
 type AfterPreDeleteHook = Box<dyn Fn(&[u16]) + Send + Sync>;
+#[cfg(test)]
+type FailSetupHook = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Test-only hooks into a shell recycle call.
 #[cfg(test)]
@@ -318,6 +330,8 @@ struct SinkTestHooks {
     after_pre_delete: Option<AfterPreDeleteHook>,
     /// Runs after the shell call, right before the keep links are settled.
     before_settle: Option<AfterPreDeleteHook>,
+    /// Returning true fails a batch's shell setup.
+    fail_setup: Option<FailSetupHook>,
 }
 
 struct OwnedSinkState {
@@ -327,11 +341,37 @@ struct OwnedSinkState {
     refused_not_recyclable: Mutex<Vec<Vec<u16>>>,
     uncertain: Mutex<Vec<Vec<u16>>>,
     guards_left: Mutex<Vec<Vec<u16>>>,
+    guards_only_copy: Mutex<Vec<Vec<u16>>>,
+    unverified_names: Mutex<Vec<Vec<u16>>>,
     pinned: Mutex<Vec<PinnedSlot>>,
     #[cfg(test)]
     hooks: SinkTestHooks,
     cancel: Arc<AtomicBool>,
     on_progress: Mutex<Option<RecycleProgressFn>>,
+}
+
+impl OwnedSinkState {
+    fn new(
+        cancel: Arc<AtomicBool>,
+        on_progress: Option<RecycleProgressFn>,
+        #[cfg(test)] hooks: SinkTestHooks,
+    ) -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            identity_mismatches: Mutex::new(Vec::new()),
+            replaced_after_check: Mutex::new(Vec::new()),
+            refused_not_recyclable: Mutex::new(Vec::new()),
+            uncertain: Mutex::new(Vec::new()),
+            guards_left: Mutex::new(Vec::new()),
+            guards_only_copy: Mutex::new(Vec::new()),
+            unverified_names: Mutex::new(Vec::new()),
+            pinned: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            hooks,
+            cancel,
+            on_progress: Mutex::new(on_progress),
+        }
+    }
 }
 
 #[implement(IFileOperationProgressSink, Agile = false)]
@@ -428,7 +468,7 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         };
         let norm_path = strip_extended_prefix(&raw_path);
 
-        let pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
         let verify = |slot: &PinnedSlot| {
             verify_pinned_handle(
                 &slot.item_handle,
@@ -456,10 +496,16 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
             }
             return Err(Error::from_hresult(COPYENGINE_E_USER_CANCELLED));
         }
-        let ok = pinned
-            .iter()
+        let ok = match pinned
+            .iter_mut()
             .find(|s| equals_ignore_case(&s.plain_path, norm_path))
-            .is_some_and(verify);
+        {
+            Some(slot) if verify(slot) => {
+                slot.approved = true;
+                true
+            }
+            _ => false,
+        };
         drop(pinned);
         if !ok {
             self.state
@@ -504,63 +550,68 @@ impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
         }
         let newly_created_present = psinewlycreated.is_some();
         let newly_created_path = psinewlycreated.as_ref().and_then(read_shell_item_path);
+        // Only a callback naming a pinned item counts. Anything else (an unreadable path, a name
+        // we did not submit) says nothing about our items; `settle_keep_links` reports an item
+        // left without an outcome as unknown.
+        let Some(ip) = item_path else {
+            return Ok(());
+        };
+        let pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = pinned
+            .iter()
+            .find(|s| equals_ignore_case(&s.plain_path, strip_extended_prefix(&ip)))
+        else {
+            return Ok(());
+        };
         // Check through the pinned handle that the object the shell acted on is ours: a recycled
         // item must now live at the new Recycle Bin path, a deleted one must be gone. When that
         // cannot be read, the outcome is reported as uncertain, never as recycled or deleted.
-        if hrdelete.0 >= 0
-            && let Some(ref ip) = item_path
-        {
-            let norm = strip_extended_prefix(ip);
-            let pinned = self.state.pinned.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = pinned
-                .iter()
-                .find(|s| equals_ignore_case(&s.plain_path, norm))
-            {
-                let original_now_at = || match query_is_deleted(&slot.item_handle) {
-                    Ok(false) => final_path_of(&slot.item_handle)
-                        .ok()
-                        .map(|p| strip_extended_prefix(&p).to_vec()),
-                    _ => None,
-                };
-                // `Some(true)`: ours; `Some(false)`: another object; `None`: unknown.
-                let ours = match newly_created_path {
-                    // A file with a keep link is not gone; `settle_keep_links` decides.
-                    _ if !newly_created_present && slot.keep_link.is_some() => Some(true),
-                    Some(ref np) => final_path_of(&slot.item_handle).ok().map(|fp| {
-                        equals_ignore_case(strip_extended_prefix(&fp), strip_extended_prefix(np))
+        if hrdelete.0 >= 0 {
+            let original_now_at = || match query_is_deleted(&slot.item_handle) {
+                Ok(false) => final_path_of(&slot.item_handle)
+                    .ok()
+                    .map(|p| strip_extended_prefix(&p).to_vec()),
+                _ => None,
+            };
+            // `Some(true)`: ours; `Some(false)`: another object; `None`: unknown.
+            let ours = match newly_created_path {
+                // A file with a keep link is not gone; `settle_keep_links` decides.
+                _ if !newly_created_present && slot.keep_link.is_some() => Some(true),
+                Some(ref np) => final_path_of(&slot.item_handle).ok().map(|fp| {
+                    equals_ignore_case(strip_extended_prefix(&fp), strip_extended_prefix(np))
+                }),
+                None if newly_created_present => None,
+                None => query_is_deleted(&slot.item_handle).ok(),
+            };
+            match ours {
+                Some(true) => {}
+                Some(false) => self
+                    .state
+                    .replaced_after_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ReplacedRecycleItem {
+                        path: ip.clone(),
+                        recycled_as: newly_created_path.clone(),
+                        original_now_at: original_now_at(),
                     }),
-                    None if newly_created_present => None,
-                    None => query_is_deleted(&slot.item_handle).ok(),
-                };
-                match ours {
-                    Some(true) => {}
-                    Some(false) => self
-                        .state
-                        .replaced_after_check
+                None => {
+                    self.state
+                        .uncertain
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .push(ReplacedRecycleItem {
-                            path: ip.clone(),
-                            recycled_as: newly_created_path.clone(),
-                            original_now_at: original_now_at(),
-                        }),
-                    None => {
-                        self.state
-                            .uncertain
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(ip.clone());
-                        return Ok(());
-                    }
+                        .push(ip.clone());
+                    return Ok(());
                 }
             }
         }
+        drop(pinned);
         self.state
             .events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(ShellDeleteEvent {
-                item_path,
+                item_path: Some(ip),
                 hr: hrdelete.0,
                 newly_created_present,
                 newly_created_path,
@@ -721,6 +772,7 @@ fn run_single_delete_batch(
                         expected_item_id: item.expected_item_id,
                         expected_is_dir: item.expected_is_dir,
                         expected_is_surrogate: item.expected_is_surrogate,
+                        approved: false,
                     });
                 } else {
                     parse_failures.push((plain_slice.to_vec(), 2));
@@ -739,6 +791,10 @@ fn run_single_delete_batch(
     let batch_result = (|| -> Result<(bool, i32), WinError> {
         if pidls.is_empty() || state.cancel.load(Ordering::Acquire) {
             return Ok((state.cancel.load(Ordering::Acquire), 0));
+        }
+        #[cfg(test)]
+        if state.hooks.fail_setup.as_ref().is_some_and(|f| f()) {
+            return Err(WinError(0x8000_4005)); // E_FAIL
         }
         // SAFETY: Caller holds `ComInit::sta()` on this thread.
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
@@ -824,13 +880,32 @@ fn keep_link_name() -> Vec<u16> {
 /// After the shell call, settles each file's keep link. The keep link is removed only when the
 /// selected name still holds the file (same file ID) or the file was really recycled (the
 /// pinned handle now lives at the Recycle Bin path the shell reported). Otherwise the keep link
-/// is renamed back to the selected name. A keep link that cannot be removed or renamed stays,
-/// is reported in `guards_left` with its path, and is never the reason a last copy is dropped.
+/// is renamed back to the selected name. A keep link that cannot be removed (`guards_left`) or
+/// renamed back (`guards_only_copy`) stays and is reported; a keep name that cannot be opened or
+/// holds another object is reported as unverified (`unverified_names`). None is ever the reason
+/// a last copy is dropped. Last, every item `PreDeleteItem` approved that has no confirmed
+/// outcome is reported once as unknown.
 fn settle_keep_links(state: &OwnedSinkState) {
     #[cfg(test)]
     if let Some(ref hook) = state.hooks.before_settle {
         hook(&[]);
     }
+    fn lock(m: &Mutex<Vec<Vec<u16>>>) -> std::sync::MutexGuard<'_, Vec<Vec<u16>>> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    let names = |p: &[u16], plain: &[u16]| equals_ignore_case(strip_extended_prefix(p), plain);
+    // The shell's callbacks for this item are dropped; it is counted once, as unknown.
+    let mark_unknown = |plain: &[u16]| {
+        state
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| !e.item_path.as_deref().is_some_and(|p| names(p, plain)));
+        let mut u = lock(&state.uncertain);
+        if !u.iter().any(|p| names(p, plain)) {
+            u.push(plain.to_vec());
+        }
+    };
     let pinned = state.pinned.lock().unwrap_or_else(|e| e.into_inner());
     for slot in pinned.iter() {
         let Some(ref keep) = slot.keep_link else {
@@ -842,28 +917,6 @@ fn settle_keep_links(state: &OwnedSinkState) {
             query_file_identity(h)
                 .is_ok_and(|id| (id.volume_serial, id.file_id) == slot.expected_item_id)
         };
-        let leave_guard = || {
-            state
-                .guards_left
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(keep_full.clone());
-        };
-        let Ok(keep_h) = open_relative_existing(
-            &slot.parent_handle,
-            keep,
-            OpenAccess::FileDeleteOnly,
-            ShareMode::All,
-            false,
-        ) else {
-            leave_guard();
-            continue;
-        };
-        if !is_ours(&keep_h) {
-            // The keep name holds something else now: not ours to touch.
-            leave_guard();
-            continue;
-        }
         let selected_ours = open_relative_existing(
             &slot.parent_handle,
             &slot.leaf,
@@ -879,9 +932,9 @@ fn settle_keep_links(state: &OwnedSinkState) {
             .iter()
             .any(|e| {
                 e.hr >= 0
-                    && e.item_path.as_deref().is_some_and(|p| {
-                        equals_ignore_case(strip_extended_prefix(p), &slot.plain_path)
-                    })
+                    && e.item_path
+                        .as_deref()
+                        .is_some_and(|p| names(p, &slot.plain_path))
                     && e.newly_created_path.as_deref().is_some_and(|np| {
                         final_path_of(&slot.item_handle).is_ok_and(|fp| {
                             equals_ignore_case(
@@ -891,19 +944,55 @@ fn settle_keep_links(state: &OwnedSinkState) {
                         })
                     })
             });
+        let is_replaced = || {
+            state
+                .replaced_after_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| names(&r.path, &slot.plain_path))
+        };
+        // Identity through an attributes-only open, which another holder's sharing cannot block.
+        let keep_verified = open_relative_existing(
+            &slot.parent_handle,
+            keep,
+            OpenAccess::ReparseRead,
+            ShareMode::All,
+            false,
+        )
+        .is_ok_and(|h| is_ours(&h));
+        if !keep_verified {
+            // Not openable, or the keep name holds something else now: not ours to touch, and
+            // nothing confirms where the file is unless the selected name or the bin holds it.
+            lock(&state.unverified_names).push(keep_full);
+            if !selected_ours && !recycled_ours && !is_replaced() {
+                mark_unknown(&slot.plain_path);
+            }
+            continue;
+        }
+        let keep_h = open_relative_existing(
+            &slot.parent_handle,
+            keep,
+            OpenAccess::FileDeleteOnly,
+            ShareMode::All,
+            false,
+        )
+        .ok()
+        .filter(|h| is_ours(h));
         if selected_ours || recycled_ours {
-            if delete_by_handle_posix(&keep_h).is_err() {
-                leave_guard();
+            if !keep_h.is_some_and(|h| delete_by_handle_posix(&h).is_ok()) {
+                lock(&state.guards_left).push(keep_full);
             }
             continue;
         }
 
         // The selected name no longer holds the file and it was not recycled: put it back.
-        let restored =
-            rename_by_handle_relative(&keep_h, &slot.parent_handle, &slot.leaf, false, false)
-                .is_ok();
+        let restored = keep_h.is_some_and(|h| {
+            rename_by_handle_relative(&h, &slot.parent_handle, &slot.leaf, false, false).is_ok()
+        });
         if !restored {
-            leave_guard();
+            // The keep link may now be the file's only name.
+            lock(&state.guards_only_copy).push(keep_full.clone());
         }
         let mut replaced = state
             .replaced_after_check
@@ -911,7 +1000,7 @@ fn settle_keep_links(state: &OwnedSinkState) {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(r) = replaced
             .iter_mut()
-            .find(|r| equals_ignore_case(strip_extended_prefix(&r.path), &slot.plain_path))
+            .find(|r| names(&r.path, &slot.plain_path))
         {
             // The shell took another object at that name (already reported as replaced).
             if r.original_now_at.is_none() {
@@ -924,25 +1013,48 @@ fn settle_keep_links(state: &OwnedSinkState) {
             continue;
         }
         drop(replaced);
-        // The shell's callbacks for the selected name described a delete that did not stick.
-        state
+        if restored {
+            // The shell's callbacks for the selected name described a delete that did not stick.
+            state
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|e| {
+                    !e.item_path
+                        .as_deref()
+                        .is_some_and(|p| names(p, &slot.plain_path))
+                });
+            lock(&state.refused_not_recyclable).push(slot.plain_path.clone());
+        } else {
+            // The data is safe under the keep link, but the selected name is gone.
+            mark_unknown(&slot.plain_path);
+        }
+    }
+
+    for slot in pinned.iter().filter(|s| s.approved) {
+        let has = |m: &Mutex<Vec<Vec<u16>>>| lock(m).iter().any(|p| names(p, &slot.plain_path));
+        let has_outcome = state
             .events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|e| {
-                !e.item_path
+            .iter()
+            .any(|e| {
+                e.item_path
                     .as_deref()
-                    .is_some_and(|p| equals_ignore_case(strip_extended_prefix(p), &slot.plain_path))
-            });
-        let list = if restored {
-            &state.refused_not_recyclable
-        } else {
-            // The data is safe under the keep link, but the selected name is gone.
-            &state.uncertain
-        };
-        list.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(slot.plain_path.clone());
+                    .is_some_and(|p| names(p, &slot.plain_path))
+            })
+            || state
+                .replaced_after_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| names(&r.path, &slot.plain_path))
+            || has(&state.refused_not_recyclable)
+            || has(&state.uncertain)
+            || has(&state.identity_mismatches);
+        if !has_outcome {
+            lock(&state.uncertain).push(slot.plain_path.clone());
+        }
     }
 }
 
@@ -966,7 +1078,7 @@ pub fn recycle_bin_delete_items(
     items: Vec<PinnedRecycleItem>,
     cancel: Arc<AtomicBool>,
     on_progress: Option<RecycleProgressFn>,
-) -> Result<ShellRecycleResult, WinError> {
+) -> ShellRecycleResult {
     recycle_items(
         owner_hwnd_raw,
         items,
@@ -983,7 +1095,7 @@ fn recycle_items(
     cancel: Arc<AtomicBool>,
     on_progress: Option<RecycleProgressFn>,
     #[cfg(test)] hooks: SinkTestHooks,
-) -> Result<ShellRecycleResult, WinError> {
+) -> ShellRecycleResult {
     let owner_hwnd = (owner_hwnd_raw != 0).then_some(HWND(owner_hwnd_raw as *mut c_void));
     let mut normal: Vec<PinnedRecycleItem> = Vec::with_capacity(items.len());
     let mut oversized: Vec<PinnedRecycleItem> = Vec::new();
@@ -995,20 +1107,14 @@ fn recycle_items(
         }
     }
 
-    let state = Arc::new(OwnedSinkState {
-        events: Mutex::new(Vec::new()),
-        identity_mismatches: Mutex::new(Vec::new()),
-        replaced_after_check: Mutex::new(Vec::new()),
-        refused_not_recyclable: Mutex::new(Vec::new()),
-        uncertain: Mutex::new(Vec::new()),
-        guards_left: Mutex::new(Vec::new()),
-        pinned: Mutex::new(Vec::new()),
+    let state = Arc::new(OwnedSinkState::new(
+        Arc::clone(&cancel),
+        on_progress,
         #[cfg(test)]
         hooks,
-        cancel: Arc::clone(&cancel),
-        on_progress: Mutex::new(on_progress),
-    });
+    ));
     let mut parse_failures = Vec::new();
+    let mut setup_error = None;
     let mut aborted = false;
     let mut overall_hr = 0i32;
 
@@ -1032,7 +1138,14 @@ fn recycle_items(
             break;
         }
         let refused_before = refused();
-        let (a, hr) = run_single_delete_batch(owner_hwnd, batch, &state, &mut parse_failures)?;
+        let (a, hr) = match run_single_delete_batch(owner_hwnd, batch, &state, &mut parse_failures)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                setup_error = Some(e);
+                break;
+            }
+        };
         let refusal_only = refused() > refused_before && !cancel.load(Ordering::Acquire);
         aborted |= a && !refusal_only;
         if hr != 0 && overall_hr == 0 && !refusal_only {
@@ -1091,19 +1204,23 @@ fn recycle_items(
             .unwrap_or_else(|e| e.into_inner()),
     );
     let uncertain = std::mem::take(&mut *state.uncertain.lock().unwrap_or_else(|e| e.into_inner()));
-    let guards_left =
-        std::mem::take(&mut *state.guards_left.lock().unwrap_or_else(|e| e.into_inner()));
-    Ok(ShellRecycleResult {
+    let take = |m: &Mutex<Vec<Vec<u16>>>| {
+        std::mem::take(&mut *m.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    ShellRecycleResult {
         events,
         parse_failures,
         identity_mismatches,
         replaced_after_check,
         refused_not_recyclable,
         uncertain,
-        guards_left,
+        guards_left: take(&state.guards_left),
+        guards_only_copy: take(&state.guards_only_copy),
+        unverified_names: take(&state.unverified_names),
         aborted,
         overall_hr,
-    })
+        setup_error,
+    }
 }
 
 /// Frees unused COM libraries on the current STA thread (called after shell operations).
@@ -1628,8 +1745,7 @@ mod tests {
             vec![pinned_file, pinned_dir, bad],
             Arc::new(AtomicBool::new(false)),
             None,
-        )
-        .unwrap();
+        );
         cleanup_recycled(&res.events);
 
         assert_eq!(
@@ -1701,8 +1817,7 @@ mod tests {
                 })),
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         let recycled: Vec<Vec<u8>> = res
             .events
             .iter()
@@ -1821,8 +1936,7 @@ mod tests {
                 })),
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         drop(held.lock().unwrap().take());
         cleanup_recycled(&res.events);
 
@@ -1873,8 +1987,7 @@ mod tests {
                 })),
                 ..Default::default()
             },
-        )
-        .unwrap();
+        );
         cleanup_recycled(&res.events);
 
         let keeps = keep_links_in(&root);
@@ -1885,7 +1998,8 @@ mod tests {
             "the data must be kept under the keep link"
         );
         assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), b"NEWCOMER");
-        assert_eq!(res.guards_left.len(), 1, "{res:?}");
+        assert_eq!(res.guards_only_copy.len(), 1, "{res:?}");
+        assert!(res.guards_left.is_empty(), "{res:?}");
         assert_eq!(res.uncertain.len(), 1, "{res:?}");
         assert!(
             !res.events
@@ -1918,8 +2032,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
             SinkTestHooks::default(),
-        )
-        .unwrap();
+        );
         cleanup_recycled(&res.events);
 
         assert!(
@@ -1936,6 +2049,171 @@ mod tests {
             "{res:?}"
         );
         assert!(keep_links_in(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sink with `items` pinned as approved by `PreDeleteItem`, for driving callbacks directly.
+    fn approved_sink(
+        items: Vec<(PinnedRecycleItem, Option<Vec<u16>>)>,
+    ) -> (Arc<OwnedSinkState>, IFileOperationProgressSink) {
+        let state = Arc::new(OwnedSinkState::new(
+            Arc::new(AtomicBool::new(false)),
+            None,
+            SinkTestHooks::default(),
+        ));
+        *state.pinned.lock().unwrap() = items
+            .into_iter()
+            .map(|(item, keep_link)| {
+                let plain = item.plain_path.as_slice_without_nul().to_vec();
+                PinnedSlot {
+                    leaf: plain
+                        .rsplit(|&c| c == b'\\' as u16)
+                        .next()
+                        .unwrap()
+                        .to_vec(),
+                    plain_path: plain,
+                    item_handle: item.item_handle,
+                    parent_handle: item.parent_handle,
+                    keep_link,
+                    expected_item_id: item.expected_item_id,
+                    expected_is_dir: item.expected_is_dir,
+                    expected_is_surrogate: item.expected_is_surrogate,
+                    approved: true,
+                }
+            })
+            .collect();
+        let sink: IFileOperationProgressSink = RecycleProgressSink {
+            state: Arc::clone(&state),
+        }
+        .into();
+        (state, sink)
+    }
+
+    fn shell_item(path: &[u16]) -> IShellItem {
+        let w = WideCString::from_utf16(path).unwrap();
+        // SAFETY: `w` is a NUL-terminated path alive for the call.
+        unsafe { windows::Win32::UI::Shell::SHCreateItemFromParsingName(w.as_pcwstr(), None) }
+            .unwrap()
+    }
+
+    /// Round 6, item 3: a success callback that names no pinned item adds nothing to the
+    /// totals, and an approved item left without a confirmed outcome is reported as unknown.
+    #[test]
+    fn unmatched_success_callback_counts_nothing_and_item_is_unknown() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = temp_root("unmatched_cb");
+        std::fs::write(root.join("a.txt"), b"A").unwrap();
+        std::fs::write(root.join("other.txt"), b"O").unwrap();
+        let pinned = make_pinned(&root, "a.txt");
+        let a_path = pinned.plain_path.as_slice_without_nul().to_vec();
+        let other = shell_item(
+            &[
+                &a_path[..a_path.len() - 5],
+                &"other.txt".encode_utf16().collect::<Vec<_>>(),
+            ]
+            .concat(),
+        );
+        let (state, sink) = approved_sink(vec![(pinned, None)]);
+        // SAFETY: Valid sink and item on this STA thread.
+        unsafe {
+            sink.PostDeleteItem(0, &other, HRESULT(0), &other).unwrap();
+            sink.PostDeleteItem(0, &other, HRESULT(0), None).unwrap();
+        }
+        assert!(state.events.lock().unwrap().is_empty());
+        settle_keep_links(&state);
+        assert!(state.events.lock().unwrap().is_empty());
+        assert_eq!(*state.uncertain.lock().unwrap(), vec![a_path]);
+        drop(sink);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 6, item 3 (security check detail) and item 2: the shell deleted the selected name
+    /// and the keep link cannot be reopened. The delete is not counted; the item is unknown once,
+    /// and the keep name is reported as unverified, not as a removable second name.
+    #[test]
+    fn deleted_name_with_unopenable_keep_link_is_unknown_once() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = temp_root("keep_unopenable");
+        std::fs::write(root.join("b.txt"), b"B").unwrap();
+        let pinned = make_pinned(&root, "b.txt");
+        let b_path = pinned.plain_path.as_slice_without_nul().to_vec();
+        let keep = keep_link_name();
+        create_hard_link_by_handle(&pinned.item_handle, &pinned.parent_handle, &keep).unwrap();
+        let item = shell_item(&b_path);
+        let (state, sink) = approved_sink(vec![(pinned, Some(keep.clone()))]);
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        // SAFETY: Valid sink and item on this STA thread.
+        unsafe { sink.PostDeleteItem(0, &item, HRESULT(0), None) }.unwrap();
+        assert_eq!(state.events.lock().unwrap().len(), 1);
+        std::fs::rename(
+            root.join(String::from_utf16_lossy(&keep)),
+            root.join("moved.tmp"),
+        )
+        .unwrap();
+        settle_keep_links(&state);
+        assert!(state.events.lock().unwrap().is_empty());
+        assert_eq!(*state.uncertain.lock().unwrap(), vec![b_path]);
+        assert_eq!(state.unverified_names.lock().unwrap().len(), 1);
+        assert!(state.guards_left.lock().unwrap().is_empty());
+        assert!(state.guards_only_copy.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(root.join("moved.tmp")).unwrap(), b"B");
+        drop(sink);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round 6, item 4: a later batch whose shell setup fails does not drop the earlier batch's
+    /// results; the error comes back with them.
+    #[test]
+    fn setup_error_keeps_earlier_batch_results() {
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = temp_root("setup_error");
+        if !recyclable_temp_volume() || !make_oversized(&root, "big.bin") {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(root.join("small.txt"), b"S").unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_c = Arc::clone(&calls);
+        let res = recycle_items(
+            0,
+            vec![
+                make_pinned(&root, "small.txt"),
+                make_pinned(&root, "big.bin"),
+            ],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            SinkTestHooks {
+                fail_setup: Some(Box::new(move || {
+                    calls_c.fetch_add(1, Ordering::SeqCst) == 1
+                })),
+                ..Default::default()
+            },
+        );
+        cleanup_recycled(&res.events);
+
+        assert!(res.setup_error.is_some(), "{res:?}");
+        assert_eq!(
+            res.events
+                .iter()
+                .filter(|e| e.hr >= 0 && e.newly_created_present)
+                .count(),
+            1,
+            "the first batch's recycle must be kept: {res:?}"
+        );
+        assert!(!root.join("small.txt").exists());
+        assert!(root.join("big.bin").exists());
+        assert!(keep_links_in(&root).is_empty(), "{res:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

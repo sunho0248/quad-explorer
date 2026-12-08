@@ -442,8 +442,13 @@ pub struct RecycleAccounting {
     pub replaced: Vec<ReplacedRecycleItem>,
     /// Items whose outcome could not be known (neither recycled nor deleted is claimed).
     pub uncertain: Vec<Vec<u16>>,
-    /// Temporary second names of selected files that could not be removed (paths).
+    /// Temporary second names that could not be removed while the file is confirmed elsewhere
+    /// (same file ID): spare names the user may delete.
     pub guards_left: Vec<Vec<u16>>,
+    /// Temporary second names that could not be renamed back: each may be the file's only name.
+    pub guards_only_copy: Vec<Vec<u16>>,
+    /// Temporary names whose content could not be verified.
+    pub unverified_names: Vec<Vec<u16>>,
 }
 
 impl RecycleAccounting {
@@ -489,6 +494,18 @@ impl RecycleAccounting {
                 join(&self.guards_left)
             ));
         }
+        if !self.guards_only_copy.is_empty() {
+            parts.push(format!(
+                "The selected file(s) could not be put back under their own name(s) and are now at: {}. This is your file; keep it.",
+                join(&self.guards_only_copy)
+            ));
+        }
+        if !self.unverified_names.is_empty() {
+            parts.push(format!(
+                "Temporary name(s) could not be checked: {}. What is there now is unverified.",
+                join(&self.unverified_names)
+            ));
+        }
         for r in &self.replaced {
             let what = match r.recycled_as {
                 Some(ref bin) => format!(
@@ -528,6 +545,8 @@ pub fn classify_recycle_results(
         replaced: shell_res.replaced_after_check.clone(),
         uncertain: shell_res.uncertain.clone(),
         guards_left: shell_res.guards_left.clone(),
+        guards_only_copy: shell_res.guards_only_copy.clone(),
+        unverified_names: shell_res.unverified_names.clone(),
         deleted_permanently: precheck_perm_ok,
         failed: precheck_perm_failed + shell_res.parse_failures.len() as u64,
         aborted: shell_res.aborted,
@@ -1839,6 +1858,76 @@ struct VerifiedRecycleCandidate {
     expected_id: VerifiedIdentity,
 }
 
+/// True when the item holds no named data streams (or its volume has none). A list that cannot
+/// be read counts as having streams.
+fn has_no_named_streams(h: &WinHandle) -> bool {
+    match query_volume_stream_support(h) {
+        VolumeStreamSupport::Unsupported => true,
+        VolumeStreamSupport::Supported => {
+            enumerate_streams(h).is_ok_and(|l| l.iter().all(|st| is_default_data_stream(&st.name)))
+        }
+        VolumeStreamSupport::Unknown => false,
+    }
+}
+
+/// Asks the user about items the Recycle Bin cannot take and acts on the answer: skip them, or
+/// delete them permanently, each bound to its verified identity. `tally` is (skipped, deleted
+/// permanently, failed). Returns false when the user cancelled the whole operation.
+fn consent_non_recyclable<C: FileOpCallbacks>(
+    run: &mut OpRun<'_, C>,
+    op_id: u64,
+    items: &[(WidePath, Vec<u16>)],
+    ids: Vec<Option<VerifiedIdentity>>,
+    queued_ops: usize,
+    tally: (&mut u64, &mut u64, &mut u64),
+) -> bool {
+    let display_list: Vec<Vec<u16>> = items
+        .iter()
+        .map(|(p, n)| p.join_child(n).display_utf16())
+        .collect();
+    let choice = match run.callbacks.on_prompt(FileOpPrompt::NonRecyclable {
+        items: display_list,
+    }) {
+        PromptReply::NonRecyclable(d) => d,
+        _ => NonRecyclableDecision::Cancel,
+    };
+    if run.is_cancelled() || choice == NonRecyclableDecision::Cancel {
+        run.mark_cancelled();
+        return false;
+    }
+    if choice == NonRecyclableDecision::SkipAll {
+        *tally.0 += items.len() as u64;
+        for (p, n) in items {
+            run.report.skipped.push(SkippedItem {
+                path: p.join_child(n).to_lossy_utf8(),
+                reason: SkipReason::NotRecyclable,
+            });
+        }
+        return true;
+    }
+    let mut perm_opts = run.options.clone();
+    perm_opts.require_identities =
+        run.options.require_identities || ids.iter().any(Option::is_some);
+    perm_opts.expected_identities = ids;
+    let perm_report = permanent_delete(
+        op_id,
+        items,
+        Arc::clone(&run.cancel),
+        &perm_opts,
+        run.callbacks,
+        queued_ops,
+    );
+    *tally.1 += perm_report.succeeded;
+    *tally.2 += perm_report.failed.len() as u64;
+    *tally.0 += perm_report.skipped.len() as u64;
+    run.report.skipped.extend(perm_report.skipped);
+    run.report.failed.extend(perm_report.failed);
+    if perm_report.cancelled {
+        run.mark_cancelled();
+    }
+    true
+}
+
 /// Deletes `items` to the Windows Recycle Bin with pre-check, verified parent/item identity binding
 /// across confirmation dialogs, and exact `IFileOperationProgressSink` accounting (§3.2).
 pub fn recycle_bin_delete<C: FileOpCallbacks>(
@@ -1917,13 +2006,7 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             // A folder's named streams are data the shell's protection does not cover (a
             // childless folder is deleted as one item): such a folder, or one whose streams cannot
             // be listed, needs the user's consent in our dialog instead.
-            let dir_without_streams = !item_tag.is_dir()
-                || match query_volume_stream_support(&item_h) {
-                    VolumeStreamSupport::Unsupported => true,
-                    VolumeStreamSupport::Supported => enumerate_streams(&item_h)
-                        .is_ok_and(|l| l.iter().all(|st| is_default_data_stream(&st.name))),
-                    VolumeStreamSupport::Unknown => false,
-                };
+            let dir_without_streams = !item_tag.is_dir() || has_no_named_streams(&item_h);
             Some((
                 VerifiedIdentity::from_handles(parent_id, item_id, item_tag),
                 parent_final,
@@ -1988,71 +2071,28 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         return run.report;
     }
 
-    if !non_recyclable.is_empty() {
-        let display_list: Vec<Vec<u16>> = non_recyclable
-            .iter()
-            .map(|(p, n)| p.join_child(n).display_utf16())
-            .collect();
-        let choice = match run.callbacks.on_prompt(FileOpPrompt::NonRecyclable {
-            items: display_list,
-        }) {
-            PromptReply::NonRecyclable(d) => d,
-            _ => NonRecyclableDecision::Cancel,
-        };
-        if run.is_cancelled() {
-            run.mark_cancelled();
-            run.report.recycle = Some(RecycleAccounting {
-                skipped: precheck_skipped,
-                not_reached: (non_recyclable.len() + recyclable.len()) as u64,
-                aborted: true,
-                ..Default::default()
-            });
-            run.emit_progress(&[], true);
-            return run.report;
-        }
-        match choice {
-            NonRecyclableDecision::Cancel => {
-                run.mark_cancelled();
-                run.report.recycle = Some(RecycleAccounting {
-                    skipped: precheck_skipped,
-                    not_reached: (non_recyclable.len() + recyclable.len()) as u64,
-                    aborted: true,
-                    ..Default::default()
-                });
-                return run.report;
-            }
-            NonRecyclableDecision::SkipAll => {
-                precheck_skipped += non_recyclable.len() as u64;
-                for (p, n) in &non_recyclable {
-                    run.report.skipped.push(SkippedItem {
-                        path: p.join_child(n).to_lossy_utf8(),
-                        reason: SkipReason::NotRecyclable,
-                    });
-                }
-            }
-            NonRecyclableDecision::DeletePermanently => {
-                let mut perm_opts = options.clone();
-                perm_opts.expected_identities = non_recyclable_ids;
-                perm_opts.require_identities = options.require_identities
-                    || perm_opts.expected_identities.iter().any(Option::is_some);
-                let perm_report = permanent_delete(
-                    op_id,
-                    &non_recyclable,
-                    Arc::clone(&run.cancel),
-                    &perm_opts,
-                    run.callbacks,
-                    queued_ops,
-                );
-                precheck_perm_ok = perm_report.succeeded;
-                precheck_perm_failed = perm_report.failed.len() as u64;
-                precheck_skipped += perm_report.skipped.len() as u64;
-                run.report.skipped.extend(perm_report.skipped);
-                run.report.failed.extend(perm_report.failed);
-                if perm_report.cancelled {
-                    run.mark_cancelled();
-                }
-            }
-        }
+    if !non_recyclable.is_empty()
+        && !consent_non_recyclable(
+            &mut run,
+            op_id,
+            &non_recyclable,
+            non_recyclable_ids,
+            queued_ops,
+            (
+                &mut precheck_skipped,
+                &mut precheck_perm_ok,
+                &mut precheck_perm_failed,
+            ),
+        )
+    {
+        run.report.recycle = Some(RecycleAccounting {
+            skipped: precheck_skipped,
+            not_reached: (non_recyclable.len() + recyclable.len()) as u64,
+            aborted: true,
+            ..Default::default()
+        });
+        run.emit_progress(&[], true);
+        return run.report;
     }
 
     // Re-verify EVERY recyclable item's parent handle AND child File ID right before handing
@@ -2062,6 +2102,9 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
     // delete, rename, or replace the verified target before shell handoff!
     let mut pinned_items: Vec<PinnedRecycleItem> = Vec::with_capacity(recyclable.len());
     let mut unreached_due_to_cancel = 0usize;
+    // Folders that gained a named stream (or whose streams cannot be listed) since the pre-check.
+    let mut late_non_recyclable: Vec<(WidePath, Vec<u16>)> = Vec::new();
+    let mut late_ids: Vec<Option<VerifiedIdentity>> = Vec::new();
 
     if !recyclable.is_empty() && !run.is_cancelled() {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -2168,6 +2211,13 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
                 });
                 continue;
             }
+            // The streams can change while a dialog or the queue waits: check them again on the
+            // held handle, and send such a folder to the user's consent instead of the shell.
+            if cand.expected_id.is_dir && !has_no_named_streams(&item_h) {
+                late_non_recyclable.push((cand.orig_parent.clone(), cand.leaf_name.clone()));
+                late_ids.push(Some(cand.expected_id));
+                continue;
+            }
 
             pinned_items.push(PinnedRecycleItem {
                 plain_path: verified_plain,
@@ -2180,6 +2230,23 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         }
     } else if !recyclable.is_empty() && run.is_cancelled() {
         unreached_due_to_cancel = recyclable.len();
+    }
+    if !late_non_recyclable.is_empty()
+        && !consent_non_recyclable(
+            &mut run,
+            op_id,
+            &late_non_recyclable,
+            late_ids,
+            queued_ops,
+            (
+                &mut precheck_skipped,
+                &mut precheck_perm_ok,
+                &mut precheck_perm_failed,
+            ),
+        )
+    {
+        unreached_due_to_cancel += late_non_recyclable.len() + pinned_items.len();
+        pinned_items.clear();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2197,15 +2264,9 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
         }
         drop(pinned_items);
         ShellRecycleResult {
-            events: Vec::new(),
-            parse_failures: Vec::new(),
-            identity_mismatches: Vec::new(),
-            replaced_after_check: Vec::new(),
-            refused_not_recyclable: Vec::new(),
-            uncertain: Vec::new(),
-            guards_left: Vec::new(),
             aborted: was_cancelled,
             overall_hr: 0,
+            ..Default::default()
         }
     } else {
         let _com = match ComInit::sta() {
@@ -2220,44 +2281,31 @@ pub fn recycle_bin_delete<C: FileOpCallbacks>(
             }
         };
         if _com.is_some() {
-            match recycle_bin_delete_items(
+            let mut r = recycle_bin_delete_items(
                 options.owner_hwnd_raw,
                 pinned_items,
                 Arc::clone(&run.cancel),
                 None,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    run.report.failed.push(FailedItem {
-                        path: "Recycle Bin".to_string(),
-                        op: "recycle_bin",
-                        code: e.code(),
-                    });
-                    ShellRecycleResult {
-                        events: Vec::new(),
-                        parse_failures: Vec::new(),
-                        identity_mismatches: Vec::new(),
-                        replaced_after_check: Vec::new(),
-                        refused_not_recyclable: Vec::new(),
-                        uncertain: Vec::new(),
-                        guards_left: Vec::new(),
-                        aborted: run.is_cancelled(),
-                        overall_hr: e.code() as i32,
-                    }
+            );
+            // The batches before the failed setup still count, with their guards and unknowns.
+            if let Some(e) = r.setup_error {
+                run.report.failed.push(FailedItem {
+                    path: "Recycle Bin".to_string(),
+                    op: "recycle_bin",
+                    code: e.code(),
+                });
+                r.aborted |= run.is_cancelled();
+                if r.overall_hr == 0 {
+                    r.overall_hr = e.code() as i32;
                 }
             }
+            r
         } else {
             drop(pinned_items);
             ShellRecycleResult {
-                events: Vec::new(),
-                parse_failures: Vec::new(),
-                identity_mismatches: Vec::new(),
-                replaced_after_check: Vec::new(),
-                refused_not_recyclable: Vec::new(),
-                uncertain: Vec::new(),
-                guards_left: Vec::new(),
                 aborted: false,
                 overall_hr: -1,
+                ..Default::default()
             }
         }
     };

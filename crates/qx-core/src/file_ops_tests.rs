@@ -1552,6 +1552,7 @@ fn recycle_bin_accounting_unit_test_every_combination() {
         guards_left: Vec::new(),
         aborted: true,
         overall_hr: -2144927744,
+        ..Default::default()
     };
 
     // Shell batch had 9 items: 2 recycled, 1 nuked, 1 failed, 1 parse failure => 4 not reached.
@@ -4016,5 +4017,75 @@ fn folder_with_named_stream_needs_consent_before_any_delete() {
             read_dir_ads(&dir, ":tag:$DATA").as_deref(),
             Some(b"FOLDER_DATA".as_slice())
         );
+    }
+}
+
+/// Round 6, item 1: a folder that had no named stream at the pre-check gains one while the
+/// non-recyclable dialog (for another item) is open. The streams are checked again on the held
+/// handle right before the shell handoff, so the folder goes to the user's consent, not to the
+/// shell; skipped or cancelled, it stays with its stream.
+#[test]
+fn folder_stream_added_during_dialog_needs_consent() {
+    for decision in [
+        NonRecyclableDecision::SkipAll,
+        NonRecyclableDecision::Cancel,
+    ] {
+        let root = TempRoot::create("r6-dir-stream-late");
+        let dir = root.path().join("tagged");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.path().join("other.txt"), b"OTHER").unwrap();
+        let other_wp = wp(&root.path().join("other.txt"));
+        let opts = FileOpOptions {
+            hooks: FileOpTestHooks {
+                can_recycle_override: Some(Arc::new(move |p| p != &other_wp)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompts = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let (prompts_c, dir_c) = (Arc::clone(&prompts), dir.clone());
+        let mut cb = SimpleCallbacks::new(move |p| match p {
+            FileOpPrompt::NonRecyclable { items } => {
+                let mut seen = prompts_c.lock().unwrap();
+                if seen.is_empty() {
+                    write_ads(&dir_c, ":tag:$DATA", b"LATE_DATA");
+                }
+                seen.push(items.iter().map(|i| String::from_utf16_lossy(i)).collect());
+                PromptReply::NonRecyclable(if seen.len() == 1 {
+                    NonRecyclableDecision::SkipAll
+                } else {
+                    decision
+                })
+            }
+            _ => default_prompt(p),
+        });
+        let rep = recycle_bin_delete(
+            alloc_op_id(),
+            &[
+                (wp(root.path()), w("other.txt")),
+                (wp(root.path()), w("tagged")),
+            ],
+            Arc::new(AtomicBool::new(false)),
+            &opts,
+            &mut cb,
+            0,
+        );
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2, "{rep:?}");
+        assert!(
+            prompts[0].iter().all(|p| !p.ends_with("tagged")),
+            "{prompts:?}"
+        );
+        assert!(
+            prompts[1].iter().any(|p| p.ends_with("tagged")),
+            "{prompts:?}"
+        );
+        let acc = rep.recycle.as_ref().unwrap();
+        assert_eq!((acc.recycled, acc.deleted_permanently), (0, 0), "{rep:?}");
+        assert_eq!(
+            read_dir_ads(&dir, ":tag:$DATA").as_deref(),
+            Some(b"LATE_DATA".as_slice())
+        );
+        assert!(root.path().join("other.txt").exists());
     }
 }

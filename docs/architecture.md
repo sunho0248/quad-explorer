@@ -371,7 +371,9 @@ detaches it like a stuck I/O worker.
      "These 3 items cannot go to the Recycle Bin. Delete them permanently / Skip them". Skip is
      the default. An approved item is deleted by our own permanent delete, bound to the file ID
      shown in the dialog: if it was replaced while the dialog was open, the replacement is
-     skipped.
+     skipped. Right before the shell call a folder's streams are checked again through its held
+     handle; a folder that gained a stream while the dialog or the queue waited, or whose
+     streams cannot be read, goes to the same dialog instead of the shell.
    - The rest goes to `IFileOperation::DeleteItems` on the shell thread with
      `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI`. There is no
      `FOF_WANTNUKEWARNING`: the shell never offers a permanent delete. `FOF_NOERRORUI` keeps
@@ -388,9 +390,13 @@ detaches it like a stuck I/O worker.
        handle now lives at the Recycle Bin path the shell reported). A link count is never used:
        a file can have other hard links. Otherwise the keep link is renamed back to the
        selected name and the item is reported as skipped (not recyclable) instead of deleted.
-       A keep link that cannot be removed, or cannot be renamed back because the name was taken,
-       stays where it is and is listed with its path in the banner; the item's outcome is then
-       reported as unknown, never as deleted. A file that cannot get a keep link (a file system
+       A keep link that cannot be removed or renamed back stays where it is and is listed with
+       its path in the banner, in one of three lists: a spare second name of a file confirmed
+       elsewhere (same file ID; the user may delete it), a name the file could not be put back
+       from (it may be the only copy: "this is your file, keep it"), or a name whose content
+       cannot be verified (no advice). When the shell deleted the selected name and the file is
+       not confirmed anywhere, the item's outcome is reported as unknown, once, never as
+       deleted. A file that cannot get a keep link (a file system
        without hard links) is not handed to the shell and is reported as skipped.
      - **Folders:** the shell walks a folder's children only when it deletes the folder
        permanently (recycling moves it as one item). `PreDeleteItem` refuses any child of a
@@ -425,9 +431,12 @@ detaches it like a stuck I/O worker.
        from its keep link and reported as skipped, anything else is **deleted permanently**;
      - failure: **failed**, with its HRESULT.
 
-     Items with no `PostDeleteItem` call were **not reached**. Items taken out by our pre-check
-     and skipped by the user are **skipped**. `GetAnyOperationsAborted` tells us the user
-     cancelled.
+     A callback that names no item we submitted, or whose path cannot be read, counts for
+     nothing. An item `PreDeleteItem` cleared that ends without a confirmed outcome is reported
+     as **unknown**; items that never reached `PreDeleteItem` were **not reached**. Items taken
+     out by our pre-check and skipped by the user are **skipped**. `GetAnyOperationsAborted`
+     tells us the user cancelled. If a later shell call cannot be set up, the error is reported
+     together with everything the earlier calls recorded.
    - The report shows each group separately, and only the recycled count is called restorable.
      For example: "Cancelled. Recycle Bin: 30 (can be restored). Deleted permanently: 2.
      Skipped: 3. Failed: 1. Not touched: 4." Nothing is reported as recycled that was not, and

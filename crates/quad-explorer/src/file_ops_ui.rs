@@ -424,6 +424,8 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
             || !acc.replaced.is_empty()
             || !acc.uncertain.is_empty()
             || !acc.guards_left.is_empty()
+            || !acc.guards_only_copy.is_empty()
+            || !acc.unverified_names.is_empty()
             || report.cancelled;
         if !interesting {
             return FileOpBanner::Hidden;
@@ -434,7 +436,9 @@ pub fn banner_from_report(report: FileOpReport) -> FileOpBanner {
                 || acc.deleted_permanently > 0
                 || !acc.replaced.is_empty()
                 || !acc.uncertain.is_empty()
-                || !acc.guards_left.is_empty(),
+                || !acc.guards_left.is_empty()
+                || !acc.guards_only_copy.is_empty()
+                || !acc.unverified_names.is_empty(),
             unmoved_created_copies: Vec::new(),
         };
     }
@@ -1242,11 +1246,7 @@ mod tests {
                 recycled_as: Some(w(r"C:\$Recycle.Bin\S-1\$RAB12.txt")),
                 original_now_at: Some(w(r"C:\d\aside.txt")),
             }],
-            refused_not_recyclable: Vec::new(),
-            uncertain: Vec::new(),
-            guards_left: Vec::new(),
-            aborted: false,
-            overall_hr: 0,
+            ..Default::default()
         };
         let mut rep = report(OpKind::RecycleBinDelete);
         rep.recycle = Some(classify_recycle_results(1, 0, 0, 0, &shell));
@@ -1257,18 +1257,16 @@ mod tests {
     }
 
     /// A keep link that could not be removed, and an item whose outcome is unknown, are named.
+    /// Only a verified spare name gets delete advice: a keep link the file could not be put back
+    /// from is "your file, keep it", and an unverified name gets no advice (round 6, item 2).
     #[test]
     fn banner_names_leftover_guard_and_uncertain_item() {
         let shell = ShellRecycleResult {
-            events: Vec::new(),
-            parse_failures: Vec::new(),
-            identity_mismatches: Vec::new(),
-            replaced_after_check: Vec::new(),
-            refused_not_recyclable: Vec::new(),
             uncertain: vec![w(r"C:\d\big.bin")],
             guards_left: vec![w(r"C:\d\~qx-keep-1-0.tmp")],
-            aborted: false,
-            overall_hr: 0,
+            guards_only_copy: vec![w(r"C:\d\~qx-keep-1-1.tmp")],
+            unverified_names: vec![w(r"C:\d\~qx-keep-1-2.tmp")],
+            ..Default::default()
         };
         let acc = classify_recycle_results(1, 0, 0, 0, &shell);
         assert_eq!(acc.not_reached, 0);
@@ -1279,7 +1277,24 @@ mod tests {
             text.contains(r"Outcome unknown: 1 (C:\d\big.bin)"),
             "{text}"
         );
-        assert!(text.contains(r"C:\d\~qx-keep-1-0.tmp"), "{text}");
+        let sentence = |name: &str| {
+            text.split(". ")
+                .find(|s| s.contains(name))
+                .unwrap_or_else(|| panic!("{name} missing: {text}"))
+                .to_string()
+        };
+        assert!(
+            sentence("keep-1-0").contains("could not be removed"),
+            "{text}"
+        );
+        assert_eq!(text.matches("delete it yourself").count(), 1, "{text}");
+        assert!(
+            text.contains(r"C:\d\~qx-keep-1-1.tmp. This is your file; keep it."),
+            "{text}"
+        );
+        assert!(!sentence("keep-1-1").contains("delete"), "{text}");
+        assert!(!sentence("keep-1-2").contains("delete"), "{text}");
+        assert!(text.contains("unverified"), "{text}");
     }
 
     /// A cleanup copy whose delete mark could not be cleared is named in the banner.
