@@ -145,23 +145,35 @@ impl KeySampler {
         }
     }
 
-    /// UI thread, the key handler runs: the pending key's wait in ms, if a key is pending.
+    /// UI thread, the key handler runs: the pending key's wait in ms, if a key is pending. A
+    /// wait at or past `KEY_TIMEOUT` times the run out and stops posting here, so it cannot slip
+    /// through when this acknowledgement beats the poster's next poll.
     fn handled(&self, now_us: u64) -> Option<f64> {
         let posted = self.posted_us.load(Ordering::Acquire);
         if posted == 0 || posted == KEYS_STOPPED {
             return None;
         }
+        let waited = now_us.saturating_sub(posted);
+        let late = waited >= KEY_TIMEOUT.as_micros() as u64;
+        let next = if late { KEYS_STOPPED } else { 0 };
         self.posted_us
-            .compare_exchange(posted, 0, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(posted, next, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
-        Some(now_us.saturating_sub(posted) as f64 / 1000.0)
+        if late {
+            self.timed_out.store(true, Ordering::Release);
+        }
+        Some(waited as f64 / 1000.0)
     }
 
     /// UI thread: stop sampling if no key is pending; false while one still is.
     fn try_stop(&self) -> bool {
-        self.posted_us
+        match self
+            .posted_us
             .compare_exchange(0, KEYS_STOPPED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        {
+            Ok(_) => true,
+            Err(v) => v == KEYS_STOPPED,
+        }
     }
 }
 
@@ -509,6 +521,27 @@ mod tests {
         assert!(sampler.timed_out.load(Ordering::Acquire));
         let ms = sampler.handled(now_us() as u64).unwrap();
         assert!(ms >= 150.0, "{ms}");
+        assert!(sampler.try_stop());
+    }
+
+    /// The handler acknowledges a key 1,001 ms after its post, before the poster's own poll
+    /// notices: the run still times out and no further key is posted.
+    #[test]
+    fn late_ack_that_beats_the_poll_times_out() {
+        let sampler = Arc::new(KeySampler::default());
+        let (tx, rx) = mpsc::channel();
+        let poster = sampler.clone();
+        let t =
+            std::thread::spawn(move || poster.run(Duration::from_secs(60), || tx.send(()).is_ok()));
+        rx.recv().unwrap();
+        let ms = sampler.handled(now_us() as u64 + 1_001_000).unwrap();
+        assert!(ms >= 1001.0, "{ms}");
+        assert!(sampler.timed_out.load(Ordering::Acquire));
+        t.join().unwrap(); // the poster stopped instead of posting the next key
+        assert!(
+            rx.try_recv().is_err(),
+            "a key was posted after the late one"
+        );
         assert!(sampler.try_stop());
     }
 

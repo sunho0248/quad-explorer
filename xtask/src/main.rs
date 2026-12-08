@@ -755,6 +755,9 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     Ok(())
 }
 
+/// The app's B11 key timeout (`perf.rs` `KEY_TIMEOUT`).
+const KEY_TIMEOUT_MS: f64 = 1000.0;
+
 /// B11 gate over (samples, timed out) per launch: every launch handled at least one key while
 /// loading and none waited past the app's timeout; then the pooled median is within `budget_ms`.
 fn keys_gate(launches: &[(Vec<f64>, bool)], budget_ms: f64) -> (String, bool) {
@@ -768,8 +771,9 @@ fn keys_gate(launches: &[(Vec<f64>, bool)], budget_ms: f64) -> (String, bool) {
                 false,
             );
         }
-        if *timed_out {
-            return (format!("launch {}: a key waited over 1 s", i + 1), false);
+        // The sample check holds even if the app's timeout flag was missed.
+        if *timed_out || samples.iter().any(|&ms| ms >= KEY_TIMEOUT_MS) {
+            return (format!("launch {}: a key waited 1 s or more", i + 1), false);
         }
     }
     let mut all: Vec<f64> = launches.iter().flat_map(|l| &l.0).copied().collect();
@@ -1051,6 +1055,8 @@ mod tests {
         // Two launches without a key and one fast sample must not pass on pooling.
         assert!(!keys_gate(&[ok(&[]), ok(&[]), ok(&[0.4])], 16.0).1);
         assert!(!keys_gate(&[ok(&[0.4]), (vec![0.3, 1200.0], true), ok(&[0.5])], 16.0).1);
+        // A 1,001 ms sample without the flag (the handler beat the poll) still fails.
+        assert!(!keys_gate(&[ok(&[0.4, 0.5, 1001.0]), ok(&[0.4]), ok(&[0.5])], 16.0).1);
         assert!(keys_gate(&[ok(&[0.4]), ok(&[2.0]), ok(&[21.0])], 16.0).1);
         assert!(!keys_gate(&[ok(&[0.4]), ok(&[16.5]), ok(&[21.0])], 16.0).1);
     }
