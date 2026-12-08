@@ -101,6 +101,27 @@ impl WidePath {
             .map_err(|e| Error::io("encode_path", self.to_lossy_utf8(), e.code()))
     }
 
+    /// Returns the internal extended UTF-16 slice (`\\?\C:\...` or `\\?\UNC\...`).
+    pub fn extended_utf16(&self) -> &[u16] {
+        &self.extended
+    }
+
+    /// Returns the plain shell-compatible drive path (`C:\...`) iff stripping `\\?\` preserves
+    /// exact semantics (no trailing dot/space, no DOS device names, not UNC or Volume GUID).
+    pub fn plain_shell_cstr(&self) -> Option<WideCString> {
+        let plain = plain_drive_path(&self.extended)?;
+        WideCString::from_utf16(plain).ok()
+    }
+
+    /// Returns the `X:\` drive root for a drive-letter path, or `None` for UNC / Volume GUID.
+    pub fn drive_root_cstr(&self) -> Option<WideCString> {
+        if !is_drive_letter_extended(&self.extended) {
+            return None;
+        }
+        let drive = self.extended[EXT_PREFIX.len()];
+        WideCString::from_utf16(&[drive, COLON, BACKSLASH]).ok()
+    }
+
     /// Returns `true` if stripping the `\\?\` verbatim prefix would lose semantics or change the
     /// resolved path when passed back through Win32 path normalization (`GetFullPathNameW`):
     /// - Any extended form other than drive-letter (`\\?\C:\...`) or UNC (`\\?\UNC\...`), such as
