@@ -23,7 +23,7 @@ mod icons;
 mod list_pane;
 mod notify;
 mod perf;
-#[cfg(feature = "soak")]
+#[cfg(any(feature = "soak", test))]
 mod soak;
 mod theme;
 

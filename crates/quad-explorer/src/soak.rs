@@ -24,6 +24,7 @@ pub const SOAK_ACK_TIMER_ID: usize = 0x5158_0002;
 pub const EXPECTED_F10K_ROWS: usize = 10_000;
 
 /// Configuration parsed from hidden `--soak*` flags (compiled only under `feature = "soak"`).
+#[cfg_attr(not(feature = "soak"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct SoakConfig {
     /// Target iteration count (`0` means run until `max_seconds` expires).
@@ -48,6 +49,7 @@ pub struct SoakConfig {
     pub windows_menu: bool,
 }
 
+#[cfg_attr(not(feature = "soak"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoakPhase {
     WaitInit,
@@ -64,10 +66,30 @@ pub enum SoakPhase {
     DeleteCopied,
     WaitDelete { target_completions: u64 },
     WaitWindowsMenu,
-    WaitAck { iter: u64 },
+    WaitAck { iter: u64, is_final: bool },
     Done,
 }
 
+/// Decision returned by [`SoakRunner::finish_iteration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoakIterDecision {
+    Continue,
+    EmitSample {
+        iter: u64,
+        wait_ack: bool,
+        is_final: bool,
+    },
+}
+
+/// Decision returned by [`SoakRunner::poll_ack`] while in [`SoakPhase::WaitAck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoakAckDecision {
+    Waiting,
+    Continue,
+    Exit { completed_iters: u64 },
+}
+
+#[cfg_attr(not(feature = "soak"), allow(dead_code))]
 pub struct SoakRunner {
     pub cfg: SoakConfig,
     pub phase: SoakPhase,
@@ -103,12 +125,63 @@ impl SoakRunner {
         false
     }
 
-    pub fn should_sample(&self) -> bool {
-        if self.completed_iters == 0 {
-            return false;
-        }
+    /// Completes one soak iteration and latches `is_final` for this checkpoint once.
+    ///
+    /// If `is_final` is `true`, a checkpoint is ALWAYS emitted (with `final=1`), so a timed
+    /// `--hours` run can never exit without emitting a final sample and waiting for its ack.
+    pub fn finish_iteration(&mut self) -> SoakIterDecision {
+        self.completed_iters += 1;
+        let is_final = self.is_finished();
         let step = self.cfg.sample_every.max(1);
-        self.completed_iters.is_multiple_of(step) || self.is_finished()
+        if is_final || self.completed_iters.is_multiple_of(step) {
+            let iter = self.completed_iters;
+            let wait_ack = self.cfg.ack_path.is_some();
+            self.phase = if wait_ack {
+                SoakPhase::WaitAck { iter, is_final }
+            } else if is_final {
+                SoakPhase::Done
+            } else {
+                SoakPhase::OpenTabAndNav10k
+            };
+            SoakIterDecision::EmitSample {
+                iter,
+                wait_ack,
+                is_final,
+            }
+        } else {
+            self.phase = SoakPhase::OpenTabAndNav10k;
+            SoakIterDecision::Continue
+        }
+    }
+
+    /// Advances [`SoakPhase::WaitAck`] using ONLY the latched `is_final` flag from when the
+    /// sample was emitted. If a `--hours` deadline expires while waiting for an ordinary
+    /// (`is_final = false`) sample's ack, the runner continues into one more iteration whose
+    /// checkpoint latches `is_final = true` and waits for `xtask` to acknowledge it before exit.
+    pub fn poll_ack(&mut self, iter: u64, is_final: bool) -> SoakAckDecision {
+        if !self.ack_received(iter) {
+            return SoakAckDecision::Waiting;
+        }
+        self.ack_timer = None;
+        if is_final {
+            self.write_mark(&format!("done={}", self.completed_iters));
+            self.phase = SoakPhase::Done;
+            SoakAckDecision::Exit {
+                completed_iters: self.completed_iters,
+            }
+        } else {
+            self.phase = SoakPhase::OpenTabAndNav10k;
+            SoakAckDecision::Continue
+        }
+    }
+
+    /// Formats the sample checkpoint line (`sample=<iter>` or `sample=<iter> final=1`).
+    pub fn format_sample_mark(iter: u64, is_final: bool) -> String {
+        if is_final {
+            format!("sample={iter} final=1")
+        } else {
+            format!("sample={iter}")
+        }
     }
 
     pub fn write_mark(&self, line: &str) {
@@ -134,5 +207,111 @@ impl SoakRunner {
         self.windows_menu_done
             .as_ref()
             .is_none_or(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_deadline_during_ordinary_ack_emits_final_sample_and_waits_for_final_ack() {
+        let dir = std::env::temp_dir().join(format!(
+            "qx-soak-latch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.txt");
+        let ack_path = dir.join("ack.txt");
+
+        let wp = WidePath::from_os_str(dir.as_os_str()).unwrap();
+        let mut runner = SoakRunner::new(SoakConfig {
+            iterations: 0,
+            max_seconds: Some(1),
+            sample_every: 2,
+            out_path: Some(out_path.clone()),
+            ack_path: Some(ack_path.clone()),
+            f10k_dir: wp.clone(),
+            src_dir: wp.clone(),
+            dst_dir: wp,
+            seed_name: "seed.txt".encode_utf16().collect(),
+            windows_menu: false,
+        });
+        assert!(runner.windows_menu_finished());
+        assert_eq!(EXPECTED_F10K_ROWS, 10_000);
+        assert_eq!(SOAK_ACK_TIMER_ID, 0x5158_0002);
+
+        // Iter 1: before deadline, not on sample_every=2 boundary -> Continue.
+        assert_eq!(runner.finish_iteration(), SoakIterDecision::Continue);
+        assert_eq!(runner.phase, SoakPhase::OpenTabAndNav10k);
+
+        // Iter 2: before deadline, on sample_every=2 boundary -> ordinary sample (is_final=false).
+        assert_eq!(
+            runner.finish_iteration(),
+            SoakIterDecision::EmitSample {
+                iter: 2,
+                wait_ack: true,
+                is_final: false,
+            }
+        );
+        assert_eq!(
+            runner.phase,
+            SoakPhase::WaitAck {
+                iter: 2,
+                is_final: false,
+            }
+        );
+        runner.write_mark(&SoakRunner::format_sample_mark(2, false));
+        assert_eq!(runner.poll_ack(2, false), SoakAckDecision::Waiting);
+
+        // Simulate the --hours deadline expiring WHILE ordinary ack=2 is still pending.
+        runner.started = Instant::now() - Duration::from_secs(5);
+        assert!(runner.is_finished());
+
+        // Ack iter 2: runner MUST NOT exit here; it must continue so the next checkpoint emits final=1.
+        std::fs::write(&ack_path, "2").unwrap();
+        assert_eq!(runner.poll_ack(2, false), SoakAckDecision::Continue);
+        assert_eq!(runner.phase, SoakPhase::OpenTabAndNav10k);
+        assert!(
+            !std::fs::read_to_string(&out_path)
+                .unwrap()
+                .contains("done="),
+            "must not write done= before a final=1 checkpoint is emitted and acked"
+        );
+
+        // Iter 3: deadline already passed -> latches is_final=true even though 3 % 2 != 0!
+        assert_eq!(
+            runner.finish_iteration(),
+            SoakIterDecision::EmitSample {
+                iter: 3,
+                wait_ack: true,
+                is_final: true,
+            }
+        );
+        assert_eq!(
+            runner.phase,
+            SoakPhase::WaitAck {
+                iter: 3,
+                is_final: true,
+            }
+        );
+        runner.write_mark(&SoakRunner::format_sample_mark(3, true));
+        // Still waiting until xtask finishes end-idle sampling and writes ack=3.
+        assert_eq!(runner.poll_ack(3, true), SoakAckDecision::Waiting);
+
+        // Once xtask acknowledges final sample 3, runner writes done=3 and exits cleanly.
+        std::fs::write(&ack_path, "3").unwrap();
+        assert_eq!(
+            runner.poll_ack(3, true),
+            SoakAckDecision::Exit { completed_iters: 3 }
+        );
+        assert_eq!(runner.phase, SoakPhase::Done);
+        let marks = std::fs::read_to_string(&out_path).unwrap();
+        assert_eq!(marks, "sample=2\nsample=3 final=1\ndone=3\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

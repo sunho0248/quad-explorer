@@ -1338,9 +1338,9 @@ fn evaluate_soak_threads_quiesced(
             measured.len()
         ));
     }
-    if baseline_idle.is_empty() || end_idle.is_empty() {
+    if baseline_idle.len() < SOAK_QUIESCE_SAMPLES || end_idle.len() < SOAK_QUIESCE_SAMPLES {
         return Err(format!(
-            "need quiesced idle thread samples at both baseline (got {}) and end (got {})",
+            "need {SOAK_QUIESCE_SAMPLES} quiesced idle thread samples at both baseline (got {}) and end (got {})",
             baseline_idle.len(),
             end_idle.len()
         ));
@@ -1416,6 +1416,238 @@ fn first_soak_error(content: &str) -> Option<&str> {
     content
         .lines()
         .find_map(|line| line.strip_prefix("error=").map(str::trim))
+}
+
+struct SoakProtocolCfg<'a> {
+    out_file: &'a Path,
+    ack_file: &'a Path,
+    target_iters: u64,
+    warmup: u64,
+    started: Instant,
+    quiesce_wait: Duration,
+    quiesce_step: Duration,
+    stall_timeout: Duration,
+}
+
+struct SoakRunData {
+    samples: Vec<SoakSample>,
+    last_sampled_iter: u64,
+    done_iters: Option<u64>,
+    thread_rise_events: Vec<ThreadRiseEvent>,
+    baseline_idle_threads: Vec<u32>,
+    end_idle_threads: Vec<u32>,
+    baseline_idle_snapshot: Vec<qx_win::metrics::ThreadSample>,
+    end_idle_snapshot: Vec<qx_win::metrics::ThreadSample>,
+}
+
+trait SoakTarget {
+    fn sample_metrics(&mut self) -> Res<qx_win::metrics::ProcessMetrics>;
+    fn count_threads(&mut self) -> Res<u32>;
+    fn sample_threads(&mut self) -> Vec<qx_win::metrics::ThreadSample>;
+    fn poll_exit(&mut self) -> Res<Option<Result<(), String>>>;
+}
+
+struct ChildSoakTarget<'a> {
+    child: &'a mut Child,
+    pid: u32,
+}
+
+impl SoakTarget for ChildSoakTarget<'_> {
+    fn sample_metrics(&mut self) -> Res<qx_win::metrics::ProcessMetrics> {
+        Ok(qx_win::metrics::process_snapshot(self.child, self.pid)?)
+    }
+
+    fn count_threads(&mut self) -> Res<u32> {
+        Ok(qx_win::metrics::count_process_threads(self.pid)?)
+    }
+
+    fn sample_threads(&mut self) -> Vec<qx_win::metrics::ThreadSample> {
+        qx_win::metrics::process_thread_samples(self.pid).unwrap_or_default()
+    }
+
+    fn poll_exit(&mut self) -> Res<Option<Result<(), String>>> {
+        Ok(self.child.try_wait()?.map(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("soak app exited with {status}"))
+            }
+        }))
+    }
+}
+
+/// Drives the `sample=` / `final=1` / `ack` / `done=` checkpoint protocol with the soak process,
+/// collecting `SOAK_QUIESCE_SAMPLES` idle thread samples at both the baseline checkpoint and the
+/// final checkpoint and refusing a `done=` exit that never emitted a `final=1` sample.
+fn drive_soak_protocol(cfg: &SoakProtocolCfg<'_>, target: &mut dyn SoakTarget) -> Res<SoakRunData> {
+    let mut samples: Vec<SoakSample> = Vec::new();
+    let mut last_sampled_iter = 0u64;
+    let mut done_iters: Option<u64> = None;
+    let mut saw_final_sample = false;
+    let mut last_progress = Instant::now();
+    let mut prev_threads: Option<u32> = None;
+    let mut seen_tids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut thread_rise_events: Vec<ThreadRiseEvent> = Vec::new();
+    let mut baseline_idle_threads: Vec<u32> = Vec::new();
+    let mut end_idle_threads: Vec<u32> = Vec::new();
+    let mut baseline_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
+    let mut end_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
+
+    let mut record_thread_rise =
+        |target: &mut dyn SoakTarget, iter: u64, phase: &'static str, count: u32| {
+            let raised = prev_threads.is_some_and(|p| count > p);
+            if prev_threads.is_none() {
+                for t in target.sample_threads() {
+                    seen_tids.insert(t.tid);
+                }
+            } else if raised {
+                let prev = prev_threads.unwrap_or(0);
+                let all = target.sample_threads();
+                let added: Vec<qx_win::metrics::ThreadSample> = all
+                    .iter()
+                    .filter(|t| !seen_tids.contains(&t.tid))
+                    .cloned()
+                    .collect();
+                for t in &all {
+                    seen_tids.insert(t.tid);
+                }
+                println!(
+                    "    [thread rise @ iter {iter} ({phase})]: {prev} -> {count} | new: {}",
+                    format_thread_list(&added),
+                );
+                thread_rise_events.push(ThreadRiseEvent {
+                    iter,
+                    phase,
+                    prev_threads: prev,
+                    threads: count,
+                    added,
+                    all,
+                });
+            }
+            prev_threads = Some(count);
+        };
+
+    loop {
+        let content = std::fs::read_to_string(cfg.out_file).unwrap_or_default();
+        if let Some(err_msg) = first_soak_error(&content) {
+            return Err(format!("soak workload verification failed: {err_msg}").into());
+        }
+        for line in content.lines() {
+            if let Some((iter, is_final)) = parse_soak_sample_line(line)
+                && iter > last_sampled_iter
+            {
+                let snap = target.sample_metrics()?;
+                samples.push(SoakSample {
+                    iter,
+                    metrics: snap,
+                });
+                last_sampled_iter = iter;
+                if is_final {
+                    saw_final_sample = true;
+                }
+                last_progress = Instant::now();
+                println!(
+                    "  iter {:>6} ({:>6.1}s): private {:>6.2} MB | handles {:>4} | GDI {:>3} | USER {:>3} | threads {:>2}",
+                    iter,
+                    cfg.started.elapsed().as_secs_f64(),
+                    snap.private_bytes as f64 / 1_048_576.0,
+                    snap.handles,
+                    snap.gdi_objects,
+                    snap.user_objects,
+                    snap.threads,
+                );
+                record_thread_rise(target, iter, "active", snap.threads);
+
+                let is_baseline_quiesce = baseline_idle_threads.is_empty() && iter >= cfg.warmup;
+                let is_end_quiesce = !is_baseline_quiesce
+                    && (is_final || (cfg.target_iters > 0 && iter >= cfg.target_iters));
+                if is_baseline_quiesce || is_end_quiesce {
+                    let phase_label = if is_baseline_quiesce {
+                        "baseline-idle"
+                    } else {
+                        "end-idle"
+                    };
+                    // Pause while the app sits idle in `WaitAck` so elastic background
+                    // workers exit under the exact same idle condition at baseline and end.
+                    std::thread::sleep(cfg.quiesce_wait);
+                    let mut idle_counts = Vec::with_capacity(SOAK_QUIESCE_SAMPLES);
+                    for idx in 0..SOAK_QUIESCE_SAMPLES {
+                        if idx > 0 {
+                            std::thread::sleep(cfg.quiesce_step);
+                        }
+                        let tcount = target.count_threads()?;
+                        idle_counts.push(tcount);
+                        record_thread_rise(target, iter, phase_label, tcount);
+                        last_progress = Instant::now();
+                    }
+                    let idle_threads = target.sample_threads();
+                    println!(
+                        "    [{phase_label} @ iter {iter}]: quiesced threads = {idle_counts:?}"
+                    );
+                    if is_baseline_quiesce {
+                        baseline_idle_threads = idle_counts;
+                        baseline_idle_snapshot = idle_threads;
+                    } else {
+                        end_idle_threads = idle_counts;
+                        end_idle_snapshot = idle_threads;
+                    }
+                }
+
+                std::fs::write(cfg.ack_file, iter.to_string())?;
+            } else if let Some(val) = line.strip_prefix("done=")
+                && let Ok(total) = val.trim().parse::<u64>()
+            {
+                done_iters = Some(total);
+            }
+        }
+
+        if done_iters.is_some() {
+            if !saw_final_sample {
+                return Err(format!(
+                    "soak exited with done={} without emitting a final=1 checkpoint",
+                    done_iters.unwrap_or(0)
+                )
+                .into());
+            }
+            let exit_deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < exit_deadline {
+                if let Some(res) = target.poll_exit()? {
+                    res.map_err(Box::<dyn std::error::Error>::from)?;
+                    return Ok(SoakRunData {
+                        samples,
+                        last_sampled_iter,
+                        done_iters,
+                        thread_rise_events,
+                        baseline_idle_threads,
+                        end_idle_threads,
+                        baseline_idle_snapshot,
+                        end_idle_snapshot,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Err("soak app did not exit within 15 s after `done`".into());
+        }
+
+        if let Some(res) = target.poll_exit()? {
+            let suffix = match res {
+                Ok(()) => "exit code 0".to_string(),
+                Err(msg) => msg,
+            };
+            return Err(format!(
+                "soak app exited prematurely ({suffix}) at iter {last_sampled_iter}"
+            )
+            .into());
+        }
+        if last_progress.elapsed() > cfg.stall_timeout {
+            return Err(format!(
+                "soak stalled for > {:?} at iter {last_sampled_iter}",
+                cfg.stall_timeout
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn cmd_soak(args: &[String]) -> Res<()> {
@@ -1572,161 +1804,40 @@ fn cmd_soak(args: &[String]) -> Res<()> {
     let mut child = cmd.spawn()?;
     let pid = child.id();
 
-    let mut samples: Vec<SoakSample> = Vec::new();
-    let mut last_sampled_iter = 0u64;
-    let mut done_iters: Option<u64> = None;
-    let mut last_progress = Instant::now();
-    let mut prev_threads: Option<u32> = None;
-    let mut seen_tids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut thread_rise_events: Vec<ThreadRiseEvent> = Vec::new();
-    let mut baseline_idle_threads: Vec<u32> = Vec::new();
-    let mut end_idle_threads: Vec<u32> = Vec::new();
-    let mut baseline_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
-    let mut end_idle_snapshot: Vec<qx_win::metrics::ThreadSample> = Vec::new();
-
-    let mut record_thread_rise = |iter: u64, phase: &'static str, count: u32| {
-        let raised = prev_threads.is_some_and(|p| count > p);
-        if prev_threads.is_none() {
-            if let Ok(ts) = qx_win::metrics::process_thread_samples(pid) {
-                for t in &ts {
-                    seen_tids.insert(t.tid);
-                }
-            }
-        } else if raised {
-            let prev = prev_threads.unwrap_or(0);
-            let all = qx_win::metrics::process_thread_samples(pid).unwrap_or_default();
-            let added: Vec<qx_win::metrics::ThreadSample> = all
-                .iter()
-                .filter(|t| !seen_tids.contains(&t.tid))
-                .cloned()
-                .collect();
-            for t in &all {
-                seen_tids.insert(t.tid);
-            }
-            println!(
-                "    [thread rise @ iter {iter} ({phase})]: {prev} -> {count} | new: {}",
-                format_thread_list(&added),
-            );
-            thread_rise_events.push(ThreadRiseEvent {
-                iter,
-                phase,
-                prev_threads: prev,
-                threads: count,
-                added,
-                all,
-            });
-        }
-        prev_threads = Some(count);
+    let proto_cfg = SoakProtocolCfg {
+        out_file: &out_file,
+        ack_file: &ack_file,
+        target_iters,
+        warmup,
+        started,
+        quiesce_wait: SOAK_QUIESCE_WAIT,
+        quiesce_step: SOAK_QUIESCE_STEP,
+        stall_timeout: SOAK_STALL_TIMEOUT,
     };
+    let mut target = ChildSoakTarget {
+        child: &mut child,
+        pid,
+    };
+    let run_res = drive_soak_protocol(&proto_cfg, &mut target);
 
-    let run_res: Res<()> = (|| {
-        loop {
-            let content = std::fs::read_to_string(&out_file).unwrap_or_default();
-            if let Some(err_msg) = first_soak_error(&content) {
-                return Err(format!("soak workload verification failed: {err_msg}").into());
-            }
-            for line in content.lines() {
-                if let Some((iter, is_final)) = parse_soak_sample_line(line)
-                    && iter > last_sampled_iter
-                {
-                    let snap = qx_win::metrics::process_snapshot(&child, pid)?;
-                    samples.push(SoakSample {
-                        iter,
-                        metrics: snap,
-                    });
-                    last_sampled_iter = iter;
-                    last_progress = Instant::now();
-                    println!(
-                        "  iter {:>6} ({:>6.1}s): private {:>6.2} MB | handles {:>4} | GDI {:>3} | USER {:>3} | threads {:>2}",
-                        iter,
-                        started.elapsed().as_secs_f64(),
-                        snap.private_bytes as f64 / 1_048_576.0,
-                        snap.handles,
-                        snap.gdi_objects,
-                        snap.user_objects,
-                        snap.threads,
-                    );
-                    record_thread_rise(iter, "active", snap.threads);
-
-                    let is_baseline_quiesce = baseline_idle_threads.is_empty() && iter >= warmup;
-                    let is_end_quiesce = is_final || (target_iters > 0 && iter >= target_iters);
-                    if is_baseline_quiesce || is_end_quiesce {
-                        let phase_label = if is_baseline_quiesce && !is_end_quiesce {
-                            "baseline-idle"
-                        } else {
-                            "end-idle"
-                        };
-                        // Pause while the app sits idle in `WaitAck` so elastic background
-                        // workers exit under the exact same idle condition at baseline and end.
-                        std::thread::sleep(SOAK_QUIESCE_WAIT);
-                        let mut idle_counts = Vec::with_capacity(SOAK_QUIESCE_SAMPLES);
-                        for idx in 0..SOAK_QUIESCE_SAMPLES {
-                            if idx > 0 {
-                                std::thread::sleep(SOAK_QUIESCE_STEP);
-                            }
-                            let tcount = qx_win::metrics::count_process_threads(pid)?;
-                            idle_counts.push(tcount);
-                            record_thread_rise(iter, phase_label, tcount);
-                            last_progress = Instant::now();
-                        }
-                        let idle_threads =
-                            qx_win::metrics::process_thread_samples(pid).unwrap_or_default();
-                        println!(
-                            "    [{phase_label} @ iter {iter}]: quiesced threads = {idle_counts:?}"
-                        );
-                        if is_baseline_quiesce {
-                            baseline_idle_threads = idle_counts.clone();
-                            baseline_idle_snapshot = idle_threads.clone();
-                        }
-                        if is_end_quiesce {
-                            end_idle_threads = idle_counts;
-                            end_idle_snapshot = idle_threads;
-                        }
-                    }
-
-                    std::fs::write(&ack_file, iter.to_string())?;
-                } else if let Some(val) = line.strip_prefix("done=")
-                    && let Ok(total) = val.trim().parse::<u64>()
-                {
-                    done_iters = Some(total);
-                }
-            }
-
-            if done_iters.is_some() {
-                let exit_deadline = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < exit_deadline {
-                    if let Some(status) = child.try_wait()? {
-                        if !status.success() {
-                            return Err(format!("soak app exited with {status}").into());
-                        }
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                return Err("soak app did not exit within 15 s after `done`".into());
-            }
-
-            if let Some(status) = child.try_wait()? {
-                return Err(format!(
-                    "soak app exited prematurely ({status}) at iter {last_sampled_iter}"
-                )
-                .into());
-            }
-            if last_progress.elapsed() > SOAK_STALL_TIMEOUT {
-                return Err(format!(
-                    "soak stalled for > {SOAK_STALL_TIMEOUT:?} at iter {last_sampled_iter}"
-                )
-                .into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let data = match run_res {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
         }
-    })();
-
-    if run_res.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return run_res;
-    }
+    };
+    let SoakRunData {
+        samples,
+        last_sampled_iter,
+        done_iters,
+        thread_rise_events,
+        baseline_idle_threads,
+        end_idle_threads,
+        baseline_idle_snapshot,
+        end_idle_snapshot,
+    } = data;
 
     let elapsed = started.elapsed();
     let total_iters = done_iters.unwrap_or(last_sampled_iter);
@@ -2318,5 +2429,172 @@ mod tests {
             first_soak_error("sample=100\nerror=soak copy failed at iter 101: skipped=1\n"),
             Some("soak copy failed at iter 101: skipped=1")
         );
+    }
+
+    #[test]
+    fn timed_soak_deadline_during_ordinary_ack_produces_three_end_idle_samples_and_passes() {
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = temp_root("soak-timed-final");
+        let out_file = root.join("soak-out.txt");
+        let ack_file = root.join("soak-ack.txt");
+
+        let app_done = Arc::new(AtomicBool::new(false));
+        let app_done_bg = Arc::clone(&app_done);
+        let out_bg = out_file.clone();
+        let ack_bg = ack_file.clone();
+
+        // Simulate a timed `--hours` soak child (`target_iters = 0`, deadline = 40 ms) that follows
+        // the exact latched-final checkpoint protocol:
+        //   1. Iter 2 completes BEFORE the 40 ms deadline -> latches `is_final = false`, emits
+        //      `sample=2`, and waits for `ack=2`.
+        //   2. `drive_soak_protocol` takes its 3 baseline idle samples (80 ms > 40 ms deadline!)
+        //      so the timed deadline expires WHILE `ack=2` is pending.
+        //   3. After `ack=2` arrives, the app MUST NOT exit; it runs iter 3, latches
+        //      `is_final = true`, emits `sample=3 final=1`, and waits for `ack=3`.
+        //   4. `drive_soak_protocol` takes its 3 end idle samples and writes `ack=3`; only then
+        //      does the app write `done=3` and exit.
+        let child_handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            let deadline = Duration::from_millis(40);
+            let sample_every = 2u64;
+            let mut completed_iters = 0u64;
+
+            let append_line = |line: &str| {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&out_bg)
+                    .unwrap();
+                writeln!(f, "{line}").unwrap();
+            };
+            let wait_ack = |iter: u64| {
+                let limit = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < limit {
+                    if let Ok(s) = std::fs::read_to_string(&ack_bg)
+                        && s.trim().parse::<u64>().is_ok_and(|a| a >= iter)
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                panic!("timed out waiting for ack={iter}");
+            };
+
+            loop {
+                completed_iters += 1;
+                let is_final = started.elapsed() >= deadline;
+                if is_final || completed_iters.is_multiple_of(sample_every) {
+                    if is_final {
+                        append_line(&format!("sample={completed_iters} final=1"));
+                    } else {
+                        append_line(&format!("sample={completed_iters}"));
+                    }
+                    wait_ack(completed_iters);
+                    if is_final {
+                        append_line(&format!("done={completed_iters}"));
+                        break;
+                    }
+                }
+            }
+            app_done_bg.store(true, Ordering::Release);
+        });
+
+        let cfg = SoakProtocolCfg {
+            out_file: &out_file,
+            ack_file: &ack_file,
+            target_iters: 0, // timed `--hours` run
+            warmup: 2,
+            started: Instant::now(),
+            // Longer than the child's 40 ms deadline so the deadline deterministically expires
+            // while the ordinary baseline sample's ack is pending!
+            quiesce_wait: Duration::from_millis(80),
+            quiesce_step: Duration::from_millis(10),
+            stall_timeout: Duration::from_secs(5),
+        };
+        let active_metrics = qx_win::metrics::ProcessMetrics {
+            private_bytes: 8 * 1_048_576,
+            working_set_bytes: 16 * 1_048_576,
+            handles: 250,
+            gdi_objects: 60,
+            user_objects: 20,
+            threads: 8,
+        };
+        struct MockSoakTarget {
+            metrics: qx_win::metrics::ProcessMetrics,
+            idle_threads: u32,
+            done: Arc<AtomicBool>,
+        }
+        impl SoakTarget for MockSoakTarget {
+            fn sample_metrics(&mut self) -> Res<qx_win::metrics::ProcessMetrics> {
+                Ok(self.metrics)
+            }
+            fn count_threads(&mut self) -> Res<u32> {
+                Ok(self.idle_threads)
+            }
+            fn sample_threads(&mut self) -> Vec<qx_win::metrics::ThreadSample> {
+                Vec::new()
+            }
+            fn poll_exit(&mut self) -> Res<Option<Result<(), String>>> {
+                Ok(self.done.load(Ordering::Acquire).then_some(Ok(())))
+            }
+        }
+        let mut target = MockSoakTarget {
+            metrics: active_metrics,
+            idle_threads: 6,
+            done: Arc::clone(&app_done),
+        };
+        let data = drive_soak_protocol(&cfg, &mut target).unwrap();
+        child_handle.join().unwrap();
+
+        assert_eq!(data.done_iters, Some(3));
+        assert_eq!(data.baseline_idle_threads, vec![6, 6, 6]);
+        assert_eq!(data.end_idle_threads, vec![6, 6, 6]);
+        assert_eq!(data.samples.len(), 2);
+        assert_eq!(data.samples[0].iter, 2);
+        assert_eq!(data.samples[1].iter, 3);
+
+        let verdicts = evaluate_soak(&data.samples, 2).unwrap();
+        assert!(verdicts.iter().all(|v| v.ok), "{verdicts:?}");
+        let tv = evaluate_soak_threads_quiesced(
+            &data.samples,
+            2,
+            &data.baseline_idle_threads,
+            &data.end_idle_threads,
+        )
+        .unwrap();
+        assert!(tv.ok, "{tv:?}");
+        assert_eq!(tv.retained_growth, 0.0);
+        assert_eq!(tv.peak_active, 8);
+
+        // Also verify a timed run that exits with `done=` without ever emitting `final=1` is
+        // rejected instead of silently skipping end-idle sampling.
+        let bad_out = root.join("bad-out.txt");
+        let bad_ack = root.join("bad-ack.txt");
+        std::fs::write(&bad_out, "sample=2\ndone=2\n").unwrap();
+        let bad_cfg = SoakProtocolCfg {
+            out_file: &bad_out,
+            ack_file: &bad_ack,
+            target_iters: 0,
+            warmup: 2,
+            started: Instant::now(),
+            quiesce_wait: Duration::from_millis(5),
+            quiesce_step: Duration::from_millis(5),
+            stall_timeout: Duration::from_secs(2),
+        };
+        let mut bad_target = MockSoakTarget {
+            metrics: active_metrics,
+            idle_threads: 6,
+            done: Arc::new(AtomicBool::new(true)),
+        };
+        let err = drive_soak_protocol(&bad_cfg, &mut bad_target)
+            .err()
+            .expect("done= without final=1 must fail")
+            .to_string();
+        assert!(err.contains("final=1"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

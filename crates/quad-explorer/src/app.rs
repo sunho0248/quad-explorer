@@ -304,7 +304,11 @@ struct App {
     session_loaded: bool,
     settings_save_in_flight: bool,
     cli_override: bool,
+    /// Set on any user input so a late asynchronous startup restore does not clobber active work.
     user_interacted: bool,
+    /// Set ONLY when a persisted session field (tabs, paths, layout/splits, sort, or columns)
+    /// actually changes; never set by modifiers, Alt+F4, focus, or mouse moves.
+    session_dirty: bool,
     show_window: bool,
     settings: Settings,
     settings_write_protected: bool,
@@ -732,7 +736,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
             self.settings = res.settings.value;
             self.settings_write_protected = res.settings.write_protected;
             self.settings_loaded = true;
-            self.session_loaded = true;
+            self.session_loaded = res.session.as_ref().is_some_and(|s| !s.write_protected);
             if let Some(sess_out) = res.session {
                 self.session_write_protected = sess_out.write_protected;
                 if !cli_override
@@ -1048,6 +1052,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         settings_save_in_flight: false,
         cli_override: config.cli_override,
         user_interacted: false,
+        session_dirty: false,
         show_window: show,
         settings,
         settings_write_protected,
@@ -1151,6 +1156,9 @@ fn switch_layout_internal(new_mode: LayoutMode, user_initiated: bool) {
         let target_count = new_mode.pane_count();
         if app.layout.mode == new_mode && app.visible_panes == target_count {
             return None;
+        }
+        if user_initiated {
+            app.session_dirty = true;
         }
         for (i, p) in app.panes.iter().enumerate() {
             if i < app.saved_paths.len() {
@@ -1391,6 +1399,9 @@ fn navigate_pane(pane_index: usize, new_path: WidePath, record_history: bool) {
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         app.user_interacted = true;
+        if pane_index < app.panes.len() {
+            app.session_dirty = true;
+        }
         app.start_pane_navigate(pane_index, new_path, record_history)
     });
     if let Some(s) = sync {
@@ -1482,6 +1493,7 @@ fn open_tab_in_pane(pane_index: usize, explicit_path: Option<WidePath>) {
         if pane_index >= app.panes.len() {
             return None;
         }
+        app.session_dirty = true;
         let path = explicit_path.unwrap_or_else(|| app.panes[pane_index].path().clone());
         let tab = app.next_tab(path.clone());
         app.panes[pane_index].tabs.open_tab(tab);
@@ -1513,6 +1525,7 @@ fn close_tab_in_pane(pane_index: usize, tab_index: usize) {
         let pane = app.panes.get_mut(pane_index)?;
         let was_active = pane.tabs.active_index() == tab_index;
         let closed_path = pane.tabs.close_tab(tab_index)?;
+        app.session_dirty = true;
         app.closed_tabs.push(closed_path);
 
         if was_active {
@@ -1554,6 +1567,7 @@ fn switch_tab_in_pane(pane_index: usize, tab_index: usize) {
         if !pane.tabs.select_tab(tab_index, seq) {
             return None;
         }
+        app.session_dirty = true;
         pane.type_to_find.clear();
         pane.last_painted_scroll_y = None;
         let loaded = pane.active_tab().listing_loaded;
@@ -2169,7 +2183,11 @@ fn sort_pane(pane_index: usize, column: SortColumn) {
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         app.user_interacted = true;
-        let pane = app.panes.get_mut(pane_index)?;
+        if pane_index >= app.panes.len() {
+            return None;
+        }
+        app.session_dirty = true;
+        let pane = &mut app.panes[pane_index];
         let s = pane.sort_by(column, &app.theme);
         Some((pane.hwnd(), s))
     });
@@ -3462,7 +3480,7 @@ fn drain_config_events() {
                     app.settings = res.settings.value;
                     app.settings_write_protected = res.settings.write_protected;
                     app.settings_loaded = true;
-                    app.session_loaded = true;
+                    app.session_loaded = res.session.as_ref().is_some_and(|s| !s.write_protected);
                     app.evict_hidden_tabs();
 
                     #[cfg(feature = "soak")]
@@ -3803,6 +3821,8 @@ fn load_folder_set_by_index(idx: usize) -> bool {
         let Some(app) = slot.as_mut() else {
             return (Vec::new(), None);
         };
+        app.user_interacted = true;
+        app.session_dirty = true;
         app.layout.split_x = set.split_x.clamp(0.15, 0.85);
         app.layout.split_y = set.split_y.clamp(0.15, 0.85);
 
@@ -4196,6 +4216,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 };
                 if let Some(axis) = app.dragging_splitter {
                     app.user_interacted = true;
+                    let old_splits = (app.layout.split_x, app.layout.split_y);
                     app.layout.drag_splitter(
                         axis,
                         pt.x,
@@ -4204,6 +4225,9 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         app.pane_area_height(),
                         app.theme.splitter_px,
                     );
+                    if (app.layout.split_x, app.layout.split_y) != old_splits {
+                        app.session_dirty = true;
+                    }
                     return (true, false);
                 }
                 let hit = app.layout.hit_test_splitter(
@@ -4281,7 +4305,11 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     app.theme.splitter_px,
                 ) {
                     app.user_interacted = true;
+                    let old_splits = (app.layout.split_x, app.layout.split_y);
                     app.layout.reset_splitter(axis);
+                    if (app.layout.split_x, app.layout.split_y) != old_splits {
+                        app.session_dirty = true;
+                    }
                     true
                 } else {
                     false
@@ -4508,8 +4536,9 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             // logger on the UI thread during shutdown.
             let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
                 let save = slot.as_ref().and_then(|app| {
-                    // Never overwrite an unloaded session.toml when the user made no changes.
-                    let may_persist_session = app.session_loaded || app.user_interacted;
+                    // Never overwrite an unloaded session.toml unless a persisted session field
+                    // (tabs, paths, layout/splits, sort, or columns) actually changed.
+                    let may_persist_session = app.session_loaded || app.session_dirty;
                     if app.save_session_on_exit
                         && !app.config_pending
                         && !app.session_write_protected
@@ -4875,9 +4904,12 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 };
                 if let Some((pane_idx, col)) = app.dragging_col {
                     app.user_interacted = true;
-                    if let Some(pane) = app.panes.get_mut(pane_idx)
-                        && pane.drag_column_divider(col, pt.x, &app.theme)
-                    {
+                    let changed = app
+                        .panes
+                        .get_mut(pane_idx)
+                        .is_some_and(|pane| pane.drag_column_divider(col, pt.x, &app.theme));
+                    if changed {
+                        app.session_dirty = true;
                         return true;
                     }
                     return false;
@@ -5017,7 +5049,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 app.user_interacted = true;
                 let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
                 if let PaneHit::ColumnDivider(col) = pane.hit_test(pt.x, pt.y, &app.theme) {
-                    Some(pane.reset_column_width(col))
+                    let changed = pane.reset_column_width(col);
+                    if changed {
+                        app.session_dirty = true;
+                    }
+                    Some(changed)
                 } else {
                     None
                 }
@@ -5518,7 +5554,10 @@ fn fail_soak_run(main_hwnd: HWND, reason: &str) {
 
 #[cfg(feature = "soak")]
 fn step_soak() {
-    use crate::soak::{EXPECTED_F10K_ROWS, SOAK_ACK_TIMER_ID, SoakPhase};
+    use crate::soak::{
+        EXPECTED_F10K_ROWS, SOAK_ACK_TIMER_ID, SoakAckDecision, SoakIterDecision, SoakPhase,
+        SoakRunner,
+    };
     use qx_win::user::TimerGuard;
 
     enum SoakAction {
@@ -5530,7 +5569,7 @@ fn step_soak() {
             main_hwnd: HWND,
             iter: u64,
             wait_ack: bool,
-            finished: bool,
+            is_final: bool,
         },
         OpenTabAndNav(WidePath),
         SortAll,
@@ -5721,84 +5760,54 @@ fn step_soak() {
                         return SoakAction::StartWindowsMenu(file_path);
                     }
                     // Count an iteration ONLY after f10k listing, copy, AND delete all succeeded.
-                    soak.completed_iters += 1;
-                    if soak.should_sample() {
-                        let iter = soak.completed_iters;
-                        let wait_ack = soak.cfg.ack_path.is_some();
-                        let finished = soak.is_finished();
-                        let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
-                        soak.phase = if wait_ack {
-                            SoakPhase::WaitAck { iter }
-                        } else if finished {
-                            SoakPhase::Done
-                        } else {
-                            SoakPhase::OpenTabAndNav10k
-                        };
-                        return SoakAction::EmitSample {
-                            pane0,
-                            main_hwnd: app.main_hwnd,
+                    match soak.finish_iteration() {
+                        SoakIterDecision::EmitSample {
                             iter,
                             wait_ack,
-                            finished,
-                        };
+                            is_final,
+                        } => {
+                            let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                            return SoakAction::EmitSample {
+                                pane0,
+                                main_hwnd: app.main_hwnd,
+                                iter,
+                                wait_ack,
+                                is_final,
+                            };
+                        }
+                        SoakIterDecision::Continue => return SoakAction::Repost,
                     }
-                    if soak.is_finished() {
-                        soak.write_mark(&format!("done={}", soak.completed_iters));
-                        soak.phase = SoakPhase::Done;
-                        return SoakAction::Exit(app.main_hwnd);
-                    }
-                    soak.phase = SoakPhase::OpenTabAndNav10k;
-                    return SoakAction::Repost;
                 }
                 SoakAction::None
             }
             SoakPhase::WaitWindowsMenu => {
                 if soak.windows_menu_finished() {
                     soak.windows_menu_done = None;
-                    soak.completed_iters += 1;
-                    if soak.should_sample() {
-                        let iter = soak.completed_iters;
-                        let wait_ack = soak.cfg.ack_path.is_some();
-                        let finished = soak.is_finished();
-                        let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
-                        soak.phase = if wait_ack {
-                            SoakPhase::WaitAck { iter }
-                        } else if finished {
-                            SoakPhase::Done
-                        } else {
-                            SoakPhase::OpenTabAndNav10k
-                        };
-                        return SoakAction::EmitSample {
-                            pane0,
-                            main_hwnd: app.main_hwnd,
+                    match soak.finish_iteration() {
+                        SoakIterDecision::EmitSample {
                             iter,
                             wait_ack,
-                            finished,
-                        };
+                            is_final,
+                        } => {
+                            let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                            return SoakAction::EmitSample {
+                                pane0,
+                                main_hwnd: app.main_hwnd,
+                                iter,
+                                wait_ack,
+                                is_final,
+                            };
+                        }
+                        SoakIterDecision::Continue => return SoakAction::Repost,
                     }
-                    if soak.is_finished() {
-                        soak.write_mark(&format!("done={}", soak.completed_iters));
-                        soak.phase = SoakPhase::Done;
-                        return SoakAction::Exit(app.main_hwnd);
-                    }
-                    soak.phase = SoakPhase::OpenTabAndNav10k;
-                    return SoakAction::Repost;
                 }
                 SoakAction::None
             }
-            SoakPhase::WaitAck { iter } => {
-                if soak.ack_received(iter) {
-                    soak.ack_timer = None;
-                    if soak.is_finished() {
-                        soak.write_mark(&format!("done={}", soak.completed_iters));
-                        soak.phase = SoakPhase::Done;
-                        return SoakAction::Exit(app.main_hwnd);
-                    }
-                    soak.phase = SoakPhase::OpenTabAndNav10k;
-                    return SoakAction::Repost;
-                }
-                SoakAction::None
-            }
+            SoakPhase::WaitAck { iter, is_final } => match soak.poll_ack(iter, is_final) {
+                SoakAckDecision::Waiting => SoakAction::None,
+                SoakAckDecision::Continue => SoakAction::Repost,
+                SoakAckDecision::Exit { .. } => SoakAction::Exit(app.main_hwnd),
+            },
             SoakPhase::Done => SoakAction::None,
         }
     });
@@ -5818,7 +5827,7 @@ fn step_soak() {
             main_hwnd,
             iter,
             wait_ack,
-            finished,
+            is_final,
         } => {
             // Paint Pane 0 synchronously at full 1-pane size BEFORE writing `sample=` so the
             // back buffer is always in the exact same state at every checkpoint (no low-priority
@@ -5831,23 +5840,19 @@ fn step_soak() {
                 if let Some(app) = slot.as_mut()
                     && let Some(soak) = app.soak.as_mut()
                 {
-                    if finished {
-                        soak.write_mark(&format!("sample={iter} final=1"));
-                    } else {
-                        soak.write_mark(&format!("sample={iter}"));
-                    }
+                    soak.write_mark(&SoakRunner::format_sample_mark(iter, is_final));
                     if wait_ack {
                         if soak.ack_timer.is_none() {
                             soak.ack_timer =
                                 TimerGuard::start(main_hwnd, SOAK_ACK_TIMER_ID, 15).ok();
                         }
-                    } else if finished {
+                    } else if is_final {
                         soak.write_mark(&format!("done={iter}"));
                     }
                 }
             });
             if !wait_ack {
-                if finished {
+                if is_final {
                     post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 } else {
                     wake_soak_if_active();
@@ -8774,6 +8779,14 @@ mod tests {
                     })
                 })
             }));
+            // Explicitly navigate so `session_dirty` is set under `cli_override: true`.
+            navigate_pane(0, bad_wp.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                })
+            }));
             shutdown_main_window(main_win);
         }
 
@@ -8941,6 +8954,8 @@ mod tests {
         let before = qx_win::LiveCounters::snapshot();
 
         // Mode A: explicit CLI path + layout (`cli_override = true`) with a newer-version session.
+        // Closing with no session changes leaves session.toml untouched; closing after an explicit
+        // navigation moves the newer-version session aside before writing.
         {
             let cfg_dir = TempDir::create("qx-newer-cli-cfg", 0);
             let paths = ConfigPaths::in_dir(&cfg_dir.0);
@@ -8964,6 +8979,41 @@ mod tests {
                         .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
                 })
             }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.session_loaded);
+                assert!(!app.session_dirty);
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                newer_bytes,
+                "unchanged CLI-override close must keep unloaded session.toml untouched"
+            );
+            assert!(!cfg_dir.0.join("session.toml.v99.bak").exists());
+
+            // Now navigate explicitly (`session_dirty = true`) and close -> backup + save.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_cli.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            navigate_pane(0, path_cli.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
             shutdown_main_window(main_win);
 
             let aside = cfg_dir.0.join("session.toml.v99.bak");
@@ -8979,6 +9029,8 @@ mod tests {
         }
 
         // Mode B: `restore_session = false` in settings.toml with a newer-version session on disk.
+        // Closing with no changes leaves session.toml untouched; closing after an explicit
+        // navigation moves the newer-version session aside before writing.
         {
             let cfg_dir = TempDir::create("qx-newer-norestore-cfg", 0);
             let paths = ConfigPaths::in_dir(&cfg_dir.0);
@@ -9010,12 +9062,50 @@ mod tests {
                     })
                 })
             }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.session_loaded);
+                assert!(!app.session_dirty);
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                newer_bytes,
+                "unchanged close with restore_session = false must keep session.toml untouched"
+            );
+            assert!(!cfg_dir.0.join("session.toml.v99.bak").exists());
+
+            // Now navigate explicitly (`session_dirty = true`) and close -> backup + save.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && !a.settings.restore_session
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+            navigate_pane(0, path_cli.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
             shutdown_main_window(main_win);
 
             let aside = cfg_dir.0.join("session.toml.v99.bak");
             assert!(
                 aside.is_file(),
-                "newer-version session.toml must be moved aside when restore_session = false"
+                "newer-version session.toml must be moved aside when restore_session = false after a change"
             );
             assert_eq!(
                 std::fs::read_to_string(&aside).unwrap(),
@@ -10202,9 +10292,282 @@ mod tests {
                 APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
             }));
             APP.with_borrow(|s| {
-                assert!(s.as_ref().unwrap().user_interacted);
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(app.session_dirty);
             });
 
+            shutdown_main_window(main_win);
+            let saved = SessionState::load(&paths.session_path);
+            assert!(saved.existed);
+            assert_eq!(saved.value.layout, LayoutMode::Single);
+            assert_eq!(saved.value.panes.len(), 1);
+            assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn unloaded_session_survives_alt_f4_modifier_and_disabled_restore_close() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F4, VK_MENU, VK_SHIFT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_KEYDOWN, WM_MOUSEMOVE, WM_SETFOCUS, WM_SYSKEYDOWN,
+        };
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-unloaded-a", 1);
+        let dir_b = TempDir::create("qx-unloaded-b", 2);
+        let dir_c = TempDir::create("qx-unloaded-c", 3);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+
+        let make_nonempty_session = || SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.42,
+            split_y: 0.5,
+            active_pane: 1,
+            window: None,
+            panes: vec![
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_b.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_c.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+            ],
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Case 1: startup spawn failure -> recover worker -> close via Alt+F4 key path on pane 0.
+        // Alt+F4 sets `user_interacted`, MUST NOT set `session_dirty`, and MUST leave session.toml
+        // byte-identical!
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-altf4", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            fail_spawn.store(false, Ordering::Release);
+
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            // Send real Alt+F4 (`WM_SYSKEYDOWN` with context-code bit 29 set) to pane 0, then
+            // close the window via `WM_CLOSE`.
+            let alt_lparam = LPARAM(1isize << 29);
+            // SAFETY: `pane0_hwnd` is our owned child window.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_SYSKEYDOWN,
+                    Some(WPARAM(usize::from(VK_F4.0))),
+                    Some(alt_lparam),
+                );
+            }
+            APP.with_borrow(|s| {
+                if let Some(app) = s.as_ref() {
+                    assert!(app.user_interacted);
+                    assert!(!app.session_loaded);
+                    assert!(!app.session_dirty, "Alt+F4 must never set session_dirty");
+                }
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "closing via Alt+F4 after spawn failure must preserve session.toml byte-for-byte"
+            );
+        }
+
+        // Case 2: startup spawn failure -> recover worker -> modifier key presses, focus, and
+        // mouse move followed by close MUST leave session.toml byte-identical!
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-mod", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            fail_spawn.store(false, Ordering::Release);
+
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            // SAFETY: `pane0_hwnd` is our owned child window.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_SYSKEYDOWN,
+                    Some(WPARAM(usize::from(VK_MENU.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_SHIFT.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_CONTROL.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(pane0_hwnd, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM((16 << 16) | 16)),
+                );
+            }
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(!app.session_loaded);
+                assert!(
+                    !app.session_dirty,
+                    "modifiers, focus, and mouse moves must never set session_dirty"
+                );
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "modifier/focus/mousemove + close after spawn failure must preserve session.toml"
+            );
+        }
+
+        // Case 3: `restore_session = false` in settings.toml -> normal startup (worker returns
+        // `session: None`) -> close with no changes leaves session.toml byte-identical; then
+        // explicit navigation sets `session_dirty` and saves on close.
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-norestore", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            Settings {
+                restore_session: false,
+                ..Settings::default()
+            }
+            .save(&paths.settings_path)
+            .unwrap();
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.settings.restore_session && !a.panes[0].loading
+                    })
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_loaded);
+                assert!(
+                    !app.session_loaded,
+                    "session_loaded must be false when restore_session = false"
+                );
+                assert!(!app.session_dirty);
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "closing with restore_session = false and no changes must preserve session.toml"
+            );
+
+            // Explicit navigation in the same restore_session = false (unloaded) case DOES save.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.settings.restore_session && !a.panes[0].loading
+                    })
+                })
+            }));
+            navigate_pane(0, path_b.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.session_loaded);
+                assert!(app.session_dirty);
+            });
             shutdown_main_window(main_win);
             let saved = SessionState::load(&paths.session_path);
             assert!(saved.existed);
