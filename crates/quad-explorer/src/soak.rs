@@ -20,6 +20,9 @@ use qx_win::user::TimerGuard;
 /// Timer ID on `main_hwnd` used only while waiting for `xtask soak` checkpoint ack.
 pub const SOAK_ACK_TIMER_ID: usize = 0x5158_0002;
 
+/// Minimum expected row count in the `f10k` soak fixture (§4.6).
+pub const EXPECTED_F10K_ROWS: usize = 10_000;
+
 /// Configuration parsed from hidden `--soak*` flags (compiled only under `feature = "soak"`).
 #[derive(Debug, Clone)]
 pub struct SoakConfig {
@@ -72,6 +75,7 @@ pub struct SoakRunner {
     pub started: Instant,
     pub windows_menu_done: Option<Arc<AtomicBool>>,
     pub ack_timer: Option<TimerGuard>,
+    pub failed: bool,
 }
 
 impl SoakRunner {
@@ -83,6 +87,7 @@ impl SoakRunner {
             started: Instant::now(),
             windows_menu_done: None,
             ack_timer: None,
+            failed: false,
         }
     }
 

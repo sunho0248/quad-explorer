@@ -7,13 +7,44 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
 /// Default rotation threshold: 1 MiB (docs/architecture.md §7).
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+static GLOBAL_LOGGER: OnceLock<Arc<FileLogger>> = OnceLock::new();
+
+fn level_to_u8(level: LevelFilter) -> u8 {
+    match level {
+        LevelFilter::Off => 0,
+        LevelFilter::Error => 1,
+        LevelFilter::Warn => 2,
+        LevelFilter::Info => 3,
+        LevelFilter::Debug => 4,
+        LevelFilter::Trace => 5,
+    }
+}
+
+fn u8_to_level(v: u8) -> LevelFilter {
+    match v {
+        0 => LevelFilter::Off,
+        1 => LevelFilter::Error,
+        2 => LevelFilter::Warn,
+        3 => LevelFilter::Info,
+        4 => LevelFilter::Debug,
+        _ => LevelFilter::Trace,
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(".1");
+    PathBuf::from(backup_os)
+}
 
 /// Returns `%LOCALAPPDATA%\quad-explorer\logs` (falling back to temp dir if unset).
 pub fn default_log_dir() -> PathBuf {
@@ -36,56 +67,99 @@ pub fn parse_level(s: Option<&str>) -> LevelFilter {
     }
 }
 
-/// File-backed `log::Log` implementation with single-backup size rotation.
-pub struct FileLogger {
+struct LoggerPaths {
+    dir: PathBuf,
     path: PathBuf,
     backup: PathBuf,
+}
+
+/// File-backed `log::Log` implementation with single-backup size rotation.
+pub struct FileLogger {
+    paths: Mutex<LoggerPaths>,
     max_bytes: u64,
-    level: LevelFilter,
-    lock: Mutex<()>,
+    level: AtomicU8,
+    env_override: bool,
+    write_lock: Mutex<()>,
 }
 
 impl FileLogger {
     pub fn new(path: PathBuf, level: LevelFilter, max_bytes: u64) -> Self {
-        let mut backup_os = path.as_os_str().to_os_string();
-        backup_os.push(".1");
+        Self::new_with_override(path, level, max_bytes, false)
+    }
+
+    fn new_with_override(
+        path: PathBuf,
+        level: LevelFilter,
+        max_bytes: u64,
+        env_override: bool,
+    ) -> Self {
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_log_dir);
+        let backup = backup_path_for(&path);
         Self {
-            path,
-            backup: PathBuf::from(backup_os),
+            paths: Mutex::new(LoggerPaths { dir, path, backup }),
             max_bytes,
-            level,
-            lock: Mutex::new(()),
+            level: AtomicU8::new(level_to_u8(level)),
+            env_override,
+            write_lock: Mutex::new(()),
         }
     }
 
+    pub fn set_dir_and_level(&self, log_dir: &Path, settings_level: LevelFilter) {
+        let log_path = log_dir.join("quad-explorer.log");
+        let backup = backup_path_for(&log_path);
+        if let Ok(mut guard) = self.paths.lock() {
+            guard.dir = log_dir.to_path_buf();
+            guard.path = log_path;
+            guard.backup = backup;
+        }
+        if !self.env_override {
+            self.level
+                .store(level_to_u8(settings_level), Ordering::Release);
+            log::set_max_level(settings_level);
+        }
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.paths
+            .lock()
+            .map(|g| g.dir.clone())
+            .unwrap_or_else(|_| default_log_dir())
+    }
+
     pub fn write_line(&self, line: &str) {
-        let Ok(_guard) = self.lock.lock() else {
+        let Ok(_guard) = self.write_lock.lock() else {
             return;
         };
-        if let Some(parent) = self.path.parent() {
+        let (path, backup) = match self.paths.lock() {
+            Ok(p) => (p.path.clone(), p.backup.clone()),
+            Err(_) => return,
+        };
+        if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
-            let _ = fs::remove_file(&self.backup);
-            let _ = fs::rename(&self.path, &self.backup);
+        if fs::metadata(&path).is_ok_and(|m| m.len() >= self.max_bytes) {
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&path, &backup);
         }
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = file.write_all(line.as_bytes());
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> PathBuf {
+        self.paths
+            .lock()
+            .map(|g| g.path.clone())
+            .unwrap_or_else(|_| default_log_dir().join("quad-explorer.log"))
     }
 }
 
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= self.level
+        metadata.level() <= u8_to_level(self.level.load(Ordering::Acquire))
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -108,24 +182,64 @@ impl Log for FileLogger {
     fn flush(&self) {}
 }
 
-/// Installs the global file logger using `QX_LOG` (default `warn`).
+struct SharedLogHandle(Arc<FileLogger>);
+
+impl Log for SharedLogHandle {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        self.0.log(record);
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// Installs the global file logger using `QX_LOG` (default `warn`). Performs zero filesystem I/O.
 pub fn init_default() -> PathBuf {
     init_with_dir(&default_log_dir(), LevelFilter::Warn)
 }
 
 /// Installs the global file logger in `log_dir`, using `QX_LOG` if set or `settings_level`
-/// otherwise (docs/architecture.md §7).
+/// otherwise (docs/architecture.md §7). Performs zero filesystem I/O until a record is logged.
 pub fn init_with_dir(log_dir: &Path, settings_level: LevelFilter) -> PathBuf {
-    let level = match std::env::var("QX_LOG").ok() {
-        Some(v) => parse_level(Some(&v)),
-        None => settings_level,
+    let (level, env_override) = match std::env::var("QX_LOG").ok() {
+        Some(v) => (parse_level(Some(&v)), true),
+        None => (settings_level, false),
     };
     let log_path = log_dir.join("quad-explorer.log");
-    let logger = Box::new(FileLogger::new(log_path.clone(), level, MAX_LOG_BYTES));
-    if log::set_boxed_logger(logger).is_ok() {
-        log::set_max_level(level);
+    let logger = Arc::new(FileLogger::new_with_override(
+        log_path.clone(),
+        level,
+        MAX_LOG_BYTES,
+        env_override,
+    ));
+    if GLOBAL_LOGGER.set(Arc::clone(&logger)).is_ok() {
+        if log::set_boxed_logger(Box::new(SharedLogHandle(logger))).is_ok() {
+            log::set_max_level(level);
+        }
+    } else if let Some(existing) = GLOBAL_LOGGER.get() {
+        existing.set_dir_and_level(log_dir, settings_level);
     }
     log_path
+}
+
+/// Updates the active logger's output directory and settings level (still honoring `QX_LOG`).
+/// Performs zero filesystem I/O.
+pub fn reconfigure(log_dir: &Path, settings_level: LevelFilter) {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        logger.set_dir_and_level(log_dir, settings_level);
+    }
+}
+
+/// Returns the currently configured log directory without touching the filesystem.
+pub fn current_log_dir() -> PathBuf {
+    GLOBAL_LOGGER
+        .get()
+        .map_or_else(default_log_dir, |l| l.dir())
 }
 
 #[cfg(test)]

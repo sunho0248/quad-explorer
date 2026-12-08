@@ -1275,6 +1275,38 @@ impl Drop for ScratchCleanup {
     }
 }
 
+/// Creates `run_dir` exclusively with `std::fs::create_dir` and returns its recursive cleanup
+/// guard ONLY after exclusive creation succeeds. Pre-existing directories are never touched.
+fn create_exclusive_run_dir(run_dir: &Path) -> std::io::Result<ScratchCleanup> {
+    std::fs::create_dir(run_dir)?;
+    Ok(ScratchCleanup(run_dir.to_path_buf()))
+}
+
+fn allocate_exclusive_run_dir(soak_root: &Path) -> Res<(PathBuf, ScratchCleanup)> {
+    let pid = std::process::id();
+    let ts = now_us();
+    for attempt in 0..64u32 {
+        let name = if attempt == 0 {
+            format!("run-{pid}-{ts}")
+        } else {
+            format!("run-{pid}-{ts}-{attempt}")
+        };
+        let candidate = soak_root.join(name);
+        match create_exclusive_run_dir(&candidate) {
+            Ok(guard) => return Ok((candidate, guard)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("could not allocate an exclusive soak run directory".into())
+}
+
+fn first_soak_error(content: &str) -> Option<&str> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("error=").map(str::trim))
+}
+
 fn cmd_soak(args: &[String]) -> Res<()> {
     let mut iterations: Option<u64> = None;
     let mut hours: Option<f64> = None;
@@ -1367,9 +1399,7 @@ fn cmd_soak(args: &[String]) -> Res<()> {
 
     let soak_root = root.join("target").join("qx-soak");
     std::fs::create_dir_all(&soak_root)?;
-    let run_dir = soak_root.join(format!("run-{}-{}", std::process::id(), now_us()));
-    std::fs::create_dir_all(&run_dir)?;
-    let _cleanup = ScratchCleanup(run_dir.clone());
+    let (run_dir, _cleanup) = allocate_exclusive_run_dir(&soak_root)?;
 
     let src_dir = run_dir.join("src");
     let dst_dir = run_dir.join("dst");
@@ -1439,6 +1469,9 @@ fn cmd_soak(args: &[String]) -> Res<()> {
     let run_res: Res<()> = (|| {
         loop {
             let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+            if let Some(err_msg) = first_soak_error(&content) {
+                return Err(format!("soak workload verification failed: {err_msg}").into());
+            }
             for line in content.lines() {
                 if let Some(val) = line.strip_prefix("sample=")
                     && let Ok(iter) = val.trim().parse::<u64>()
@@ -1507,12 +1540,24 @@ fn cmd_soak(args: &[String]) -> Res<()> {
 
     let elapsed = started.elapsed();
     let total_iters = done_iters.unwrap_or(last_sampled_iter);
+    if target_iters > 0 && total_iters < target_iters {
+        return Err(format!(
+            "soak completed only {total_iters} of {target_iters} required iterations"
+        )
+        .into());
+    }
+    if !src_dir.join("soak-seed.txt").is_file() {
+        return Err("soak workload check failed: src/soak-seed.txt missing after run".into());
+    }
+    if dst_dir.join("soak-seed.txt").exists() {
+        return Err("soak workload check failed: dst/soak-seed.txt was not deleted".into());
+    }
     let verdicts = evaluate_soak(&samples, warmup).map_err(Box::<dyn std::error::Error>::from)?;
 
     let mut md = format!(
         "# quad-explorer soak report (B10)\n\n\
          Mode: **{mode_label}**. Completed **{total_iters}** iterations in **{:.1} s** \
-         (warmup ignored: first {warmup} iterations, sampled every {sample_every}).\n\n\
+         (warmup ignored: first {warmup} iterations, sampled every {sample_every}; private bytes measured uncompacted without soak-only heap compaction).\n\n\
          | metric | baseline (@{warmup}) | end | max delta | slope / 1k iters | budget | result |\n\
          |---|---|---|---|---|---|---|\n",
         elapsed.as_secs_f64()
@@ -1896,5 +1941,50 @@ mod tests {
         let verdicts = evaluate_soak(&samples, 200).unwrap();
         let threads = verdicts.iter().find(|v| v.name == "threads").unwrap();
         assert!(!threads.ok, "thread growth of +1 must fail: {threads:?}");
+    }
+
+    #[test]
+    fn soak_run_dir_refuses_existing_directory_and_preserves_sentinel() {
+        let root = temp_root("soak-excl");
+        let existing = root.join("run-existing");
+        std::fs::create_dir(&existing).unwrap();
+        let sentinel = existing.join("keep.txt");
+        std::fs::write(&sentinel, b"must not be deleted").unwrap();
+
+        let err = create_exclusive_run_dir(&existing).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(existing.is_dir(), "existing run directory must survive");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"must not be deleted",
+            "sentinel inside existing directory must survive"
+        );
+
+        // Creating a fresh directory succeeds and removes ONLY that directory on drop.
+        let fresh = root.join("run-fresh");
+        {
+            let _guard = create_exclusive_run_dir(&fresh).unwrap();
+            assert!(fresh.is_dir());
+            std::fs::write(fresh.join("scratch.txt"), b"temp").unwrap();
+        }
+        assert!(
+            !fresh.exists(),
+            "exclusively created dir should be cleaned up"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"must not be deleted",
+            "existing directory sentinel must remain untouched"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn soak_error_marker_fails_immediately() {
+        assert_eq!(first_soak_error("sample=100\ndone=200\n"), None);
+        assert_eq!(
+            first_soak_error("sample=100\nerror=soak copy failed at iter 101: skipped=1\n"),
+            Some("soak copy failed at iter 101: skipped=1")
+        );
     }
 }

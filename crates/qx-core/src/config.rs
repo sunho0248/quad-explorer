@@ -29,6 +29,20 @@ pub const CONFIG_VERSION: u32 = 1;
 /// Maximum saved folder sets retained in `settings.toml`.
 pub const MAX_FOLDER_SETS: usize = 64;
 
+/// Maximum Unicode scalar values in a folder-set name.
+pub const MAX_FOLDER_SET_NAME_LEN: usize = 128;
+
+/// Returns `true` if `name` is valid for storage and Win32 menu display:
+/// non-empty after trimming, within `MAX_FOLDER_SET_NAME_LEN`, and free of embedded NUL or
+/// control characters (including `\t`, `\r`, `\n`, C0/C1 controls).
+pub fn is_valid_folder_set_name(name: &str) -> bool {
+    if name.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = name.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= MAX_FOLDER_SET_NAME_LEN
+}
+
 /// Minimum / maximum allowed value for `max_cached_hidden_tabs`.
 pub const MIN_HIDDEN_TAB_CACHE: usize = 1;
 pub const MAX_HIDDEN_TAB_CACHE: usize = 256;
@@ -76,7 +90,8 @@ impl ConfigPaths {
         local_appdata: Option<&Path>,
     ) -> Self {
         if let Some(dir) = exe_dir
-            && dir.join("settings.toml").is_file()
+            && fs::symlink_metadata(dir.join("settings.toml"))
+                .is_ok_and(|m| m.file_type().is_file())
         {
             return Self {
                 settings_path: dir.join("settings.toml"),
@@ -302,10 +317,10 @@ impl Settings {
 
     /// Inserts or replaces (case-insensitively by name) a saved folder set.
     pub fn upsert_folder_set(&mut self, mut set: FolderSet) -> bool {
-        let trimmed = set.name.trim().to_string();
-        if trimmed.is_empty() || set.panes.is_empty() {
+        if !is_valid_folder_set_name(&set.name) || set.panes.is_empty() {
             return false;
         }
+        let trimmed = set.name.trim().to_string();
         set.name = trimmed;
         set.split_x = clamp_ratio(set.split_x);
         set.split_y = clamp_ratio(set.split_y);
@@ -390,6 +405,19 @@ impl Default for SessionState {
     }
 }
 
+/// Result of `SessionState::save_checked`, which validates any existing session file on disk
+/// before replacing it so corrupt, newer-version, or write-protected files are never clobbered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSaveOutcome {
+    Saved {
+        moved_aside: Option<PathBuf>,
+        warnings: Vec<String>,
+    },
+    SkippedWriteProtected {
+        warnings: Vec<String>,
+    },
+}
+
 impl SessionState {
     /// Loads session state from `path`, handling corrupt, unreadable, newer-version, or partial
     /// errors safely without failing startup.
@@ -401,6 +429,26 @@ impl SessionState {
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         let toml_str = self.to_toml_string()?;
         atomic_write(path, toml_str.as_bytes())
+    }
+
+    /// Validates any existing file at `path` before replacing it:
+    /// - If the file is missing or valid, writes `self` atomically.
+    /// - If the file is corrupt or a newer schema version, keeps its original bytes aside first,
+    ///   then writes `self` atomically (or skips if moving aside failed).
+    /// - If the file has partial errors, is locked, or is not a regular file (`write_protected`),
+    ///   leaves it untouched and returns `SessionSaveOutcome::SkippedWriteProtected`.
+    pub fn save_checked(&self, path: &Path) -> Result<SessionSaveOutcome, Error> {
+        let existing = Self::load(path);
+        if existing.write_protected {
+            return Ok(SessionSaveOutcome::SkippedWriteProtected {
+                warnings: existing.warnings,
+            });
+        }
+        self.save(path)?;
+        Ok(SessionSaveOutcome::Saved {
+            moved_aside: existing.moved_aside,
+            warnings: existing.warnings,
+        })
     }
 
     /// Renders session state to canonical TOML text.
@@ -590,13 +638,69 @@ fn is_absolute_utf16(units: &[u16]) -> bool {
 // Atomic file write & bad-file preservation
 // =================================================================================================
 
+const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64;
+
+/// Removes an exclusively created temp file on drop unless disarmed after a successful replace.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `target`: creates an exclusive sibling `.tmp` file, writes all
 /// bytes, flushes with `sync_all()`, and replaces `target` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
 pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), Error> {
-    atomic_write_impl(target, bytes, false)
+    atomic_write_with_seq(target, bytes, false, MAX_ATOMIC_TMP_ATTEMPTS, || {
+        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    })
 }
 
-fn atomic_write_impl(target: &Path, bytes: &[u8], abort_mid_write: bool) -> Result<(), Error> {
+fn atomic_write_with_seq<F>(
+    target: &Path,
+    bytes: &[u8],
+    abort_mid_write: bool,
+    max_attempts: usize,
+    mut next_seq: F,
+) -> Result<(), Error>
+where
+    F: FnMut() -> u64,
+{
+    // Defense-in-depth: never replace a non-regular path (e.g. a directory or symlink).
+    match fs::symlink_metadata(target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(Error::Config(format!(
+                "config target '{}' is not a regular file",
+                target.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::io(
+                "stat_config_target",
+                target.to_string_lossy().into_owned(),
+                e.raw_os_error().unwrap_or(1) as u32,
+            ));
+        }
+    }
+
     let parent = target.parent().ok_or_else(|| {
         Error::Config(format!(
             "config path '{}' has no parent directory",
@@ -616,63 +720,90 @@ fn atomic_write_impl(target: &Path, bytes: &[u8], abort_mid_write: bool) -> Resu
         .and_then(|n| n.to_str())
         .unwrap_or("config.toml");
     let pid = std::process::id();
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!("{file_name}.{pid}.{seq}.tmp"));
 
-    let write_res = (|| -> Result<(), Error> {
-        let mut f = OpenOptions::new()
+    let mut created: Option<(fs::File, PathBuf, TempFileGuard)> = None;
+    let mut last_collision_path: Option<PathBuf> = None;
+    for _ in 0..max_attempts.max(1) {
+        let seq = next_seq();
+        let tmp_path = parent.join(format!("{file_name}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .map_err(|e| {
-                Error::io(
+        {
+            Ok(f) => {
+                // Register cleanup ONLY after exclusive creation succeeds.
+                let guard = TempFileGuard::new(tmp_path.clone());
+                created = Some((f, tmp_path, guard));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision_path = Some(tmp_path);
+                continue;
+            }
+            Err(e) => {
+                return Err(Error::io(
                     "create_temp_config",
                     tmp_path.to_string_lossy().into_owned(),
                     e.raw_os_error().unwrap_or(1) as u32,
-                )
-            })?;
-        if abort_mid_write {
-            let half = bytes.len() / 2;
-            let _ = f.write_all(&bytes[..half]);
-            let _ = f.flush();
-            return Err(Error::Config("simulated interrupted write".into()));
+                ));
+            }
         }
-        f.write_all(bytes).map_err(|e| {
-            Error::io(
-                "write_temp_config",
-                tmp_path.to_string_lossy().into_owned(),
-                e.raw_os_error().unwrap_or(1) as u32,
-            )
-        })?;
-        f.sync_all().map_err(|e| {
-            Error::io(
-                "flush_temp_config",
-                tmp_path.to_string_lossy().into_owned(),
-                e.raw_os_error().unwrap_or(1) as u32,
-            )
-        })?;
-        drop(f);
-
-        let from_w = WidePath::from_os_str(tmp_path.as_os_str())?.extended_cstr()?;
-        let to_w = WidePath::from_os_str(target.as_os_str())?.extended_cstr()?;
-        qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
-            Error::io(
-                "replace_config",
-                target.to_string_lossy().into_owned(),
-                e.code(),
-            )
-        })
-    })();
-
-    if write_res.is_err() && !abort_mid_write {
-        let _ = fs::remove_file(&tmp_path);
     }
-    write_res
+
+    let Some((mut f, tmp_path, mut guard)) = created else {
+        let collision = last_collision_path
+            .as_deref()
+            .unwrap_or(target)
+            .to_string_lossy()
+            .into_owned();
+        return Err(Error::io("create_temp_config", collision, 80));
+    };
+
+    if abort_mid_write {
+        let half = bytes.len() / 2;
+        let _ = f.write_all(&bytes[..half]);
+        let _ = f.flush();
+        // Keep the half-written `.tmp` file on disk for the interrupted-write test.
+        guard.disarm();
+        return Err(Error::Config("simulated interrupted write".into()));
+    }
+
+    f.write_all(bytes).map_err(|e| {
+        Error::io(
+            "write_temp_config",
+            tmp_path.to_string_lossy().into_owned(),
+            e.raw_os_error().unwrap_or(1) as u32,
+        )
+    })?;
+    f.sync_all().map_err(|e| {
+        Error::io(
+            "flush_temp_config",
+            tmp_path.to_string_lossy().into_owned(),
+            e.raw_os_error().unwrap_or(1) as u32,
+        )
+    })?;
+    drop(f);
+
+    let from_w = WidePath::from_os_str(tmp_path.as_os_str())?.extended_cstr()?;
+    let to_w = WidePath::from_os_str(target.as_os_str())?.extended_cstr()?;
+    qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
+        Error::io(
+            "replace_config",
+            target.to_string_lossy().into_owned(),
+            e.code(),
+        )
+    })?;
+    guard.disarm();
+    Ok(())
 }
 
-/// Moves a corrupt, unreadable, or newer-version config file aside without ever overwriting an
-/// existing backup file (`rename_no_replace`).
+/// Moves a corrupt, unreadable, or newer-version regular config file aside without ever
+/// overwriting an existing backup file (`rename_no_replace`). Never touches directories/symlinks.
 fn move_bad_file_aside(path: &Path, suffix: &str) -> Option<PathBuf> {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return None;
+    }
     let parent = path.parent()?;
     let file_name = path.file_name()?.to_string_lossy();
     let from_w = WidePath::from_os_str(path.as_os_str())
@@ -702,6 +833,35 @@ fn load_toml_file<T: Default>(
     label: &str,
     parse_table: fn(&toml::Table, &mut Vec<String>) -> T,
 ) -> LoadOutcome<T> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::missing(),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return LoadOutcome {
+                value: T::default(),
+                existed: true,
+                write_protected: true,
+                moved_aside: None,
+                warnings: vec![format!(
+                    "{label} path '{}' is not a regular file; leaving untouched and using defaults",
+                    path.display()
+                )],
+            };
+        }
+        Err(e) => {
+            return LoadOutcome {
+                value: T::default(),
+                existed: true,
+                write_protected: true,
+                moved_aside: None,
+                warnings: vec![format!(
+                    "could not inspect {label} path '{}': {e}; leaving untouched and using defaults",
+                    path.display()
+                )],
+            };
+        }
+        Ok(_) => {}
+    }
+
     let raw_bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::missing(),
@@ -918,9 +1078,15 @@ fn parse_folder_set(
 
     for (key, v) in tbl {
         match key.as_str() {
-            "name" => match v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            "name" => match v
+                .as_str()
+                .filter(|s| is_valid_folder_set_name(s))
+                .map(str::trim)
+            {
                 Some(n) => name = Some(n.to_string()),
-                None => warnings.push(format!("settings: folder_sets[{idx}].name is invalid")),
+                None => warnings.push(format!(
+                    "settings: folder_sets[{idx}].name is invalid (empty, too long, or contains control/NUL characters)"
+                )),
             },
             "layout" => match v.as_str().and_then(str_to_layout) {
                 Some(m) => layout = m,
@@ -1690,7 +1856,9 @@ mod tests {
         let replacement_toml = replacement.to_toml_string().unwrap();
 
         // Simulate crash mid-write before the atomic rename runs.
-        let err = atomic_write_impl(&path, replacement_toml.as_bytes(), true);
+        let err = atomic_write_with_seq(&path, replacement_toml.as_bytes(), true, 1, || {
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        });
         assert!(err.is_err());
 
         // Old file must still be byte-identical and parse back cleanly to `original`.
@@ -1804,5 +1972,183 @@ mod tests {
         assert!(outcome.write_protected);
         assert!(outcome.moved_aside.is_none());
         assert!(!outcome.warnings.is_empty());
+    }
+
+    #[test]
+    fn atomic_write_temp_collision_preserves_existing_temp_and_target() {
+        let dir = TempDir::new("tmp-collision");
+        let target = dir.0.join("settings.toml");
+        let original_target = b"version = 1\nlang = \"en\"\n";
+        fs::write(&target, original_target).unwrap();
+
+        let pid = std::process::id();
+        let colliding_tmp = dir.0.join(format!("settings.toml.{pid}.9001.tmp"));
+        let colliding_bytes = b"pre-existing temp file content must survive";
+        fs::write(&colliding_tmp, colliding_bytes).unwrap();
+
+        // Case 1: max_attempts = 1 with colliding seq -> fails WITHOUT deleting either file.
+        let err =
+            atomic_write_with_seq(&target, b"version = 1\nlang = \"ko\"\n", false, 1, || 9001);
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read(&colliding_tmp).unwrap(),
+            colliding_bytes,
+            "colliding temp file must survive"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original_target,
+            "target file must survive on collision failure"
+        );
+
+        // Case 2: max_attempts > 1 -> skips colliding name, picks another name, succeeds while
+        // preserving the pre-existing colliding temp file intact.
+        let mut seq = 9000u64;
+        let updated = b"version = 1\nlang = \"ko\"\n";
+        atomic_write_with_seq(&target, updated, false, 4, || {
+            seq += 1;
+            seq
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(&colliding_tmp).unwrap(),
+            colliding_bytes,
+            "colliding temp file must still survive when retry picks another name"
+        );
+        assert_eq!(fs::read(&target).unwrap(), updated);
+    }
+
+    #[test]
+    fn directory_at_config_path_is_untouched_and_write_protected() {
+        let dir = TempDir::new("dir-as-cfg");
+        let settings_dir = dir.0.join("settings.toml");
+        fs::create_dir(&settings_dir).unwrap();
+        let sentinel = settings_dir.join("keep.txt");
+        fs::write(&sentinel, b"do not rename or delete").unwrap();
+
+        let outcome = Settings::load(&settings_dir);
+        assert!(outcome.existed);
+        assert!(outcome.write_protected);
+        assert!(outcome.moved_aside.is_none());
+        assert!(!outcome.warnings.is_empty());
+        assert!(settings_dir.is_dir(), "directory must remain untouched");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not rename or delete");
+        assert!(
+            !dir.0.join("settings.toml.bad").exists(),
+            "directory must never be renamed to .bad"
+        );
+
+        // Attempting atomic_write over a directory must also fail without touching it.
+        assert!(Settings::default().save(&settings_dir).is_err());
+        assert!(settings_dir.is_dir());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not rename or delete");
+    }
+
+    #[test]
+    fn folder_set_with_nul_or_control_chars_rejected_while_siblings_load() {
+        let dir = TempDir::new("nul-fset");
+        let path = dir.0.join("settings.toml");
+        let raw = r#"version = 1
+
+[[folder_sets]]
+name = "Good Before"
+layout = "single"
+panes = [{ active_tab = 0, tabs = ["C:\\"] }]
+
+[[folder_sets]]
+name = "Bad\u0000Nul"
+layout = "single"
+panes = [{ active_tab = 0, tabs = ["C:\\"] }]
+
+[[folder_sets]]
+name = "Bad\tTab"
+layout = "single"
+panes = [{ active_tab = 0, tabs = ["C:\\"] }]
+
+[[folder_sets]]
+name = "Bad\nNewline"
+layout = "single"
+panes = [{ active_tab = 0, tabs = ["C:\\"] }]
+
+[[folder_sets]]
+name = "Good After"
+layout = "single"
+panes = [{ active_tab = 0, tabs = ["C:\\"] }]
+"#;
+        fs::write(&path, raw).unwrap();
+
+        let outcome = Settings::load(&path);
+        assert!(outcome.existed);
+        assert!(
+            outcome.write_protected,
+            "file with invalid folder set must be write-protected"
+        );
+        assert!(outcome.moved_aside.is_none());
+        assert!(!outcome.warnings.is_empty());
+        let names: Vec<&str> = outcome
+            .value
+            .folder_sets
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Good Before", "Good After"]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw,
+            "original settings.toml must remain untouched"
+        );
+
+        // Runtime upsert must also reject embedded NUL and control characters.
+        let mut s = Settings::default();
+        let pane = vec![FolderSetPane {
+            tabs: vec![WidePath::from_str_path("C:\\").unwrap()],
+            active_tab: 0,
+        }];
+        for bad in ["Bad\0Nul", "Bad\tTab", "Bad\r\nLine", "   ", ""] {
+            assert!(!s.upsert_folder_set(FolderSet {
+                name: bad.into(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: pane.clone(),
+            }));
+        }
+        assert!(s.folder_sets.is_empty());
+    }
+
+    #[test]
+    fn session_save_checked_preserves_newer_and_write_protected_files() {
+        let dir = TempDir::new("save-checked");
+        let path = dir.0.join("session.toml");
+
+        // 1. Newer-version session file: original bytes must survive in .v99.bak.
+        let newer_bytes = "version = 99\nfuture_field = \"keep-me\"\n";
+        fs::write(&path, newer_bytes).unwrap();
+        let current = SessionState {
+            layout: LayoutMode::Single,
+            ..SessionState::default()
+        };
+        let outcome = current.save_checked(&path).unwrap();
+        match outcome {
+            SessionSaveOutcome::Saved {
+                moved_aside: Some(aside),
+                warnings,
+            } => {
+                assert!(!warnings.is_empty());
+                assert_eq!(fs::read_to_string(&aside).unwrap(), newer_bytes);
+            }
+            other => panic!("expected Saved with moved_aside, got {other:?}"),
+        }
+        assert_eq!(SessionState::load(&path).value.layout, LayoutMode::Single);
+
+        // 2. Write-protected (partial field error) session file: must not be overwritten.
+        let partial_bytes = "version = 1\nlayout = \"bogus_mode\"\n";
+        fs::write(&path, partial_bytes).unwrap();
+        let outcome2 = current.save_checked(&path).unwrap();
+        assert!(matches!(
+            outcome2,
+            SessionSaveOutcome::SkippedWriteProtected { .. }
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), partial_bytes);
     }
 }

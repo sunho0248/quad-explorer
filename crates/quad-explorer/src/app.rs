@@ -9,17 +9,18 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use qx_core::config::MAX_FOLDER_SETS;
 use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
 use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity};
 use qx_core::{
-    CancelToken, ClosedTabHistory, ColumnWidths, ConfigPaths, FolderSet, FolderSetPane, IoPool,
-    LayoutMode, LoadEvent, LoadOutcome, NavKey, PaneLayout, PaneTabs, Rect, SessionPane,
-    SessionState, SessionTab, Settings, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher,
-    WidePath, WindowBounds, evict_excess_hidden_listings, move_selection,
+    CancelToken, ClosedTabHistory, ColumnWidths, ConfigEvent, ConfigPaths, ConfigStartupRequest,
+    ConfigStartupResult, ConfigWorker, DEFAULT_CONFIG_SHUTDOWN_TIMEOUT, FolderSet, FolderSetPane,
+    IoPool, LayoutMode, LoadEvent, NavKey, PaneLayout, PaneTabs, Rect, SessionPane, SessionState,
+    SessionTab, Settings, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher, WidePath,
+    WindowBounds, evict_excess_hidden_listings, is_valid_folder_set_name, move_selection,
 };
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
@@ -81,6 +82,17 @@ const WM_APP_CAPTURE_REFUSED: u32 = WM_APP + 7;
 /// Self-driving soak step (compiled only with `--features soak`, §4.6).
 #[cfg(feature = "soak")]
 const WM_APP_SOAK: u32 = WM_APP + 8;
+/// Posted by `ConfigWorker` whenever an off-UI-thread config load or save finishes.
+const WM_APP_CONFIG: u32 = WM_APP + 9;
+
+#[cfg(feature = "soak")]
+static SOAK_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if a `--features soak` run aborted due to a workload/verification error.
+#[cfg(feature = "soak")]
+pub fn soak_failed() -> bool {
+    SOAK_FAILED.load(Ordering::Acquire)
+}
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -231,13 +243,18 @@ pub struct StartupConfig {
     pub layout: LayoutMode,
     pub paths: Vec<WidePath>,
     pub cli_override: bool,
+    /// When `true` and `config_paths` is `None`, `ConfigWorker` resolves default/portable paths
+    /// off the startup thread. Tests default to `false` so they never touch real `%APPDATA%`.
+    pub resolve_default_config: bool,
     pub config_paths: Option<ConfigPaths>,
-    pub settings: Option<LoadOutcome<Settings>>,
+    pub config_shutdown_timeout: Duration,
     pub slow_net_ms: u32,
     #[cfg(feature = "soak")]
     pub soak: Option<crate::soak::SoakConfig>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub io_hooks: qx_core::io_pool::IoTestHooks,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub config_hooks: qx_core::config_worker::ConfigTestHooks,
 }
 
 impl Default for StartupConfig {
@@ -246,13 +263,16 @@ impl Default for StartupConfig {
             layout: LayoutMode::Four,
             paths: Vec::new(),
             cli_override: true,
+            resolve_default_config: false,
             config_paths: None,
-            settings: None,
+            config_shutdown_timeout: DEFAULT_CONFIG_SHUTDOWN_TIMEOUT,
             slow_net_ms: crate::list_pane::DEFAULT_SLOW_NET_MS,
             #[cfg(feature = "soak")]
             soak: None,
             #[cfg(any(test, feature = "test-hooks"))]
             io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            config_hooks: qx_core::config_worker::ConfigTestHooks::default(),
         }
     }
 }
@@ -272,7 +292,13 @@ struct App {
     perf: Option<crate::perf::Probe>,
     #[cfg(feature = "soak")]
     soak: Option<crate::soak::SoakRunner>,
+    config_worker: Option<ConfigWorker>,
     config_paths: Option<ConfigPaths>,
+    config_pending: bool,
+    settings_save_in_flight: bool,
+    cli_override: bool,
+    user_interacted: bool,
+    show_window: bool,
     settings: Settings,
     settings_write_protected: bool,
     session_write_protected: bool,
@@ -294,6 +320,8 @@ struct App {
     io_pool: IoPool,
     file_ops: FileOpQueue,
     file_op_completions: u64,
+    last_file_op_ok: bool,
+    last_file_op_summary: String,
     file_op_banner: FileOpBanner,
     clipboard: Option<ClipboardItems>,
     drag: Option<InternalDrag>,
@@ -565,17 +593,31 @@ fn build_menu_bar(initial_mode: LayoutMode, folder_sets: &[FolderSet]) -> Result
         CMD_FOLDER_SET_SAVE,
         &to_wide_cstr("&Save Current Folder Set...")?,
     )?;
-    if !folder_sets.is_empty() {
+    let valid_sets: Vec<(usize, String)> = folder_sets
+        .iter()
+        .take(MAX_FOLDER_SETS)
+        .enumerate()
+        .filter_map(|(i, fs_item)| {
+            if !is_valid_folder_set_name(&fs_item.name) {
+                log::warn!("skipping invalid folder set name at index {i} when building menu");
+                return None;
+            }
+            Some((i, escape_menu_text(&fs_item.name)))
+        })
+        .collect();
+    if !valid_sets.is_empty() {
         sets_menu.append_separator()?;
-        for (i, fs_item) in folder_sets.iter().take(MAX_FOLDER_SETS).enumerate() {
-            let label = escape_menu_text(&fs_item.name);
-            sets_menu.append_string(CMD_FOLDER_SET_LOAD_BASE + i, &to_wide_cstr(&label)?)?;
+        for (i, label) in &valid_sets {
+            if let Ok(wide) = to_wide_cstr(label) {
+                let _ = sets_menu.append_string(CMD_FOLDER_SET_LOAD_BASE + *i, &wide);
+            }
         }
         sets_menu.append_separator()?;
         let mut del_menu = Menu::new_popup()?;
-        for (i, fs_item) in folder_sets.iter().take(MAX_FOLDER_SETS).enumerate() {
-            let label = escape_menu_text(&fs_item.name);
-            del_menu.append_string(CMD_FOLDER_SET_DELETE_BASE + i, &to_wide_cstr(&label)?)?;
+        for (i, label) in &valid_sets {
+            if let Ok(wide) = to_wide_cstr(label) {
+                let _ = del_menu.append_string(CMD_FOLDER_SET_DELETE_BASE + *i, &wide);
+            }
         }
         sets_menu.append_popup(del_menu, &to_wide_cstr("&Delete Folder Set")?)?;
     }
@@ -611,55 +653,100 @@ fn register_classes() -> Result<(), WinError> {
 
 /// Creates the main window, initializes `APP` state, panes, watcher, and I/O pool.
 fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, WinError> {
-    register_classes()?;
-
-    let config_paths = config.config_paths;
-    let settings_outcome = match config.settings {
-        Some(outcome) => outcome,
-        None => match config_paths.as_ref() {
-            Some(paths) => {
-                let out = Settings::load(&paths.settings_path);
-                for w in &out.warnings {
-                    log::warn!("{w}");
-                }
-                out
-            }
-            None => LoadOutcome {
-                value: Settings::default(),
-                existed: false,
-                write_protected: false,
-                moved_aside: None,
-                warnings: Vec::new(),
-            },
-        },
-    };
-    let settings = settings_outcome.value;
-    let settings_write_protected = settings_outcome.write_protected;
-
     #[cfg(feature = "soak")]
     let is_soak = config.soak.is_some();
     #[cfg(not(feature = "soak"))]
     let is_soak = false;
 
-    let mut session_write_protected = false;
-    let restored_session: Option<SessionState> =
-        if !config.cli_override && !is_soak && settings.restore_session {
-            config_paths.as_ref().and_then(|paths| {
-                let out = SessionState::load(&paths.session_path);
-                for w in &out.warnings {
-                    log::warn!("{w}");
+    let alive = Arc::new(AtomicBool::new(true));
+    let config_hwnd_slot = Arc::new(AtomicUsize::new(0));
+    let wake_cfg_alive = Arc::clone(&alive);
+    let wake_cfg_hwnd = Arc::clone(&config_hwnd_slot);
+    let cfg_wake = move || {
+        if wake_cfg_alive.load(Ordering::Acquire) {
+            let raw = wake_cfg_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                post_message(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_APP_CONFIG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let mut config_worker = ConfigWorker::with_hooks(
+        cfg_wake,
+        config.config_shutdown_timeout,
+        config.config_hooks,
+    );
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut config_worker =
+        ConfigWorker::with_shutdown_timeout(cfg_wake, config.config_shutdown_timeout);
+
+    // Kick off off-thread config resolution and reading BEFORE window/GDI/pool setup so local
+    // profiles are usually ready without ever touching the filesystem on the startup/UI thread.
+    let persistence_enabled = config.config_paths.is_some() || config.resolve_default_config;
+    let mut config_pending = false;
+    if persistence_enabled {
+        config_worker.submit_startup_load(ConfigStartupRequest {
+            override_paths: config.config_paths.clone(),
+            load_session: !config.cli_override && !is_soak,
+        });
+        config_pending = true;
+    }
+
+    register_classes()?;
+
+    struct StartupResolved {
+        config_paths: Option<ConfigPaths>,
+        settings: Settings,
+        settings_write_protected: bool,
+        session_write_protected: bool,
+        restored_session: Option<SessionState>,
+        config_pending: bool,
+    }
+    impl StartupResolved {
+        fn apply(&mut self, res: Box<ConfigStartupResult>, cli_override: bool, is_soak: bool) {
+            self.config_paths = Some(res.paths);
+            self.settings = res.settings.value;
+            self.settings_write_protected = res.settings.write_protected;
+            if let Some(sess_out) = res.session {
+                self.session_write_protected = sess_out.write_protected;
+                if !cli_override
+                    && !is_soak
+                    && self.settings.restore_session
+                    && sess_out.existed
+                    && !sess_out.value.panes.is_empty()
+                {
+                    self.restored_session = Some(sess_out.value);
                 }
-                session_write_protected = out.write_protected;
-                (out.existed && !out.value.panes.is_empty()).then_some(out.value)
-            })
-        } else {
-            None
-        };
+            }
+            self.config_pending = false;
+        }
+    }
+
+    let mut resolved = StartupResolved {
+        config_paths: None,
+        settings: Settings::default(),
+        settings_write_protected: false,
+        session_write_protected: false,
+        restored_session: None,
+        config_pending,
+    };
+
+    // Non-blocking poll: if local config already finished while classes registered, use it directly.
+    if resolved.config_pending
+        && let Some(ConfigEvent::StartupLoaded(res)) = config_worker.try_recv()
+    {
+        resolved.apply(res, config.cli_override, is_soak);
+    }
 
     let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     let ex_style = WINDOW_EX_STYLE::default();
-    let (win_x, win_y, win_w, win_h, start_maximized) =
-        if let Some(wb) = restored_session.as_ref().and_then(|s| s.window) {
+    let (win_x, win_y, win_w, win_h, mut start_maximized) =
+        if let Some(wb) = resolved.restored_session.as_ref().and_then(|s| s.window) {
             let (l, t, w, h) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
             (l, t, w, h, wb.maximized)
         } else {
@@ -683,29 +770,9 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         create_param: None,
     })?;
 
-    let mut layout = match restored_session.as_ref() {
-        Some(sess) => PaneLayout {
-            mode: sess.layout,
-            split_x: sess.split_x,
-            split_y: sess.split_y,
-        },
-        None => PaneLayout::new(config.layout),
-    };
-    layout.split_x = layout.split_x.clamp(0.15, 0.85);
-    layout.split_y = layout.split_y.clamp(0.15, 0.85);
-
     let main_hwnd = main_window.hwnd();
-    let mut menu_bar: Option<Menu> = None;
-    let initial_menu = build_menu_bar(layout.mode, &settings.folder_sets)?;
-    replace_window_menu(main_hwnd, &mut menu_bar, initial_menu)?;
-
     let dpi = get_dpi_for_window(main_hwnd);
     let theme = Theme::for_dpi(dpi)?;
-    let client = get_client_rect(main_hwnd);
-    let client_w = (client.right - client.left).max(0);
-    let client_h = (client.bottom - client.top).max(0);
-
-    let alive = Arc::new(AtomicBool::new(true));
     let raw_hwnd = main_hwnd.0 as usize;
 
     let wake_io_alive = Arc::clone(&alive);
@@ -766,6 +833,55 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
             );
         }
     });
+
+    // Second non-blocking poll right before building menu and panes: catches local reads that
+    // completed while GDI/pools were initializing with zero blocking wait.
+    if resolved.config_pending
+        && let Some(ConfigEvent::StartupLoaded(res)) = config_worker.try_recv()
+    {
+        resolved.apply(res, config.cli_override, is_soak);
+        if let Some(wb) = resolved.restored_session.as_ref().and_then(|s| s.window) {
+            let (l, t, w, h) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+            set_window_bounds(
+                main_hwnd,
+                RECT {
+                    left: l,
+                    top: t,
+                    right: l + w,
+                    bottom: t + h,
+                },
+            );
+            start_maximized = wb.maximized;
+        }
+    }
+
+    let StartupResolved {
+        config_paths,
+        settings,
+        settings_write_protected,
+        session_write_protected,
+        restored_session,
+        config_pending,
+    } = resolved;
+
+    let mut layout = match restored_session.as_ref() {
+        Some(sess) => PaneLayout {
+            mode: sess.layout,
+            split_x: sess.split_x,
+            split_y: sess.split_y,
+        },
+        None => PaneLayout::new(config.layout),
+    };
+    layout.split_x = layout.split_x.clamp(0.15, 0.85);
+    layout.split_y = layout.split_y.clamp(0.15, 0.85);
+
+    let mut menu_bar: Option<Menu> = None;
+    let initial_menu = build_menu_bar(layout.mode, &settings.folder_sets)?;
+    replace_window_menu(main_hwnd, &mut menu_bar, initial_menu)?;
+
+    let client = get_client_rect(main_hwnd);
+    let client_w = (client.right - client.left).max(0);
+    let client_h = (client.bottom - client.top).max(0);
 
     let default_dir = WidePath::default_start_dir();
     let mut saved_paths = config.paths;
@@ -881,7 +997,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         next_pane_id += 1;
     }
 
-    let save_session_on_exit = config_paths.is_some() && !is_soak;
+    let save_session_on_exit = persistence_enabled && !is_soak;
     let active_pane_hwnd = panes.get(active_pane).map(Pane::hwnd);
     #[cfg(feature = "soak")]
     let soak_runner = config.soak.map(crate::soak::SoakRunner::new);
@@ -895,7 +1011,13 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         perf,
         #[cfg(feature = "soak")]
         soak: soak_runner,
+        config_worker: Some(config_worker),
         config_paths,
+        config_pending,
+        settings_save_in_flight: false,
+        cli_override: config.cli_override,
+        user_interacted: false,
+        show_window: show,
         settings,
         settings_write_protected,
         session_write_protected,
@@ -917,6 +1039,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         io_pool,
         file_ops,
         file_op_completions: 0,
+        last_file_op_ok: true,
+        last_file_op_summary: String::new(),
         file_op_banner: FileOpBanner::Hidden,
         clipboard: None,
         drag: None,
@@ -935,6 +1059,12 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     };
 
     APP.with_borrow_mut(|slot| *slot = Some(app));
+    config_hwnd_slot.store(raw_hwnd, Ordering::Release);
+    if config_pending {
+        // Post once in case `StartupLoaded` arrived between our last `try_recv()` and storing
+        // `config_hwnd_slot`.
+        post_message(main_hwnd, WM_APP_CONFIG, WPARAM(0), LPARAM(0));
+    }
     if show {
         if start_maximized {
             main_window.show_maximized();
@@ -947,6 +1077,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     }
     #[cfg(feature = "soak")]
     if has_soak {
+        SOAK_FAILED.store(false, Ordering::Release);
         post_message(main_hwnd, WM_APP_SOAK, WPARAM(0), LPARAM(0));
     }
     Ok(main_window)
@@ -2807,6 +2938,25 @@ fn drain_file_op_events() {
                     }
                     FileOpEvent::Completed(report) => {
                         app.file_op_completions = app.file_op_completions.saturating_add(1);
+                        let op_ok = !report.cancelled
+                            && report.succeeded > 0
+                            && report.failed.is_empty()
+                            && report.skipped.is_empty()
+                            && report.partial_moves.is_empty();
+                        app.last_file_op_ok = op_ok;
+                        app.last_file_op_summary = if op_ok {
+                            String::new()
+                        } else {
+                            format!(
+                                "{:?}: succeeded={}, skipped={}, failed={}, partial_moves={}, cancelled={}",
+                                report.kind,
+                                report.succeeded,
+                                report.skipped.len(),
+                                report.failed.len(),
+                                report.partial_moves.len(),
+                                report.cancelled,
+                            )
+                        };
                         app.file_op_banner = banner_from_report(*report);
                         // Local panes update automatically via `Watcher`; refresh visible network
                         // panes because network folders skip watching (§2.4).
@@ -3241,9 +3391,201 @@ fn save_current_folder_set_dialog() {
     }
 }
 
+fn drain_config_events() {
+    loop {
+        let ev = APP.with_borrow_mut(|slot| slot.as_mut()?.config_worker.as_mut()?.try_recv());
+        let Some(ev) = ev else {
+            break;
+        };
+        match ev {
+            ConfigEvent::StartupLoaded(res) => {
+                let late_session = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    app.config_paths = Some(res.paths);
+                    app.settings = res.settings.value;
+                    app.settings_write_protected = res.settings.write_protected;
+                    app.config_pending = false;
+                    app.evict_hidden_tabs();
+
+                    #[cfg(feature = "soak")]
+                    let is_soak = app.soak.is_some();
+                    #[cfg(not(feature = "soak"))]
+                    let is_soak = false;
+
+                    let mut to_restore: Option<SessionState> = None;
+                    if let Some(sess_out) = res.session {
+                        app.session_write_protected = sess_out.write_protected;
+                        if !app.cli_override
+                            && !is_soak
+                            && app.settings.restore_session
+                            && !app.user_interacted
+                            && sess_out.existed
+                            && !sess_out.value.panes.is_empty()
+                        {
+                            to_restore = Some(sess_out.value);
+                        }
+                    }
+                    Some(to_restore)
+                });
+                rebuild_menu_bar();
+                if let Some(Some(sess)) = late_session {
+                    apply_restored_session_late(sess);
+                }
+            }
+            ConfigEvent::SettingsSaved(result) => match result {
+                Ok(saved_settings) => {
+                    APP.with_borrow_mut(|slot| {
+                        if let Some(app) = slot.as_mut() {
+                            app.settings_save_in_flight = false;
+                            app.settings = saved_settings;
+                        }
+                    });
+                    rebuild_menu_bar();
+                }
+                Err(e) => {
+                    APP.with_borrow_mut(|slot| {
+                        if let Some(app) = slot.as_mut() {
+                            app.settings_save_in_flight = false;
+                        }
+                    });
+                    show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                }
+            },
+        }
+    }
+}
+
+/// Applies a session loaded asynchronously off the startup thread when the user has not yet
+/// interacted with the window.
+fn apply_restored_session_late(sess: SessionState) {
+    close_all_inline_renames();
+    cancel_internal_drag();
+    switch_layout(sess.layout);
+
+    let (syncs, main_hwnd, window_bounds, show_window, dropped_placeholders) =
+        APP.with_borrow_mut(|slot| {
+            let Some(app) = slot.as_mut() else {
+                return (Vec::new(), None, None, false, Vec::new());
+            };
+            app.layout.split_x = sess.split_x.clamp(0.15, 0.85);
+            app.layout.split_y = sess.split_y.clamp(0.15, 0.85);
+
+            let default_dir = WidePath::default_start_dir();
+            app.saved_paths.clear();
+            for sp in &sess.panes {
+                if let Some(t) = sp.tabs.get(sp.active_tab).or_else(|| sp.tabs.first()) {
+                    app.saved_paths.push(t.path.clone());
+                }
+            }
+            while app.saved_paths.len() < 4 {
+                app.saved_paths.push(default_dir.clone());
+            }
+
+            let visible = app.visible_panes.min(app.panes.len());
+            // Discard any unused default placeholder panes beyond the restored visible layout so
+            // their child HWNDs are released and `snapshot_session` never persists phantom panes.
+            let dropped_placeholders = if app.panes.len() > visible {
+                app.panes.split_off(visible)
+            } else {
+                Vec::new()
+            };
+            app.deferred_session_panes = vec![None; 4];
+            let mut syncs = Vec::new();
+            for (pane_idx, sp) in sess.panes.into_iter().take(4).enumerate() {
+                if pane_idx >= visible {
+                    app.deferred_session_panes[pane_idx] = Some(sp);
+                    continue;
+                }
+                if sp.tabs.is_empty() {
+                    continue;
+                }
+                let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+                for st in sp.tabs {
+                    let mut tab = app.next_tab(st.path);
+                    tab.view = View::with_spec(st.sort);
+                    tabs_vec.push(tab);
+                }
+                let Some(pane_tabs) = PaneTabs::from_tabs(tabs_vec, sp.active_tab) else {
+                    continue;
+                };
+                let active_path = pane_tabs.active_tab().path.clone();
+                let pane_id = app.panes[pane_idx].id;
+                app.panes[pane_idx].cancel_load();
+                app.panes[pane_idx].watch = None;
+                app.panes[pane_idx].deferred_network = false;
+                app.io_pool.cancel_pane(pane_id);
+                app.panes[pane_idx].tabs = pane_tabs;
+                app.panes[pane_idx].column_widths = sp.columns.clamped();
+                if active_path.is_network() {
+                    // §2.5: never touch the network automatically on restore; load lazily on demand.
+                    app.panes[pane_idx].deferred_network = true;
+                    app.panes[pane_idx].loading = false;
+                    let sync = PaneUiSync {
+                        scroll: Some(app.panes[pane_idx].scroll_sync(&app.theme)),
+                        address_rect: None,
+                        address_text: app.panes[pane_idx].address_text_sync(),
+                        invalidate: Some(app.panes[pane_idx].hwnd()),
+                    };
+                    syncs.push(sync);
+                } else if let Some(s) = app.start_pane_navigate(pane_idx, active_path, false) {
+                    syncs.push(s);
+                }
+            }
+            let next_active = sess.active_pane.min(visible.saturating_sub(1));
+            app.active_pane = next_active;
+            for (i, p) in app.panes.iter_mut().enumerate() {
+                p.active = i == next_active;
+            }
+            app.evict_hidden_tabs();
+            (
+                syncs,
+                Some(app.main_hwnd),
+                sess.window,
+                app.show_window,
+                dropped_placeholders,
+            )
+        });
+    // Drop discarded placeholder panes outside `APP` borrow (DestroyWindow is re-entrant).
+    drop(dropped_placeholders);
+
+    if let (Some(h), Some(wb)) = (main_hwnd, window_bounds) {
+        let (l, t, w, h_px) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+        set_window_bounds(
+            h,
+            RECT {
+                left: l,
+                top: t,
+                right: l + w,
+                bottom: t + h_px,
+            },
+        );
+        if wb.maximized && show_window {
+            qx_win::user::show_window_maximized(h);
+        }
+    }
+    reposition_panes();
+    for s in syncs {
+        s.apply();
+    }
+    if let Some(h) = main_hwnd {
+        invalidate_rect(h, None);
+    }
+}
+
 fn save_current_folder_set(name: &str) -> bool {
-    let write_plan = APP.with_borrow_mut(|slot| {
+    let plan = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        if app.config_pending {
+            return Some(Err(
+                "Settings are still loading; try again once settings.toml finishes loading."
+                    .to_string(),
+            ));
+        }
+        if app.settings_save_in_flight {
+            return Some(Err(
+                "A settings save is already in progress; try again shortly.".to_string(),
+            ));
+        }
         if app.settings_write_protected {
             return Some(Err(
                 "settings.toml has errors and is write-protected; fix or remove it before saving folder sets."
@@ -3265,25 +3607,31 @@ fn save_current_folder_set(name: &str) -> bool {
             split_y: app.layout.split_y,
             panes,
         };
-        if !app.settings.upsert_folder_set(set) {
-            return Some(Err("Could not save folder set (invalid name or limit reached).".to_string()));
+        // Transactional: mutate ONLY a candidate copy; publish to live settings + menu ONLY after
+        // off-UI-thread atomic save succeeds.
+        let mut candidate = app.settings.clone();
+        if !candidate.upsert_folder_set(set) {
+            return Some(Err(
+                "Could not save folder set (invalid name or limit reached).".to_string(),
+            ));
         }
-        let save_target = app.config_paths.as_ref().map(|p| p.settings_path.clone());
-        let snapshot = app.settings.clone();
-        Some(Ok((save_target, snapshot)))
-    });
-    match write_plan {
-        Some(Ok((Some(path), settings))) => {
-            if let Err(e) = settings.save(&path) {
-                log::warn!("failed to save settings.toml: {e}");
-                show_warning_banner(&format!("Could not save settings.toml: {e}"));
-                return false;
+        if let Some(ref paths) = app.config_paths {
+            let save_path = paths.settings_path.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                app.settings_save_in_flight = true;
+                worker.submit_save_settings(save_path, candidate);
+                return Some(Ok(false));
             }
-            rebuild_menu_bar();
-            true
+            return Some(Err("Settings worker unavailable.".to_string()));
         }
-        Some(Ok((None, _))) => {
-            rebuild_menu_bar();
+        app.settings = candidate;
+        Some(Ok(true))
+    });
+    match plan {
+        Some(Ok(published_immediately)) => {
+            if published_immediately {
+                rebuild_menu_bar();
+            }
             true
         }
         Some(Err(msg)) => {
@@ -3349,8 +3697,19 @@ fn load_folder_set_by_index(idx: usize) -> bool {
 }
 
 fn delete_folder_set_by_index(idx: usize) -> bool {
-    let write_plan = APP.with_borrow_mut(|slot| {
+    let plan = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        if app.config_pending {
+            return Some(Err(
+                "Settings are still loading; try again once settings.toml finishes loading."
+                    .to_string(),
+            ));
+        }
+        if app.settings_save_in_flight {
+            return Some(Err(
+                "A settings save is already in progress; try again shortly.".to_string(),
+            ));
+        }
         if app.settings_write_protected {
             return Some(Err(
                 "settings.toml has errors and is write-protected; fix or remove it before editing folder sets."
@@ -3360,23 +3719,26 @@ fn delete_folder_set_by_index(idx: usize) -> bool {
         if idx >= app.settings.folder_sets.len() {
             return None;
         }
-        app.settings.folder_sets.remove(idx);
-        let save_target = app.config_paths.as_ref().map(|p| p.settings_path.clone());
-        let snapshot = app.settings.clone();
-        Some(Ok((save_target, snapshot)))
-    });
-    match write_plan {
-        Some(Ok((Some(path), settings))) => {
-            if let Err(e) = settings.save(&path) {
-                log::warn!("failed to save settings.toml: {e}");
-                show_warning_banner(&format!("Could not save settings.toml: {e}"));
-                return false;
+        // Transactional: remove from a candidate copy ONLY; publish after save succeeds.
+        let mut candidate = app.settings.clone();
+        candidate.folder_sets.remove(idx);
+        if let Some(ref paths) = app.config_paths {
+            let save_path = paths.settings_path.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                app.settings_save_in_flight = true;
+                worker.submit_save_settings(save_path, candidate);
+                return Some(Ok(false));
             }
-            rebuild_menu_bar();
-            true
+            return Some(Err("Settings worker unavailable.".to_string()));
         }
-        Some(Ok((None, _))) => {
-            rebuild_menu_bar();
+        app.settings = candidate;
+        Some(Ok(true))
+    });
+    match plan {
+        Some(Ok(published_immediately)) => {
+            if published_immediately {
+                rebuild_menu_bar();
+            }
             true
         }
         Some(Err(msg)) => {
@@ -3388,7 +3750,11 @@ fn delete_folder_set_by_index(idx: usize) -> bool {
 }
 
 fn dispatch_command(cmd: usize) {
-    let active = APP.with_borrow(|slot| slot.as_ref().map(|a| a.active_pane));
+    let active = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.user_interacted = true;
+        Some(app.active_pane)
+    });
     let Some(active_idx) = active else {
         return;
     };
@@ -3849,6 +4215,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             drain_file_op_events();
             LRESULT(0)
         }
+        WM_APP_CONFIG => {
+            drain_config_events();
+            LRESULT(0)
+        }
         WM_APP_CAPTURE_REFUSED => {
             show_warning_banner(
                 "Too many operations are waiting for file identity checks. Try again shortly.",
@@ -3946,27 +4316,36 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_DESTROY => {
             // Snapshot session BEFORE tearing down panes while child state and window placement
-            // are still intact, then write atomically AFTER taking/dropping `App`.
-            let (session_save, taken) = APP.with_borrow_mut(|slot| {
+            // are still intact, then run validated session save off the UI thread with bounded
+            // shutdown wait (`ConfigWorker::shutdown_and_save`).
+            let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
                 let save = slot.as_ref().and_then(|app| {
-                    if app.save_session_on_exit && !app.session_write_protected {
+                    if app.save_session_on_exit
+                        && !app.config_pending
+                        && !app.session_write_protected
+                    {
                         let path = app.config_paths.as_ref()?.session_path.clone();
                         Some((path, snapshot_session(app, hwnd)))
                     } else {
+                        if app.save_session_on_exit && app.config_pending {
+                            log::warn!(
+                                "skipping session.toml save because startup config load did not finish before shutdown"
+                            );
+                        }
                         None
                     }
                 });
+                let worker = slot.as_mut().and_then(|app| app.config_worker.take());
                 if let Some(app) = slot.as_ref() {
                     app.alive.store(false, Ordering::Release);
                 }
-                (save, slot.take())
+                (save, worker, slot.take())
             });
             drop(taken);
-            if let Some((session_path, session)) = session_save
-                && let Err(e) = session.save(&session_path)
-            {
-                log::warn!("failed to save session.toml: {e}");
+            if let Some(ref mut worker) = config_worker {
+                let _ = worker.shutdown_and_save(session_save);
             }
+            drop(config_worker);
             post_quit_message(0);
             LRESULT(0)
         }
@@ -4001,7 +4380,9 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 {
                     pane.paint(&app.theme, &mut app.icons);
                     let events = pane.take_uia_events();
-                    if let Some(probe) = app.perf.as_mut() {
+                    if let Some(probe) = app.perf.as_mut()
+                        && (!app.config_pending || app.cli_override)
+                    {
                         let visible = app.visible_panes.min(app.panes.len());
                         let all_done = app.panes[..visible].iter().all(|p| !p.loading);
                         let p0 = &app.panes[0];
@@ -4159,6 +4540,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let shift = is_key_down(VK_SHIFT.0);
             let click = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
+                app.user_interacted = true;
                 let main_hwnd = app.main_hwnd;
                 let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
                 let pane = &mut app.panes[pane_idx];
@@ -4466,8 +4848,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             APP.with_borrow_mut(|slot| {
-                if let Some(probe) = slot.as_mut().and_then(|a| a.perf.as_mut()) {
-                    probe.key_handled();
+                if let Some(app) = slot.as_mut() {
+                    app.user_interacted = true;
+                    if let Some(probe) = app.perf.as_mut() {
+                        probe.key_handled();
+                    }
                 }
             });
             let vk = wp.0 as u16;
@@ -4906,8 +5291,25 @@ fn submit_soak_delete(dst_dir: WidePath, seed_name: Vec<u16>) -> Option<u64> {
 }
 
 #[cfg(feature = "soak")]
+fn fail_soak_run(main_hwnd: HWND, reason: &str) {
+    log::error!("soak failed: {reason}");
+    SOAK_FAILED.store(true, Ordering::Release);
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut()
+            && let Some(soak) = app.soak.as_mut()
+        {
+            soak.failed = true;
+            soak.ack_timer = None;
+            soak.phase = crate::soak::SoakPhase::Done;
+            soak.write_mark(&format!("error={reason}"));
+        }
+    });
+    post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+#[cfg(feature = "soak")]
 fn step_soak() {
-    use crate::soak::{SOAK_ACK_TIMER_ID, SoakPhase};
+    use crate::soak::{EXPECTED_F10K_ROWS, SOAK_ACK_TIMER_ID, SoakPhase};
     use qx_win::user::TimerGuard;
 
     enum SoakAction {
@@ -4927,15 +5329,21 @@ fn step_soak() {
         Layout1AndBack,
         CloseTabAndOpenRename,
         CloseRenameAndCopy {
+            main_hwnd: HWND,
             src: WidePath,
             dst: WidePath,
             seed: Vec<u16>,
         },
         DeleteCopied {
+            main_hwnd: HWND,
             dst: WidePath,
             seed: Vec<u16>,
         },
         StartWindowsMenu(WidePath),
+        Fail {
+            main_hwnd: HWND,
+            reason: String,
+        },
         Exit(HWND),
     }
 
@@ -4949,13 +5357,22 @@ fn step_soak() {
 
         match soak.phase {
             SoakPhase::WaitInit => {
-                if app
-                    .panes
-                    .first()
-                    .is_some_and(|p| !p.loading && p.active_tab().listing_loaded)
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
                 {
-                    soak.phase = SoakPhase::OpenTabAndNav10k;
-                    return SoakAction::Repost;
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "initial soak directory load failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        soak.phase = SoakPhase::OpenTabAndNav10k;
+                        return SoakAction::Repost;
+                    }
                 }
                 SoakAction::None
             }
@@ -4967,11 +5384,30 @@ fn step_soak() {
             SoakPhase::Wait10kLoad => {
                 if let Some(p0) = app.panes.first()
                     && !p0.loading
-                    && p0.active_tab().listing_loaded
                 {
-                    let h = p0.hwnd();
-                    soak.phase = SoakPhase::SortColumns;
-                    return SoakAction::PaintAndRepost(h);
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "f10k listing failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        let rows = p0.view().len();
+                        if rows < EXPECTED_F10K_ROWS {
+                            return SoakAction::Fail {
+                                main_hwnd: app.main_hwnd,
+                                reason: format!(
+                                    "f10k listing returned {rows} rows, expected >= {EXPECTED_F10K_ROWS}"
+                                ),
+                            };
+                        }
+                        let h = p0.hwnd();
+                        soak.phase = SoakPhase::SortColumns;
+                        return SoakAction::PaintAndRepost(h);
+                    }
                 }
                 SoakAction::None
             }
@@ -4996,13 +5432,22 @@ fn step_soak() {
                 SoakAction::Layout1AndBack
             }
             SoakPhase::WaitBackLoad => {
-                if app
-                    .panes
-                    .first()
-                    .is_some_and(|p| !p.loading && p.active_tab().listing_loaded)
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
                 {
-                    soak.phase = SoakPhase::CloseTabAndOpenRename;
-                    return SoakAction::Repost;
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "back navigation failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        soak.phase = SoakPhase::CloseTabAndOpenRename;
+                        return SoakAction::Repost;
+                    }
                 }
                 SoakAction::None
             }
@@ -5014,11 +5459,26 @@ fn step_soak() {
                 let src = soak.cfg.src_dir.clone();
                 let dst = soak.cfg.dst_dir.clone();
                 let seed = soak.cfg.seed_name.clone();
-                SoakAction::CloseRenameAndCopy { src, dst, seed }
+                SoakAction::CloseRenameAndCopy {
+                    main_hwnd: app.main_hwnd,
+                    src,
+                    dst,
+                    seed,
+                }
             }
             SoakPhase::WaitCopy { target_completions } => {
                 if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
                 {
+                    if !app.last_file_op_ok {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "soak copy failed at iter {}: {}",
+                                soak.completed_iters + 1,
+                                app.last_file_op_summary
+                            ),
+                        };
+                    }
                     soak.phase = SoakPhase::DeleteCopied;
                     return SoakAction::Repost;
                 }
@@ -5027,16 +5487,31 @@ fn step_soak() {
             SoakPhase::DeleteCopied => {
                 let dst = soak.cfg.dst_dir.clone();
                 let seed = soak.cfg.seed_name.clone();
-                SoakAction::DeleteCopied { dst, seed }
+                SoakAction::DeleteCopied {
+                    main_hwnd: app.main_hwnd,
+                    dst,
+                    seed,
+                }
             }
             SoakPhase::WaitDelete { target_completions } => {
                 if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
                 {
+                    if !app.last_file_op_ok {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "soak delete failed at iter {}: {}",
+                                soak.completed_iters + 1,
+                                app.last_file_op_summary
+                            ),
+                        };
+                    }
                     if soak.cfg.windows_menu {
                         let file_path = soak.cfg.src_dir.join_child(&soak.cfg.seed_name);
                         soak.phase = SoakPhase::WaitWindowsMenu;
                         return SoakAction::StartWindowsMenu(file_path);
                     }
+                    // Count an iteration ONLY after f10k listing, copy, AND delete all succeeded.
                     soak.completed_iters += 1;
                     if soak.should_sample() {
                         let iter = soak.completed_iters;
@@ -5138,12 +5613,11 @@ fn step_soak() {
         } => {
             // Paint Pane 0 synchronously at full 1-pane size BEFORE writing `sample=` so the
             // back buffer is always in the exact same state at every checkpoint (no low-priority
-            // WM_PAINT race).
+            // WM_PAINT race). Never call soak-only heap compaction before taking the §4.6 sample.
             if !pane0.is_invalid() {
                 invalidate_rect(pane0, None);
                 qx_win::user::update_window(pane0);
             }
-            qx_win::metrics::compact_process_heap();
             APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_mut()
                     && let Some(soak) = app.soak.as_mut()
@@ -5206,7 +5680,12 @@ fn step_soak() {
             dispatch_command(CMD_FILE_RENAME);
             wake_soak_if_active();
         }
-        SoakAction::CloseRenameAndCopy { src, dst, seed } => {
+        SoakAction::CloseRenameAndCopy {
+            main_hwnd,
+            src,
+            dst,
+            seed,
+        } => {
             close_all_inline_renames();
             if let Some(target) = submit_soak_copy(src, seed, dst) {
                 APP.with_borrow_mut(|slot| {
@@ -5218,9 +5697,15 @@ fn step_soak() {
                         };
                     }
                 });
+            } else {
+                fail_soak_run(main_hwnd, "failed to submit soak copy operation");
             }
         }
-        SoakAction::DeleteCopied { dst, seed } => {
+        SoakAction::DeleteCopied {
+            main_hwnd,
+            dst,
+            seed,
+        } => {
             if let Some(target) = submit_soak_delete(dst, seed) {
                 APP.with_borrow_mut(|slot| {
                     if let Some(app) = slot.as_mut()
@@ -5231,6 +5716,8 @@ fn step_soak() {
                         };
                     }
                 });
+            } else {
+                fail_soak_run(main_hwnd, "failed to submit soak delete operation");
             }
         }
         SoakAction::StartWindowsMenu(file_path) => {
@@ -5243,6 +5730,9 @@ fn step_soak() {
                     soak.windows_menu_done = Some(app.icons.exercise_context_menu(plain));
                 }
             });
+        }
+        SoakAction::Fail { main_hwnd, reason } => {
+            fail_soak_run(main_hwnd, &reason);
         }
         SoakAction::Exit(main_hwnd) => {
             post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -7815,7 +8305,7 @@ mod tests {
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref()
-                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
                 })
             }));
 
@@ -7859,8 +8349,11 @@ mod tests {
 
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
-                    s.as_ref()
-                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
                 })
             }));
 
@@ -7974,11 +8467,15 @@ mod tests {
             "restoring missing + unreachable session blocked startup: {startup_elapsed:?}"
         );
 
-        // Wait for pane 0's missing local path to report unavailable asynchronously off UI thread.
+        // Wait for off-thread config load + pane 0's missing local path to report unavailable.
         assert!(wait_until(Duration::from_secs(5), || {
             APP.with_borrow(|s| {
                 s.as_ref().is_some_and(|a| {
-                    !a.panes[0].loading && a.panes[0].active_tab().error_text.is_some()
+                    !a.config_pending
+                        && a.layout.mode == LayoutMode::TwoSideBySide
+                        && a.panes.len() >= 2
+                        && !a.panes[0].loading
+                        && a.panes[0].active_tab().error_text.is_some()
                 })
             })
         }));
@@ -8059,8 +8556,9 @@ mod tests {
 
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
-                    s.as_ref()
-                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.panes[0].loading && a.panes[0].view().len() == 1
+                    })
                 })
             }));
             shutdown_main_window(main_win);
@@ -8086,8 +8584,12 @@ mod tests {
 
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
-                    s.as_ref()
-                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.panes[0].path().extended_utf16() == bad_wp.extended_utf16()
+                            && !a.panes[0].loading
+                            && a.panes[0].view().len() == 1
+                    })
                 })
             }));
 
@@ -8151,7 +8653,7 @@ mod tests {
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref()
-                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
                 })
             }));
 
@@ -8164,6 +8666,13 @@ mod tests {
             }));
 
             assert!(save_current_folder_set("Work & Docs"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.settings_save_in_flight && a.settings.folder_sets.len() == 1
+                    })
+                })
+            }));
             assert!(paths.settings_path.is_file());
 
             // Change to 1 pane on dir_c, then load the saved folder set back.
@@ -8194,10 +8703,515 @@ mod tests {
 
             // Delete the folder set and confirm persistence.
             assert!(delete_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.settings_save_in_flight && a.settings.folder_sets.is_empty()
+                    })
+                })
+            }));
             let reloaded = Settings::load(&paths.settings_path);
             assert!(reloaded.value.folder_sets.is_empty());
 
             shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn session_newer_version_preserved_under_cli_override_and_disabled_restore() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_cli = TempDir::create("qx-newer-cli-dir", 1);
+        let path_cli = WidePath::from_os_str(dir_cli.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Mode A: explicit CLI path + layout (`cli_override = true`) with a newer-version session.
+        {
+            let cfg_dir = TempDir::create("qx-newer-cli-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let newer_bytes = "version = 99\nfuture_key = \"cli-override-preserve\"\n";
+            std::fs::write(&paths.session_path, newer_bytes).unwrap();
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_cli.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            shutdown_main_window(main_win);
+
+            let aside = cfg_dir.0.join("session.toml.v99.bak");
+            assert!(
+                aside.is_file(),
+                "newer-version session.toml must be moved aside before shutdown writes"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&aside).unwrap(),
+                newer_bytes,
+                "original bytes of newer-version session must survive under CLI override"
+            );
+        }
+
+        // Mode B: `restore_session = false` in settings.toml with a newer-version session on disk.
+        {
+            let cfg_dir = TempDir::create("qx-newer-norestore-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let settings = Settings {
+                restore_session: false,
+                ..Settings::default()
+            };
+            settings.save(&paths.settings_path).unwrap();
+            let newer_bytes = "version = 99\nfuture_key = \"disabled-restore-preserve\"\n";
+            std::fs::write(&paths.session_path, newer_bytes).unwrap();
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && !a.settings.restore_session
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+            shutdown_main_window(main_win);
+
+            let aside = cfg_dir.0.join("session.toml.v99.bak");
+            assert!(
+                aside.is_file(),
+                "newer-version session.toml must be moved aside when restore_session = false"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&aside).unwrap(),
+                newer_bytes,
+                "original bytes of newer-version session must survive when restore_session = false"
+            );
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn failed_folder_set_save_leaves_live_settings_and_menu_consistent() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-tx-fset-cfg", 0);
+        let dir_a = TempDir::create("qx-tx-fset-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let mut initial = Settings::default();
+        for name in ["Alpha", "Beta"] {
+            assert!(initial.upsert_folder_set(FolderSet {
+                name: name.into(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_a.clone()],
+                    active_tab: 0,
+                }],
+            }));
+        }
+        initial.save(&paths.settings_path).unwrap();
+        let initial_bytes = std::fs::read(&paths.settings_path).unwrap();
+
+        let fail_writes = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_writes);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: None,
+            write_hook: Some(Arc::new(move |_| {
+                if fail_flag.load(Ordering::Acquire) {
+                    Err(qx_core::Error::Config(
+                        "simulated settings save failure".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })),
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            // Verify initial live settings and menu items match.
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Alpha")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Beta")
+            );
+
+            // 1. Failed upsert must NOT mutate live settings or menu.
+            assert!(save_current_folder_set("Gamma"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Alpha", "Beta"]);
+                assert!(app.file_op_banner.is_visible());
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 2) as u32
+                ),
+                None
+            );
+
+            // 2. Failed delete must NOT remove from live settings or shift menu indices.
+            assert!(delete_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Alpha", "Beta"]);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Alpha")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Beta")
+            );
+            assert_eq!(std::fs::read(&paths.settings_path).unwrap(), initial_bytes);
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn startup_with_nul_folder_set_name_succeeds_and_loads_valid_siblings() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-nul-menu-cfg", 0);
+        let dir_a = TempDir::create("qx-nul-menu-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let raw = format!(
+            "version = 1\n\n\
+             [[folder_sets]]\n\
+             name = \"Bad\\u0000Menu\"\n\
+             layout = \"single\"\n\
+             panes = [{{ active_tab = 0, tabs = [\"{}\"] }}]\n\n\
+             [[folder_sets]]\n\
+             name = \"Valid Set\"\n\
+             layout = \"single\"\n\
+             panes = [{{ active_tab = 0, tabs = [\"{}\"] }}]\n",
+            dir_a.0.to_string_lossy().replace('\\', "\\\\"),
+            dir_a.0.to_string_lossy().replace('\\', "\\\\"),
+        );
+        std::fs::write(&paths.settings_path, &raw).unwrap();
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_write_protected);
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Valid Set"]);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Valid Set")
+            );
+            assert_eq!(std::fs::read_to_string(&paths.settings_path).unwrap(), raw);
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn stalled_config_io_does_not_block_startup_applies_when_ready_and_exits_bounded() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-stall-cfg-a", 1);
+        let dir_b = TempDir::create("qx-stall-cfg-b", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Part A: stalled startup config read returns immediately on defaults, then applies real
+        // settings + restored session once the read completes.
+        {
+            let cfg_dir = TempDir::create("qx-stall-cfg-apply", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let mut settings = Settings {
+                lang: qx_core::Lang::Ko,
+                restore_session: true,
+                ..Settings::default()
+            };
+            assert!(settings.upsert_folder_set(FolderSet {
+                name: "Remote Set".into(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_a.clone()],
+                    active_tab: 0,
+                }],
+            }));
+            settings.save(&paths.settings_path).unwrap();
+
+            let session = SessionState {
+                layout: LayoutMode::TwoSideBySide,
+                split_x: 0.42,
+                split_y: 0.5,
+                active_pane: 0,
+                window: None,
+                panes: vec![
+                    SessionPane {
+                        tabs: vec![SessionTab {
+                            path: path_a.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        }],
+                        active_tab: 0,
+                        columns: ColumnWidths::default(),
+                    },
+                    SessionPane {
+                        tabs: vec![SessionTab {
+                            path: path_b.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        }],
+                        active_tab: 0,
+                        columns: ColumnWidths::default(),
+                    },
+                ],
+            };
+            session.save(&paths.session_path).unwrap();
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                write_hook: None,
+            };
+
+            let t0 = Instant::now();
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let startup_elapsed = t0.elapsed();
+            assert!(
+                startup_elapsed < Duration::from_secs(1),
+                "stalled config read blocked startup for {startup_elapsed:?}"
+            );
+            let main_hwnd = main_win.hwnd();
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.config_pending);
+                assert_eq!(app.settings.lang, qx_core::Lang::En);
+                assert!(app.settings.folder_sets.is_empty());
+            });
+
+            // Unblock the config read and verify settings, menu, and session apply asynchronously.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes.len() >= 2
+                            && a.panes[..2].iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.settings.lang, qx_core::Lang::Ko);
+                assert_eq!(app.settings.folder_sets.len(), 1);
+                assert_eq!(app.settings.folder_sets[0].name, "Remote Set");
+                assert_eq!(app.panes[0].path(), &path_a);
+                assert_eq!(app.panes[1].path(), &path_b);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Remote Set")
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        // Part B: config I/O stays stalled through shutdown -> bounded exit, skips session write.
+        {
+            let cfg_dir = TempDir::create("qx-stall-cfg-exit", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                write_hook: None,
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    config_shutdown_timeout: Duration::from_millis(120),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            let t_close = Instant::now();
+            shutdown_main_window(main_win);
+            let close_elapsed = t_close.elapsed();
+            assert!(
+                close_elapsed < Duration::from_secs(1),
+                "shutdown hung on stalled config I/O: {close_elapsed:?}"
+            );
+            assert!(
+                !paths.session_path.exists(),
+                "session.toml write must be skipped when config I/O is stalled during shutdown"
+            );
+
+            // Release the stalled hook so the detached worker exits and counters return to baseline.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         qx_win::uia::disconnect_all();

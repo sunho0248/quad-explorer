@@ -813,6 +813,17 @@ pub fn set_window_bounds(hwnd: HWND, rc: RECT) {
     };
 }
 
+/// Shows `hwnd` maximized.
+pub fn show_window_maximized(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid window handle.
+    unsafe {
+        let _ = ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+        );
+    }
+}
+
 /// Checks a radio item inside the menu bar attached to `hwnd` (searches submenus by command ID).
 pub fn check_window_menu_radio(hwnd: HWND, first_id: u32, last_id: u32, check_id: u32) {
     // SAFETY: `GetMenu` returns a non-owning reference to the window's menu bar.
@@ -821,6 +832,27 @@ pub fn check_window_menu_radio(hwnd: HWND, first_id: u32, last_id: u32, check_id
         if !hmenu.is_invalid() {
             let _ = CheckMenuRadioItem(hmenu, first_id, last_id, check_id, MF_BYCOMMAND.0);
         }
+    }
+}
+
+/// Reads the display text of a menu command ID attached to `hwnd` (test helper).
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn menu_item_text_by_command(hwnd: HWND, cmd_id: u32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetMenuStringW;
+    // SAFETY: `GetMenu` returns a non-owning menu bar handle; `GetMenuStringW` writes into our
+    // bounded UTF-16 buffer and returns the length in code units (or 0 if not found).
+    unsafe {
+        let hmenu = GetMenu(hwnd);
+        if hmenu.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetMenuStringW(hmenu, cmd_id, Some(&mut buf), MF_BYCOMMAND);
+        if len <= 0 {
+            return None;
+        }
+        let n = (len as usize).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
     }
 }
 

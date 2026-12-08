@@ -30,10 +30,12 @@ mod theme;
 use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "soak")]
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use qx_core::{ConfigPaths, LayoutMode, LoadOutcome, Settings, WidePath};
+use qx_core::{LayoutMode, WidePath};
 
 /// Writes a crash report exclusively (`create_new(true)`) with a unique name so concurrent or
 /// same-second crashes never overwrite earlier reports.
@@ -66,19 +68,17 @@ fn write_unique_crash_report(log_dir: &Path, report: &[u8]) {
     }
 }
 
-fn install_panic_hook(log_dir: PathBuf) {
+fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let bt = Backtrace::force_capture();
         let report = format!("quad-explorer panic: {info}\n\nBacktrace:\n{bt}\n");
         log::error!("{report}");
+        let log_dir = qx_core::logging::current_log_dir();
         write_unique_crash_report(&log_dir, report.as_bytes());
     }));
 }
 
-fn parse_args(
-    config_paths: ConfigPaths,
-    settings_outcome: LoadOutcome<Settings>,
-) -> app::StartupConfig {
+fn parse_args() -> app::StartupConfig {
     let mut layout_override: Option<LayoutMode> = None;
     let mut paths: Vec<WidePath> = Vec::new();
     #[cfg(feature = "test-hooks")]
@@ -247,8 +247,9 @@ fn parse_args(
         layout,
         paths,
         cli_override,
-        config_paths: Some(config_paths),
-        settings: Some(settings_outcome),
+        resolve_default_config: true,
+        config_paths: None,
+        config_shutdown_timeout: qx_core::DEFAULT_CONFIG_SHUTDOWN_TIMEOUT,
         slow_net_ms: list_pane::DEFAULT_SLOW_NET_MS,
         #[cfg(feature = "soak")]
         soak: soak_cfg,
@@ -268,23 +269,25 @@ fn parse_args(
                 qx_core::io_pool::IoTestHooks::default()
             }
         },
+        #[cfg(any(test, feature = "test-hooks"))]
+        config_hooks: qx_core::config_worker::ConfigTestHooks::default(),
     }
 }
 
 fn main() {
-    let config_paths = ConfigPaths::resolve();
-    let settings_outcome = Settings::load(&config_paths.settings_path);
-    let _log_path =
-        qx_core::logging::init_with_dir(&config_paths.log_dir, settings_outcome.value.log_level);
-    for w in &settings_outcome.warnings {
-        log::warn!("{w}");
-    }
-    install_panic_hook(config_paths.log_dir.clone());
+    // Zero filesystem I/O on startup thread: logger starts in memory and ConfigWorker
+    // resolves portable/per-user paths + loads settings.toml / session.toml off-thread.
+    let _log_path = qx_core::logging::init_default();
+    install_panic_hook();
     qx_win::user::set_process_dpi_aware_v2();
 
-    let config = parse_args(config_paths, settings_outcome);
+    let config = parse_args();
     if let Err(e) = app::run(config) {
         log::error!("fatal startup error: {e}");
+        std::process::exit(1);
+    }
+    #[cfg(feature = "soak")]
+    if app::soak_failed() {
         std::process::exit(1);
     }
 }

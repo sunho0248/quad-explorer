@@ -210,32 +210,6 @@ pub fn current_process_private_bytes() -> Result<usize, WinError> {
     Ok(mem.PrivateUsage)
 }
 
-/// Asks the Windows heap manager to decommit already-freed pages across process heaps
-/// (`HeapOptimizeResources`). Never frees live or leaked allocations; used only at soak sample
-/// checkpoints so lazy OS heap segment retention does not mask or distort real memory trends.
-pub fn compact_process_heap() {
-    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
-    #[repr(C)]
-    struct HeapOptimizeResourcesInformation {
-        version: u32,
-        flags: u32,
-    }
-    let info = HeapOptimizeResourcesInformation {
-        version: 1, // HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION
-        flags: 0,
-    };
-    // SAFETY: Passing `None` as the heap handle with `HeapOptimizeResources` optimizes all heaps
-    // in the current process; `info` matches `HEAP_OPTIMIZE_RESOURCES_INFORMATION` from `winnt.h`.
-    unsafe {
-        let _ = HeapSetInformation(
-            None,
-            HeapOptimizeResources,
-            Some((&info as *const HeapOptimizeResourcesInformation).cast()),
-            size_of::<HeapOptimizeResourcesInformation>(),
-        );
-    }
-}
-
 /// Whole-machine CPU busy percentage over `sample_ms` milliseconds across all cores.
 pub fn system_busy_percent(sample_ms: u64) -> f64 {
     let read = || {
