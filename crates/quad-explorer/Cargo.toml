@@ -8,6 +8,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-hooks = ["qx-core/test-hooks", "qx-win/test-helpers"]
+
 [dependencies]
 log.workspace = true
 qx-core = { path = "../qx-core" }
@@ -19,3 +22,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+qx-core = { path = "../qx-core", features = ["test-hooks"] }
+qx-win = { path = "../qx-win", features = ["test-helpers"] }

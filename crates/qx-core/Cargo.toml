@@ -8,6 +8,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-hooks = ["qx-win/test-helpers"]
+
 [dependencies]
 log.workspace = true
 qx-win = { path = "../qx-win" }

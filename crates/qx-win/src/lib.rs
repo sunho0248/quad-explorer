@@ -3,14 +3,21 @@
 //! This is the only crate in the workspace allowed to own raw Win32 handles or invoke raw
 //! release APIs (`CloseHandle`, `DeleteObject`, `DeleteDC`, `ReleaseDC`, `DestroyWindow`, etc.).
 
+/// True when the `test-helpers` feature is enabled. Checked by the `quad-explorer` release
+/// binary so non-test release builds can never link test helpers while `cargo test --release`
+/// still compiles dev-dependencies cleanly.
+pub const TEST_HELPERS_ENABLED: bool = cfg!(feature = "test-helpers");
+
 pub mod com;
 pub mod counters;
 pub mod fs;
 pub mod gdi;
 pub mod handle;
 pub mod metrics;
+pub mod text;
 pub mod thread;
 pub mod user;
+pub mod watch;
 pub mod wide;
 
 use std::fmt;
@@ -289,6 +296,188 @@ mod tests {
         // Valid NUL-terminated UTF-16 succeeds.
         let ok = WideCStr::from_slice_with_nul(&[b'O' as u16, b'K' as u16, 0]).unwrap();
         assert_eq!(ok.as_slice_without_nul(), &[b'O' as u16, b'K' as u16]);
+    }
+
+    #[test]
+    fn text_nfc_normalization_matches_nfd_korean_and_case_insensitive_ascii() {
+        // NFC "한글파일.txt" vs NFD decomposed Hangul (as returned by macOS NAS shares).
+        let nfd_name: Vec<u16> = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}파일.txt"
+            .encode_utf16()
+            .collect();
+        let nfc_query = text::normalize_nfc(&"한글".encode_utf16().collect::<Vec<_>>());
+        assert!(text::starts_with_ignore_case_nfc(&nfd_name, &nfc_query));
+
+        let ascii_name: Vec<u16> = "Report_2026.xlsx".encode_utf16().collect();
+        let ascii_q: Vec<u16> = "rep".encode_utf16().collect();
+        assert!(text::starts_with_ignore_case_nfc(&ascii_name, &ascii_q));
+        assert!(!text::starts_with_ignore_case_nfc(&ascii_name, &nfc_query));
+
+        let a: Vec<u16> = "FileA.TXT".encode_utf16().collect();
+        let b: Vec<u16> = "filea.txt".encode_utf16().collect();
+        assert!(text::equals_ignore_case(&a, &b));
+    }
+
+    #[test]
+    fn watch_port_enforces_pinning_on_close_and_drop_returns_counters_to_baseline() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let _guard = COUNTER_LOCK.lock().unwrap();
+        let before = LiveCounters::snapshot();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("qx-watch-port-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ext = WideCString::new(&format!("\\\\?\\{}", dir.display())).unwrap();
+
+        {
+            let mut port = watch::WatchPort::new().unwrap();
+            let dir_h = fs::open_directory_for_watch(&ext).unwrap();
+            port.add_watch(1, dir_h).unwrap();
+
+            #[cfg(debug_assertions)]
+            {
+                let mid = LiveCounters::snapshot();
+                assert_eq!(mid.watch_slots, before.watch_slots + 1);
+                assert_eq!(mid.watch_pending_reads, before.watch_pending_reads + 1);
+            }
+
+            // Create a file and verify we receive a change event and slot stays re-armed.
+            let _ = std::fs::File::create_new(dir.join("hello.txt")).unwrap();
+            let mut saw_hello = false;
+            port.poll_completions(2000, |ev| {
+                if let watch::WatchPortEvent::Changes { id: 1, names } = ev
+                    && names
+                        .iter()
+                        .any(|n| String::from_utf16_lossy(n).eq_ignore_ascii_case("hello.txt"))
+                {
+                    saw_hello = true;
+                }
+            })
+            .unwrap();
+            assert!(saw_hello);
+            assert!(port.is_active(1));
+
+            // Close slot 1 explicitly: remains pinned until its completion packet is dequeued.
+            port.begin_close(1);
+            assert_eq!(port.slot_count(), 1);
+            let mut saw_closed = false;
+            port.poll_completions(2000, |ev| {
+                if matches!(ev, watch::WatchPortEvent::Closed { id: 1 }) {
+                    saw_closed = true;
+                }
+            })
+            .unwrap();
+            assert!(saw_closed);
+            assert_eq!(port.slot_count(), 0);
+
+            // Add another watch and drop `WatchPort` directly (simulating early return / unwind)
+            // while a read is still pending: `WatchPort::drop` must cancel & drain safely!
+            let dir_h2 = fs::open_directory_for_watch(&ext).unwrap();
+            port.add_watch(2, dir_h2).unwrap();
+            drop(port);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let after = LiveCounters::snapshot();
+        assert_eq!(after, before);
+    }
+
+    /// Fix 2 (round 2): When two watched slots complete in ONE `GetQueuedCompletionStatusEx` batch
+    /// and the callback panics on the first event, `WatchPort` must have already accounted for the
+    /// second slot so `WatchPort::drop` finishes cleanly during unwinding without hanging.
+    #[test]
+    fn watch_port_callback_panic_with_two_ready_slots_drops_cleanly() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let _guard = COUNTER_LOCK.lock().unwrap();
+        let before = LiveCounters::snapshot();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_a =
+            std::env::temp_dir().join(format!("qx-wp-panic-a-{}-{nanos}", std::process::id()));
+        let dir_b =
+            std::env::temp_dir().join(format!("qx-wp-panic-b-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        let ext_a = WideCString::new(&format!("\\\\?\\{}", dir_a.display())).unwrap();
+        let ext_b = WideCString::new(&format!("\\\\?\\{}", dir_b.display())).unwrap();
+
+        let batch_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batch_seen_c = std::sync::Arc::clone(&batch_seen);
+        let t0 = Instant::now();
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut port = watch::WatchPort::new().unwrap();
+            let batch_counter = port.last_batch_events_counter();
+            port.add_watch(1, fs::open_directory_for_watch(&ext_a).unwrap())
+                .unwrap();
+            port.add_watch(2, fs::open_directory_for_watch(&ext_b).unwrap())
+                .unwrap();
+
+            // Trigger synchronous NTFS changes in BOTH watched directories before polling so both
+            // completion packets sit in the IOCP queue and dequeue in a single batch.
+            let _ = std::fs::File::create_new(dir_a.join("a.txt")).unwrap();
+            let _ = std::fs::File::create_new(dir_b.join("b.txt")).unwrap();
+
+            // `poll_completions` accounts for BOTH slots before invoking the callback; panicking
+            // on the first event unwinds `port` and must complete `WatchPort::drop` without hanging.
+            let _ = port.poll_completions(2000, |_ev| {
+                batch_seen_c.store(
+                    batch_counter.load(std::sync::atomic::Ordering::Acquire),
+                    std::sync::atomic::Ordering::Release,
+                );
+                panic!("simulated callback panic on first packet of multi-slot batch");
+            });
+        }));
+        let elapsed = t0.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        assert!(panic_res.is_err(), "expected callback panic to unwind");
+        assert_eq!(
+            batch_seen.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "test must dequeue both slots in a single batch before panicking on the first"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "WatchPort::drop hung after callback panic: {elapsed:?}"
+        );
+        let after = LiveCounters::snapshot();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn stat_entry_with_name_returns_exact_on_disk_casing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx-stat-case-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let f1 = dir.join("Report.txt");
+        let f2 = dir.join("REPORT.txt");
+        let _ = std::fs::File::create_new(&f1).unwrap();
+        std::fs::rename(&f1, &f2).unwrap();
+
+        let query = WideCString::new(&format!("\\\\?\\{}", f1.display())).unwrap();
+        let res = fs::stat_entry_with_name(&query).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&res.exact_name.unwrap()),
+            "REPORT.txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

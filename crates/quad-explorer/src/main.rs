@@ -2,6 +2,21 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(all(feature = "test-hooks", any(qx_release_profile, not(debug_assertions))))]
+compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
+
+#[cfg(all(not(test), any(qx_release_profile, not(debug_assertions))))]
+const _: () = {
+    assert!(
+        !qx_core::TEST_HOOKS_ENABLED,
+        "the `test-hooks` feature is strictly forbidden in release builds"
+    );
+    assert!(
+        !qx_win::TEST_HELPERS_ENABLED,
+        "the `test-helpers` feature is strictly forbidden in release builds"
+    );
+};
+
 mod app;
 mod list_pane;
 mod notify;
@@ -58,6 +73,11 @@ fn install_panic_hook() {
 fn parse_args() -> app::StartupConfig {
     let mut layout_override: Option<LayoutMode> = None;
     let mut paths: Vec<WidePath> = Vec::new();
+    #[cfg(feature = "test-hooks")]
+    let mut stall_unc_server: Option<String> = None;
+    #[cfg(feature = "test-hooks")]
+    let mut stall_uninterruptible = false;
+
     let mut args = std::env::args_os().skip(1);
 
     while let Some(arg) = args.next() {
@@ -72,10 +92,29 @@ fn parse_args() -> app::StartupConfig {
             if let Some(mode) = LayoutMode::from_arg(val) {
                 layout_override = Some(mode);
             }
-        } else if !lossy.starts_with('-') && paths.len() < 4 {
-            match WidePath::from_os_str(&arg) {
-                Ok(p) => paths.push(p),
-                Err(e) => log::warn!("ignoring invalid path argument '{}': {e}", lossy),
+        } else {
+            #[cfg(feature = "test-hooks")]
+            {
+                if lossy == "--stall-unc" {
+                    if let Some(val) = args.next() {
+                        stall_unc_server = Some(val.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
+                if let Some(val) = lossy.strip_prefix("--stall-unc=") {
+                    stall_unc_server = Some(val.to_string());
+                    continue;
+                }
+                if lossy == "--stall-uninterruptible" {
+                    stall_uninterruptible = true;
+                    continue;
+                }
+            }
+            if !lossy.starts_with('-') && paths.len() < 4 {
+                match WidePath::from_os_str(&arg) {
+                    Ok(p) => paths.push(p),
+                    Err(e) => log::warn!("ignoring invalid path argument '{}': {e}", lossy),
+                }
             }
         }
     }
@@ -88,7 +127,27 @@ fn parse_args() -> app::StartupConfig {
         }
     });
 
-    app::StartupConfig { layout, paths }
+    app::StartupConfig {
+        layout,
+        paths,
+        slow_net_ms: list_pane::DEFAULT_SLOW_NET_MS,
+        #[cfg(any(test, feature = "test-hooks"))]
+        io_hooks: {
+            #[cfg(feature = "test-hooks")]
+            {
+                qx_core::io_pool::IoTestHooks {
+                    open_hook: stall_unc_server.map(|srv| {
+                        qx_core::io_pool::make_stalled_unc_hook(&srv, stall_uninterruptible)
+                    }),
+                    ..qx_core::io_pool::IoTestHooks::default()
+                }
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            {
+                qx_core::io_pool::IoTestHooks::default()
+            }
+        },
+    }
 }
 
 fn main() {

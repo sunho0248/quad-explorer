@@ -10,14 +10,20 @@ use std::time::{Duration, Instant};
 
 use qx_win::fs::{
     DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches,
-    open_directory_for_listing,
+    open_directory_for_listing, open_directory_for_watch, stat_entry_with_name,
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
 
-use crate::{Error, Listing, WidePath};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::watcher::WatchOpenHook;
+use crate::{DeltaUpdate, Error, Listing, Watch, WatchRegistrar, WidePath};
 
-/// Default fixed local worker count per docs/architecture.md §2.2.
+/// Default maximum concurrent local I/O workers (1 permanent + 1 elastic on-demand worker that
+/// self-reaps when idle so idle process thread count stays within budget B6 <= 6).
 pub const DEFAULT_IO_WORKERS: usize = 2;
+
+/// Idle duration after which an elastic burst local worker self-reaps cleanly.
+const ELASTIC_LOCAL_IDLE_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// Maximum concurrent network/remote-drive workers across distinct servers (at most 1 per server,
 /// capped at 4 total per docs/architecture.md §2.2).
@@ -285,31 +291,66 @@ pub enum LoadEvent {
         generation: u64,
         error: Error,
     },
+    /// Watcher handle armed on `qx-watcher` BEFORE baseline enumeration starts (§2.4).
+    WatchArmed {
+        pane_id: usize,
+        generation: u64,
+        watch: Watch,
+    },
+    /// Watcher-triggered delta stat results for specific filenames in the current folder.
+    Delta {
+        pane_id: usize,
+        generation: u64,
+        delta_seq: u64,
+        updates: Vec<DeltaUpdate>,
+    },
     /// Load was cancelled because the pane navigated away or closed.
     Cancelled { pane_id: usize, generation: u64 },
+}
+
+enum JobKind {
+    Enumerate {
+        watch_registrar: Option<WatchRegistrar>,
+    },
+    DeltaStat {
+        delta_seq: u64,
+        names: Vec<Vec<u16>>,
+    },
 }
 
 struct LoadJob {
     pane_id: usize,
     generation: u64,
     path: WidePath,
+    kind: JobKind,
     cancel: CancelToken,
 }
 
 struct SharedQueue {
     jobs: Mutex<QueueInner>,
     wake: Condvar,
+    #[cfg(test)]
+    idle_cv: Condvar,
 }
 
 struct QueueInner {
     pending: VecDeque<LoadJob>,
     active_tokens: Vec<CancelToken>,
+    idle_local_workers: usize,
+    starting_local_workers: usize,
+    live_local_workers: usize,
     shutdown: bool,
 }
 
 struct LocalWorkerSlot {
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<OwnedThread<()>>,
+}
+
+struct ElasticWorkerSlot {
+    id: u64,
+    done: (Mutex<bool>, Condvar),
+    handle: Mutex<Option<OwnedThread<()>>>,
 }
 
 struct NetWorkerSlot {
@@ -332,29 +373,51 @@ struct NetWorkerEntry {
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
-#[cfg(test)]
-type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
+#[cfg(any(test, feature = "test-hooks"))]
+pub type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
 
-#[cfg(test)]
-type OpenHook =
+#[cfg(any(test, feature = "test-hooks"))]
+pub type OpenHook =
     Arc<dyn Fn(&WidePath, &CancelToken) -> Option<Result<WinHandle, WinError>> + Send + Sync>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub type DeltaStatHook = Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
+
+/// Optional hooks for deterministic debug/test control of opens, watch opens, deltas, and batches.
+/// Never compiled in release builds (enforced by `compile_error!`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Default)]
+pub struct IoTestHooks {
+    pub batch_hook: Option<BatchHook>,
+    pub open_hook: Option<OpenHook>,
+    pub watch_open_hook: Option<WatchOpenHook>,
+    pub delta_stat_hook: Option<DeltaStatHook>,
+}
 
 #[derive(Clone)]
 struct TestHooks {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     batch_hook: Option<BatchHook>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     open_hook: Option<OpenHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    watch_open_hook: Option<WatchOpenHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    delta_stat_hook: Option<DeltaStatHook>,
     max_retry_backoff: Duration,
 }
 
 impl Default for TestHooks {
     fn default() -> Self {
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             batch_hook: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             open_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            watch_open_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            delta_stat_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
     }
@@ -370,6 +433,10 @@ impl Default for TestHooks {
 pub struct IoPool {
     queue: Arc<SharedQueue>,
     workers: Vec<LocalWorkerSlot>,
+    max_local_workers: usize,
+    elastic_idle_timeout: Duration,
+    elastic_workers: Arc<Mutex<Vec<Arc<ElasticWorkerSlot>>>>,
+    next_elastic_id: AtomicU64,
     net_workers: Arc<Mutex<Vec<NetWorkerEntry>>>,
     next_net_id: AtomicU64,
     tx: mpsc::Sender<LoadEvent>,
@@ -379,22 +446,70 @@ pub struct IoPool {
 }
 
 impl IoPool {
-    /// Creates an I/O pool with `worker_count` fixed local threads and a `notify_ui` callback
-    /// invoked after each `LoadEvent` is enqueued (e.g. `PostMessageW(hwnd, WM_APP_LOADED, 0, 0)`).
+    /// Creates an I/O pool with 1 permanent local thread and up to `worker_count - 1` elastic
+    /// on-demand local workers (self-reaping after 1 s idle so idle thread count stays within B6).
     pub fn new(
         worker_count: usize,
         notify_ui: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        let max_w = worker_count.max(1);
         Self::build(
-            worker_count,
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
             Arc::new(notify_ui),
             TestHooks::default(),
             OwnedThread::spawn,
         )
     }
 
-    fn build<S>(
+    /// Creates an I/O pool with custom test hooks (debug/test only; forbidden in release builds).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_hooks(
         worker_count: usize,
+        notify_ui: impl Fn() + Send + Sync + 'static,
+        hooks: IoTestHooks,
+    ) -> Result<Self, Error> {
+        let max_w = worker_count.max(1);
+        Self::build(
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
+            Arc::new(notify_ui),
+            TestHooks {
+                batch_hook: hooks.batch_hook,
+                open_hook: hooks.open_hook,
+                watch_open_hook: hooks.watch_open_hook,
+                delta_stat_hook: hooks.delta_stat_hook,
+                ..TestHooks::default()
+            },
+            OwnedThread::spawn,
+        )
+    }
+
+    /// Creates an I/O pool with a custom `OpenHook` for end-to-end stalled-network testing.
+    ///
+    /// Compiled only in tests or with the debug-only `test-hooks` Cargo feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_open_hook(
+        worker_count: usize,
+        notify_ui: impl Fn() + Send + Sync + 'static,
+        open_hook: OpenHook,
+    ) -> Result<Self, Error> {
+        Self::with_hooks(
+            worker_count,
+            notify_ui,
+            IoTestHooks {
+                open_hook: Some(open_hook),
+                ..IoTestHooks::default()
+            },
+        )
+    }
+
+    fn build<S>(
+        fixed_workers: usize,
+        max_local_workers: usize,
+        elastic_idle_timeout: Duration,
         notify_ui: WakeCallback,
         hooks: TestHooks,
         mut spawner: S,
@@ -402,14 +517,20 @@ impl IoPool {
     where
         S: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> io::Result<OwnedThread<()>>,
     {
-        let count = worker_count.max(1);
+        let count = fixed_workers.max(1);
+        let max_local = max_local_workers.max(count);
         let queue = Arc::new(SharedQueue {
             jobs: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
                 active_tokens: Vec::new(),
+                idle_local_workers: 0,
+                starting_local_workers: 0,
+                live_local_workers: count,
                 shutdown: false,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            idle_cv: Condvar::new(),
         });
         let (tx, rx) = mpsc::channel::<LoadEvent>();
         let mut workers = Vec::with_capacity(count);
@@ -458,6 +579,10 @@ impl IoPool {
         Ok(Self {
             queue,
             workers,
+            max_local_workers: max_local,
+            elastic_idle_timeout,
+            elastic_workers: Arc::new(Mutex::new(Vec::new())),
+            next_elastic_id: AtomicU64::new(1),
             net_workers: Arc::new(Mutex::new(Vec::new())),
             next_net_id: AtomicU64::new(1),
             tx,
@@ -473,21 +598,153 @@ impl IoPool {
     /// worker per server, capped at `MAX_NETWORK_WORKERS` across distinct servers) so one stalled
     /// server can never exhaust all network slots or block local folders.
     pub fn submit(&self, pane_id: usize, generation: u64, path: WidePath) -> CancelToken {
+        self.submit_with_watch(pane_id, generation, path, None)
+    }
+
+    /// Queues a directory load for `pane_id` at `generation`, optionally opening and arming its
+    /// change watch on `watch_registrar` BEFORE baseline enumeration begins (preventing missed
+    /// changes between enumeration and watch arming, and keeping slow opens off `qx-watcher`).
+    pub fn submit_with_watch(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        path: WidePath,
+        watch_registrar: Option<WatchRegistrar>,
+    ) -> CancelToken {
+        self.submit_kind(
+            pane_id,
+            generation,
+            path,
+            JobKind::Enumerate { watch_registrar },
+        )
+    }
+
+    /// Queues a watcher-driven delta stat batch for `names` inside `dir_path` on the I/O pool,
+    /// tagged with `delta_seq` so the UI drops any stale out-of-order results.
+    pub fn submit_delta(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        delta_seq: u64,
+        dir_path: WidePath,
+        names: Vec<Vec<u16>>,
+    ) -> CancelToken {
+        self.submit_kind(
+            pane_id,
+            generation,
+            dir_path,
+            JobKind::DeltaStat { delta_seq, names },
+        )
+    }
+
+    fn submit_kind(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        path: WidePath,
+        kind: JobKind,
+    ) -> CancelToken {
         let cancel = CancelToken::with_max_retry_backoff(self.hooks.max_retry_backoff);
         if let Some(server_key) = path.network_server_key() {
-            self.submit_network(pane_id, generation, path, cancel.clone(), server_key);
+            self.submit_network(pane_id, generation, path, kind, cancel.clone(), server_key);
             return cancel;
         }
         let job = LoadJob {
             pane_id,
             generation,
             path,
+            kind,
             cancel: cancel.clone(),
         };
-        let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending.push_back(job);
-        self.queue.wake.notify_one();
+        let should_spawn_elastic = {
+            let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending.push_back(job);
+            // Decide elastic spawn strictly from queued demand vs available idle capacity under
+            // the same lock so two rapid submissions before a sleeping worker wakes still trigger
+            // the burst worker.
+            let idle_capacity = guard
+                .idle_local_workers
+                .saturating_add(guard.starting_local_workers);
+            let need_more = !guard.shutdown
+                && guard.pending.len() > idle_capacity
+                && guard.live_local_workers < self.max_local_workers;
+            if need_more {
+                guard.live_local_workers += 1;
+                guard.starting_local_workers += 1;
+            }
+            self.queue.wake.notify_one();
+            need_more
+        };
+        if should_spawn_elastic {
+            self.spawn_elastic_local_worker();
+        }
         cancel
+    }
+
+    fn spawn_elastic_local_worker(&self) {
+        let id = self.next_elastic_id.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(ElasticWorkerSlot {
+            id,
+            done: (Mutex::new(false), Condvar::new()),
+            handle: Mutex::new(None),
+        });
+        let slot_w = Arc::clone(&slot);
+        let elastic_ref = Arc::clone(&self.elastic_workers);
+        let queue = Arc::clone(&self.queue);
+        let tx = self.tx.clone();
+        let notify = Arc::clone(&self.notify_ui);
+        let hooks = self.hooks.clone();
+        let idle_timeout = self.elastic_idle_timeout;
+
+        let mut list_guard = self
+            .elastic_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut handle_guard = slot.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let name = format!("qx-io-burst-{id}");
+        match OwnedThread::spawn(name, move || {
+            struct ElasticDoneGuard(Arc<ElasticWorkerSlot>);
+            impl Drop for ElasticDoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &self.0.done;
+                    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *finished = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = ElasticDoneGuard(Arc::clone(&slot_w));
+
+            elastic_worker_loop(&queue, &tx, &notify, &hooks, idle_timeout);
+
+            {
+                let mut list = elastic_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = list.iter().position(|s| s.id == slot_w.id) {
+                    list.swap_remove(pos);
+                }
+            }
+            if let Some(self_t) = slot_w
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                self_t.finish_self();
+            }
+        }) {
+            Ok(thread) => {
+                *handle_guard = Some(thread);
+                drop(handle_guard);
+                list_guard.push(slot);
+            }
+            Err(err) => {
+                drop(handle_guard);
+                drop(list_guard);
+                let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
+                guard.starting_local_workers = guard.starting_local_workers.saturating_sub(1);
+                log::warn!("failed to spawn elastic local I/O worker: {err}");
+            }
+        }
     }
 
     /// Removes and cancels any queued pending requests belonging to `pane_id` (and prunes any
@@ -544,6 +801,7 @@ impl IoPool {
         pane_id: usize,
         generation: u64,
         path: WidePath,
+        kind: JobKind,
         cancel: CancelToken,
         server_key: Vec<u16>,
     ) {
@@ -569,9 +827,17 @@ impl IoPool {
                 pane_id,
                 generation,
                 path,
+                kind,
                 cancel,
             };
             if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
+                // Never let a watcher delta overwrite a full folder enumeration for the same pane.
+                if matches!(slot.kind, JobKind::Enumerate { .. })
+                    && matches!(new_job.kind, JobKind::DeltaStat { .. })
+                {
+                    drop(entries);
+                    return;
+                }
                 dropped.push(std::mem::replace(slot, new_job));
             } else {
                 existing.pending.push_back(new_job);
@@ -624,6 +890,7 @@ impl IoPool {
             pane_id,
             generation,
             path,
+            kind,
             cancel: cancel.clone(),
         };
 
@@ -755,6 +1022,14 @@ impl Drop for IoPool {
         }
         self.queue.wake.notify_all();
 
+        let elastic_slots = {
+            let mut guard = self
+                .elastic_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+
         // 2. Drain and cancel all active and pending network jobs as well.
         let mut net_entries = {
             let mut guard = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
@@ -798,6 +1073,39 @@ impl Drop for IoPool {
                 } else {
                     log::warn!(
                         "detaching local I/O worker still blocked in kernel call during shutdown"
+                    );
+                    thread.detach_stuck();
+                }
+            }
+        }
+
+        for slot in &elastic_slots {
+            let (lock, cvar) = &slot.done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(Duration::from_millis(25));
+                let (next, _) = cvar
+                    .wait_timeout(finished, step)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+                if !*finished {
+                    for tok in &active_local {
+                        let _ = tok.retry_cancel_io();
+                    }
+                }
+            }
+            let is_done = *finished;
+            drop(finished);
+            if let Some(thread) = slot.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if is_done {
+                    let _ = thread.join();
+                } else {
+                    log::warn!(
+                        "detaching elastic local I/O worker still blocked in kernel call during shutdown"
                     );
                     thread.detach_stuck();
                 }
@@ -869,9 +1177,79 @@ fn worker_loop(
                     break Some(j);
                 }
                 if guard.shutdown {
+                    guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
                     break None;
                 }
+                guard.idle_local_workers += 1;
+                #[cfg(test)]
+                queue.idle_cv.notify_all();
                 guard = queue.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard.idle_local_workers = guard.idle_local_workers.saturating_sub(1);
+            }
+        };
+
+        let Some(job) = job else {
+            return;
+        };
+
+        let tok_ref = job.cancel.clone();
+        execute_job(job, self_thread.as_ref(), &mut buf, tx, notify_ui, hooks);
+
+        let mut guard = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .active_tokens
+            .iter()
+            .position(|t| Arc::ptr_eq(&t.state, &tok_ref.state))
+        {
+            guard.active_tokens.swap_remove(pos);
+        }
+    }
+}
+
+fn elastic_worker_loop(
+    queue: &SharedQueue,
+    tx: &mpsc::Sender<LoadEvent>,
+    notify_ui: &WakeCallback,
+    hooks: &TestHooks,
+    idle_timeout: Duration,
+) {
+    let self_thread = match WinHandle::open_current_thread() {
+        Ok(h) => Some(Arc::new(h)),
+        Err(e) => {
+            log::warn!("OpenThread for elastic I/O worker failed: {e}");
+            None
+        }
+    };
+    let mut buf = vec![0u64; DIR_BUFFER_U64_LEN];
+    let mut first_acquire = true;
+
+    loop {
+        let job = {
+            let mut guard = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if first_acquire {
+                first_acquire = false;
+                guard.starting_local_workers = guard.starting_local_workers.saturating_sub(1);
+            }
+            let mut waited_idle = false;
+            loop {
+                if let Some(j) = guard.pending.pop_front() {
+                    guard.active_tokens.push(j.cancel.clone());
+                    break Some(j);
+                }
+                if guard.shutdown || waited_idle {
+                    guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
+                    break None;
+                }
+                guard.idle_local_workers += 1;
+                let (next, res) = queue
+                    .wake
+                    .wait_timeout(guard, idle_timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                guard.idle_local_workers = guard.idle_local_workers.saturating_sub(1);
+                if res.timed_out() {
+                    waited_idle = true;
+                }
             }
         };
 
@@ -899,12 +1277,24 @@ fn send_event(tx: &mpsc::Sender<LoadEvent>, notify_ui: &WakeCallback, event: Loa
     }
 }
 
+fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHandle, WinError> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref watch_hook) = hooks.watch_open_hook
+        && let Some(res) = watch_hook(path)
+    {
+        return res;
+    }
+    let _ = hooks;
+    let ext_cstr = path.extended_cstr().map_err(|_| WinError(87))?;
+    open_directory_for_watch(&ext_cstr)
+}
+
 fn open_dir_with_hooks(
     path: &WidePath,
     cancel: &CancelToken,
     hooks: &TestHooks,
 ) -> Result<WinHandle, WinError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref open_hook) = hooks.open_hook
         && let Some(res) = open_hook(path, cancel)
     {
@@ -913,6 +1303,33 @@ fn open_dir_with_hooks(
     let _ = (cancel, hooks);
     let ext_cstr = path.extended_cstr().map_err(|_| WinError(87))?;
     open_directory_for_listing(&ext_cstr)
+}
+
+/// Builds a test `OpenHook` that stalls directory opens to `\\<server_name>\...` in a real
+/// blocking Win32 `ReadFile` on an anonymous pipe (interruptible via `CancelSynchronousIo`), or
+/// in an uninterruptible wait when `uninterruptible` is true (to exercise bounded shutdown detach).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn make_stalled_unc_hook(server_name: &str, uninterruptible: bool) -> OpenHook {
+    let target_key: Vec<u16> = server_name.to_ascii_lowercase().encode_utf16().collect();
+    Arc::new(move |path, _cancel| {
+        if path.network_server_key().as_deref() != Some(target_key.as_slice()) {
+            return None;
+        }
+        if uninterruptible {
+            // Uninterruptible kernel/sleep stall to verify bounded shutdown detaches promptly.
+            std::thread::sleep(Duration::from_secs(30));
+            return Some(Err(WinError(995)));
+        }
+        // Real Win32 blocking kernel read on an open pipe whose write end is never written to.
+        // Only `CancelSynchronousIo` wakes this call (returning `ERROR_OPERATION_ABORTED`).
+        match qx_win::handle::create_blocking_pipe() {
+            Ok((read_end, _write_end)) => match read_end.read_one_byte() {
+                Ok(_) => Some(Err(WinError(995))),
+                Err(e) => Some(Err(e)),
+            },
+            Err(e) => Some(Err(e)),
+        }
+    })
 }
 
 fn execute_job(
@@ -946,6 +1363,114 @@ fn execute_job(
             },
         );
         return;
+    }
+
+    let watch_registrar = match job.kind {
+        JobKind::DeltaStat { delta_seq, names } => {
+            let mut updates = Vec::with_capacity(names.len());
+            for name in names {
+                if job.cancel.is_cancelled() {
+                    return;
+                }
+                let child = job.path.join_child(&name);
+                let Ok(ext) = child.extended_cstr() else {
+                    continue;
+                };
+                match stat_entry_with_name(&ext) {
+                    Ok(Some(res)) => updates.push(DeltaUpdate {
+                        name: res.exact_name.unwrap_or(name),
+                        stat: Some(res.stat),
+                    }),
+                    Ok(None) => updates.push(DeltaUpdate { name, stat: None }),
+                    Err(e) => {
+                        log::debug!("delta stat failed for '{}': {e}", child.to_lossy_utf8());
+                    }
+                }
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(ref hook) = hooks.delta_stat_hook {
+                hook(job.pane_id, job.generation, delta_seq);
+            }
+            if !job.cancel.is_cancelled() {
+                send_event(
+                    tx,
+                    notify_ui,
+                    LoadEvent::Delta {
+                        pane_id: job.pane_id,
+                        generation: job.generation,
+                        delta_seq,
+                        updates,
+                    },
+                );
+            }
+            return;
+        }
+        JobKind::Enumerate { watch_registrar } => watch_registrar,
+    };
+
+    // Arm the change watch BEFORE opening/enumerating the baseline directory so no filesystem
+    // change between enumeration start and watch activation can be missed, while keeping
+    // potentially slow opens (e.g. a local junction to an offline share) off `qx-watcher`.
+    if let Some(reg) = watch_registrar
+        && !job.path.is_network()
+    {
+        match open_watch_dir_with_hooks(&job.path, hooks) {
+            Ok(watch_handle) => {
+                if job.cancel.is_cancelled() {
+                    send_event(
+                        tx,
+                        notify_ui,
+                        LoadEvent::Cancelled {
+                            pane_id: job.pane_id,
+                            generation: job.generation,
+                        },
+                    );
+                    return;
+                }
+                if let Some(watch) =
+                    reg.attach_opened_handle(job.pane_id, job.generation, watch_handle)
+                {
+                    if job.cancel.is_cancelled() {
+                        drop(watch);
+                        send_event(
+                            tx,
+                            notify_ui,
+                            LoadEvent::Cancelled {
+                                pane_id: job.pane_id,
+                                generation: job.generation,
+                            },
+                        );
+                        return;
+                    }
+                    send_event(
+                        tx,
+                        notify_ui,
+                        LoadEvent::WatchArmed {
+                            pane_id: job.pane_id,
+                            generation: job.generation,
+                            watch,
+                        },
+                    );
+                }
+            }
+            Err(_) if job.cancel.is_cancelled() => {
+                send_event(
+                    tx,
+                    notify_ui,
+                    LoadEvent::Cancelled {
+                        pane_id: job.pane_id,
+                        generation: job.generation,
+                    },
+                );
+                return;
+            }
+            Err(e) => {
+                log::debug!(
+                    "pre-enum watch open failed for '{}': {e}",
+                    job.path.to_lossy_utf8()
+                );
+            }
+        }
     }
 
     let dir_handle = match open_dir_with_hooks(&job.path, &job.cancel, hooks) {
@@ -1008,7 +1533,7 @@ fn execute_job(
                 total_entries += 1;
             }
             DirBatchEvent::BatchEnd => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(ref hook) = hooks.batch_hook {
                     hook(job.pane_id, job.generation);
                 }
@@ -1063,6 +1588,7 @@ fn execute_job(
                     },
                 );
             } else {
+                chunk.shrink_to_fit();
                 send_event(
                     tx,
                     notify_ui,
@@ -1111,8 +1637,12 @@ mod tests {
 
     struct TempDir(PathBuf);
 
-    /// Serializes tests that assert process-wide debug resource counters or OS handle counts.
-    static IO_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+    /// Uses the crate-wide `TEST_COUNTER_LOCK` so `io_pool` and `watcher` counter tests never race.
+    fn lock_counters() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     impl TempDir {
         fn create(prefix: &str) -> Self {
@@ -1133,7 +1663,16 @@ mod tests {
     }
 
     fn pool_with_hooks(workers: usize, hooks: TestHooks) -> IoPool {
-        IoPool::build(workers, Arc::new(|| {}), hooks, OwnedThread::spawn).unwrap()
+        let max_w = workers.max(1);
+        IoPool::build(
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
+            Arc::new(|| {}),
+            hooks,
+            OwnedThread::spawn,
+        )
+        .unwrap()
     }
 
     fn wait_counters_return_to(expected: qx_win::LiveCounters, timeout: Duration) {
@@ -1159,7 +1698,7 @@ mod tests {
 
     #[test]
     fn cancelling_big_folder_load_stops_old_job_and_completes_new_folder() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let big_dir = TempDir::create("qx-cancel-big");
@@ -1251,7 +1790,7 @@ mod tests {
     ///    healthy server succeeds immediately.
     #[test]
     fn cancel_right_before_blocking_kernel_io_stays_armed_and_frees_network_slots() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let healthy_dir = TempDir::create("qx-healthy-unc-target");
@@ -1305,6 +1844,7 @@ mod tests {
                     batch_hook: None,
                     open_hook: Some(open_hook),
                     max_retry_backoff: Duration::from_millis(8),
+                    ..TestHooks::default()
                 },
             );
 
@@ -1392,7 +1932,7 @@ mod tests {
     /// - 4 distinct stalled servers reach the 4-worker cap and a 5th distinct server fails fast.
     #[test]
     fn repeated_cancels_on_one_stalled_server_never_block_other_healthy_server() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
 
         let healthy_dir = TempDir::create("qx-per-server-healthy");
         for i in 0..7usize {
@@ -1534,7 +2074,7 @@ mod tests {
     /// dropping B's request, and only replace a pending request when superseded by the SAME pane.
     #[test]
     fn multiple_panes_on_same_server_all_receive_their_own_listings() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let dir_a = TempDir::create("qx-same-srv-a");
@@ -1656,7 +2196,7 @@ mod tests {
     /// baseline.
     #[test]
     fn completed_unc_workers_reap_immediately_while_pool_stays_alive() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
 
         let dir = TempDir::create("qx-unc-reap");
         for i in 0..12usize {
@@ -1731,7 +2271,7 @@ mod tests {
 
     #[test]
     fn cancel_before_open_does_not_affect_next_job_and_stalled_unc_never_blocks_local_load() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let local_dir = TempDir::create("qx-local-fast");
@@ -1808,6 +2348,9 @@ mod tests {
                     pane_id: 0,
                     generation: 2,
                     path: local_path.clone(),
+                    kind: JobKind::Enumerate {
+                        watch_registrar: None,
+                    },
                     cancel: precancelled,
                 });
                 pool.queue.wake.notify_one();
@@ -1860,7 +2403,7 @@ mod tests {
 
     #[test]
     fn shutdown_does_not_hang_on_uninterruptible_drive_letter_or_unc_worker() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let drive_path = WidePath::from_str_path("C:\\").unwrap();
         let unc_path = WidePath::from_str_path("\\\\dead-server\\share").unwrap();
         let entered = Arc::new(AtomicUsize::new(0));
@@ -1912,19 +2455,26 @@ mod tests {
 
     #[test]
     fn spawn_failure_shuts_down_started_workers_and_restores_counters() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let spawned = AtomicUsize::new(0);
         let t0 = Instant::now();
-        let res = IoPool::build(2, Arc::new(|| {}), TestHooks::default(), |name, f| {
-            let idx = spawned.fetch_add(1, Ordering::AcqRel);
-            if idx == 1 {
-                Err(io::Error::from_raw_os_error(8)) // ERROR_NOT_ENOUGH_MEMORY
-            } else {
-                OwnedThread::spawn(name, f)
-            }
-        });
+        let res = IoPool::build(
+            2,
+            2,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
+            Arc::new(|| {}),
+            TestHooks::default(),
+            |name, f| {
+                let idx = spawned.fetch_add(1, Ordering::AcqRel);
+                if idx == 1 {
+                    Err(io::Error::from_raw_os_error(8)) // ERROR_NOT_ENOUGH_MEMORY
+                } else {
+                    OwnedThread::spawn(name, f)
+                }
+            },
+        );
 
         assert!(res.is_err(), "second worker spawn failure must return Err");
         assert!(
@@ -1936,8 +2486,109 @@ mod tests {
     }
 
     #[test]
+    fn elastic_local_worker_runs_concurrent_jobs_and_reaps_to_one_idle_worker() {
+        let _lock = lock_counters();
+        let before = qx_win::LiveCounters::snapshot();
+        let dir_a = TempDir::create("qx-elastic-a");
+        let dir_b = TempDir::create("qx-elastic-b");
+        for i in 0..4usize {
+            let _ = std::fs::File::create_new(dir_a.0.join(format!("a_{i}.txt"))).unwrap();
+            let _ = std::fs::File::create_new(dir_b.0.join(format!("b_{i}.txt"))).unwrap();
+        }
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+
+        let a_entered = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let a_entered_h = Arc::clone(&a_entered);
+        let release_a_h = Arc::clone(&release_a);
+        let path_a_m = path_a.clone();
+
+        let open_hook: OpenHook = Arc::new(move |p, _| {
+            if *p == path_a_m {
+                a_entered_h.wait();
+                release_a_h.wait();
+            }
+            None
+        });
+
+        {
+            let pool = IoPool::build(
+                1,
+                2,
+                Duration::from_millis(80),
+                Arc::new(|| {}),
+                TestHooks {
+                    open_hook: Some(open_hook),
+                    ..TestHooks::default()
+                },
+                OwnedThread::spawn,
+            )
+            .unwrap();
+
+            // At rest, only 1 permanent local worker exists.
+            assert_eq!(pool.queue.jobs.lock().unwrap().live_local_workers, 1);
+            #[cfg(debug_assertions)]
+            assert_eq!(qx_win::LiveCounters::snapshot().threads, before.threads + 1);
+
+            // Hold permanent worker on dir_a; submitting dir_b spawns the elastic 2nd local worker
+            // so dir_b completes immediately without waiting for dir_a!
+            let _tok_a = pool.submit(0, 1, path_a);
+            a_entered.wait();
+            let _tok_b = pool.submit(1, 2, path_b);
+            let ev_b = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                ev_b,
+                LoadEvent::Complete {
+                    pane_id: 1,
+                    generation: 2,
+                    ..
+                }
+            ));
+
+            release_a.wait();
+            let ev_a = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                ev_a,
+                LoadEvent::Complete {
+                    pane_id: 0,
+                    generation: 1,
+                    ..
+                }
+            ));
+
+            // After the 80 ms elastic idle timeout, the burst worker self-reaps back to 1 thread.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let workers = pool.queue.jobs.lock().unwrap().live_local_workers;
+                #[cfg(debug_assertions)]
+                let counters_ok = qx_win::LiveCounters::snapshot().threads == before.threads + 1;
+                #[cfg(not(debug_assertions))]
+                let counters_ok = true;
+                if workers == 1 && counters_ok {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                pool.queue.jobs.lock().unwrap().live_local_workers,
+                1,
+                "elastic burst worker must self-reap back to 1 idle worker"
+            );
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                qx_win::LiveCounters::snapshot().threads,
+                before.threads + 1,
+                "elastic burst worker must self-reap back to 1 idle worker"
+            );
+        }
+
+        wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    #[test]
     fn repeated_folder_loads_return_handle_and_thread_counters_to_baseline() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let dir = TempDir::create("qx-load-repeat");
         for i in 0..50usize {
             let _ = std::fs::File::create_new(dir.0.join(format!("item_{i:02}.dat"))).unwrap();
@@ -1970,7 +2621,7 @@ mod tests {
     /// and the last reopened pane's request completes once the first job is released.
     #[test]
     fn closing_and_reopening_panes_on_stalled_server_bounds_pending_queue() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let dir = TempDir::create("qx-reopen-stalled");
@@ -2073,6 +2724,109 @@ mod tests {
                 Some(6),
                 "last reopened live pane must complete with its listing"
             );
+        }
+
+        wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    /// Fix 1 (round 2): Forces the exact elastic admission race deterministically (zero sleeps):
+    /// 1. Waits via `idle_cv` until the sole permanent worker is asleep (`idle_local_workers == 1`).
+    /// 2. Enqueues Job 1 (stalled in `open_hook`) while the idle worker has NOT yet reacquired the
+    ///    queue lock (`idle_local_workers` is STILL 1, `pending.len() == 1`).
+    /// 3. Submits Job 2 (healthy) via `pool.submit` while `idle_local_workers == 1` still holds:
+    ///    `pending.len() (2) > idle_capacity (1)` MUST spawn the elastic burst worker immediately.
+    /// 4. Permanent worker wakes and stalls in Job 1; Job 2 completes immediately on the elastic
+    ///    worker without waiting for Job 1!
+    #[test]
+    fn elastic_worker_spawns_when_two_jobs_arrive_before_idle_worker_wakes() {
+        let _lock = lock_counters();
+        let before = qx_win::LiveCounters::snapshot();
+        let dir_stall = TempDir::create("qx-race-stall");
+        let dir_ok = TempDir::create("qx-race-ok");
+        for i in 0..3usize {
+            let _ = std::fs::File::create_new(dir_ok.0.join(format!("ok_{i}.txt"))).unwrap();
+        }
+        let path_stall = WidePath::from_os_str(dir_stall.0.as_os_str()).unwrap();
+        let path_ok = WidePath::from_os_str(dir_ok.0.as_os_str()).unwrap();
+
+        let stall_entered = Arc::new(Barrier::new(2));
+        let stall_release = Arc::new(Barrier::new(2));
+        let stall_entered_h = Arc::clone(&stall_entered);
+        let stall_release_h = Arc::clone(&stall_release);
+        let path_stall_m = path_stall.clone();
+
+        let open_hook: OpenHook = Arc::new(move |p, _| {
+            if *p == path_stall_m {
+                stall_entered_h.wait();
+                stall_release_h.wait();
+            }
+            None
+        });
+
+        {
+            let pool = IoPool::build(
+                1,
+                2,
+                Duration::from_millis(80),
+                Arc::new(|| {}),
+                TestHooks {
+                    open_hook: Some(open_hook),
+                    ..TestHooks::default()
+                },
+                OwnedThread::spawn,
+            )
+            .unwrap();
+
+            // 1. Wait deterministically (via condvar, zero sleep) for permanent worker to sleep.
+            {
+                let mut g = pool.queue.jobs.lock().unwrap();
+                while g.idle_local_workers < 1 {
+                    g = pool.queue.idle_cv.wait(g).unwrap();
+                }
+                // 2. Enqueue Job 1 while permanent worker is still asleep (`idle_local_workers == 1`)
+                //    without waking it yet, deterministically reproducing the window where Job 2
+                //    arrives before the woken worker reacquires `queue.jobs`!
+                g.pending.push_back(LoadJob {
+                    pane_id: 0,
+                    generation: 1,
+                    path: path_stall,
+                    kind: JobKind::Enumerate {
+                        watch_registrar: None,
+                    },
+                    cancel: CancelToken::new(),
+                });
+            }
+
+            // 3. Submit Job 2 through the real `pool.submit()` path while `idle_local_workers == 1`
+            //    and `pending.len()` becomes 2. Must spawn the elastic worker AND wake worker 0!
+            let _tok_ok = pool.submit(1, 2, path_ok);
+
+            // 4. Permanent worker enters Job 1 and stalls; Job 2 MUST complete immediately on the
+            //    elastic worker while Job 1 is still blocked!
+            stall_entered.wait();
+            let ev_ok = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            match ev_ok {
+                LoadEvent::Complete {
+                    pane_id: 1,
+                    generation: 2,
+                    chunk,
+                    ..
+                } => assert_eq!(chunk.len(), 3),
+                other => {
+                    panic!("healthy Job 2 must complete while Job 1 is stalled, got {other:?}")
+                }
+            }
+
+            stall_release.wait();
+            let ev_stall = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                ev_stall,
+                LoadEvent::Complete {
+                    pane_id: 0,
+                    generation: 1,
+                    ..
+                }
+            ));
         }
 
         wait_counters_return_to(before, Duration::from_secs(2));

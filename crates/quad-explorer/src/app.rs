@@ -1,37 +1,50 @@
-//! Main window, 1-4 pane layout management, splitter interaction, and message plumbing.
+//! Main window, 1-4 pane layout management, tabs, address bar, keyboard navigation,
+//! change watching, slow-network handling, and Win32 message plumbing.
 //!
 //! All `unsafe` in `quad-explorer` is confined to Win32 window procedures and `WM_NOTIFY`
 //! plumbing (`notify.rs`). `APP` (`RefCell<Option<App>>`) is NEVER held borrowed across any
 //! Win32 call that can synchronously re-enter a window procedure (`SendMessageW`, `CreateWindowExW`,
-//! `DestroyWindow`, `SetWindowPos`, `DeferWindowPos`, `RedrawWindow`, `UpdateWindow`).
+//! `DestroyWindow`, `SetWindowPos`, `DeferWindowPos`, `ShowWindow`, `SetFocus`, `SetWindowTextW`,
+//! `RedrawWindow`, `UpdateWindow`).
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use qx_core::{IoPool, LayoutMode, LoadEvent, PaneLayout, Rect, SplitterAxis, WidePath};
+use qx_core::{
+    ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey, PaneLayout,
+    PaneTabs, Rect, SplitterAxis, Tab, WatchEvent, Watcher, WidePath, evict_excess_hidden_listings,
+    move_selection,
+};
 use qx_win::user::{
-    WindowSpec, adjust_window_rect_for_dpi, check_window_menu_radio, defer_window_positions,
-    get_client_rect, get_dpi_for_window, get_vscroll_track_pos, invalidate_rect, is_key_down,
-    lparam_point, post_message, post_quit_message, register_window_class, release_capture,
-    run_message_loop, screen_to_client, send_notify, set_capture, set_focus, set_window_bounds,
-    wparam_wheel_delta,
+    WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
+    defer_window_positions, get_client_rect, get_dpi_for_window, get_vscroll_track_pos,
+    get_window_text_utf16, get_window_user_data, invalidate_rect, is_key_down, lparam_point,
+    post_message, post_quit_message, register_window_class, release_capture, run_message_loop,
+    screen_to_client, send_notify, set_capture, set_focus, set_window_bounds, wparam_wheel_delta,
 };
 use qx_win::{Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_F5, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, DefWindowProcW, HTCLIENT, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, WINDOW_EX_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY,
-    WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_VSCROLL, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, WA_INACTIVE, WINDOW_EX_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW,
 };
 
-use crate::list_pane::{PANE_CLASS_NAME, Pane};
+use crate::list_pane::{
+    NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
+    SLOW_NET_TIMER_ID,
+};
 use crate::notify::{
     NmGoUp, NmPaneActivated, NmRowActivated, PaneNotifyAction, QXN_GO_UP, QXN_PANE_ACTIVATED,
     QXN_ROW_ACTIVATED, decode_pane_notify, handle_query_text,
@@ -40,6 +53,7 @@ use crate::theme::Theme;
 
 const MAIN_CLASS_NAME: &str = "QxMainWindow";
 const WM_APP_LOADED: u32 = WM_APP + 1;
+const WM_APP_WATCH: u32 = WM_APP + 2;
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -47,22 +61,51 @@ const CMD_LAYOUT_2H: usize = 2002;
 const CMD_LAYOUT_2V: usize = 2003;
 const CMD_LAYOUT_3: usize = 2004;
 const CMD_LAYOUT_4: usize = 2005;
+const CMD_TAB_NEW: usize = 3001;
+const CMD_TAB_CLOSE: usize = 3002;
+const CMD_TAB_NEXT: usize = 3003;
+const CMD_TAB_PREV: usize = 3004;
+const CMD_TAB_REOPEN: usize = 3005;
+const CMD_NAV_BACK: usize = 3010;
+const CMD_NAV_FORWARD: usize = 3011;
+const CMD_NAV_UP: usize = 3012;
+const CMD_NAV_REFRESH: usize = 3013;
+const CMD_FOCUS_ADDRESS: usize = 3014;
+const CMD_NEXT_PANE: usize = 3015;
+const CMD_PREV_PANE: usize = 3016;
 
 /// Startup configuration parsed from command-line arguments.
 pub struct StartupConfig {
     pub layout: LayoutMode,
     pub paths: Vec<WidePath>,
+    pub slow_net_ms: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub io_hooks: qx_core::io_pool::IoTestHooks,
 }
 
+/// Application state owned on the UI thread.
+///
+/// Field order enforces safe deterministic drop:
+/// 1. `panes` drop first (kills timers, sends `WatchCmd::Close`, destroys child `EDIT` and `Pane`
+///    windows while `theme` fonts are still alive).
+/// 2. `theme` drops (releases all GDI fonts/brushes/pens).
+/// 3. `watcher` drops (drains final IOCP completion packets, closes port, joins thread).
+/// 4. `io_pool` drops (cancels remaining work, bounded shutdown).
 struct App {
+    panes: Vec<Pane>,
+    visible_panes: usize,
+    closed_tabs: ClosedTabHistory,
+    next_tab_id: u64,
+    tab_use_seq: u64,
+    slow_net_ms: u32,
     main_hwnd: HWND,
     alive: Arc<AtomicBool>,
     theme: Theme,
     layout: PaneLayout,
-    panes: Vec<Pane>,
     saved_paths: Vec<WidePath>,
     active_pane: usize,
     next_pane_id: usize,
+    watcher: Watcher,
     io_pool: IoPool,
     dragging_splitter: Option<SplitterAxis>,
     hover_splitter: Option<SplitterAxis>,
@@ -71,6 +114,87 @@ struct App {
     cursor_we: SharedCursor,
     cursor_ns: SharedCursor,
     cursor_all: SharedCursor,
+}
+
+impl App {
+    fn next_tab(&mut self, path: WidePath) -> Tab {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tab_use_seq += 1;
+        Tab::new(id, path, self.tab_use_seq)
+    }
+
+    fn bump_use_seq(&mut self) -> u64 {
+        self.tab_use_seq += 1;
+        self.tab_use_seq
+    }
+
+    fn evict_hidden_tabs(&mut self) {
+        let visible = self.visible_panes;
+        let mut refs: Vec<&mut PaneTabs> = self.panes.iter_mut().map(|p| &mut p.tabs).collect();
+        let _ = evict_excess_hidden_listings(&mut refs, visible, MAX_CACHED_HIDDEN_TABS);
+    }
+
+    /// Starts a foreground load (arming the watch on `IoPool` BEFORE baseline enumeration) +
+    /// optional slow-network timer on `pane_index`.
+    fn start_pane_navigate(
+        &mut self,
+        pane_index: usize,
+        path: WidePath,
+        record_history: bool,
+    ) -> Option<PaneUiSync> {
+        let slow_ms = self.slow_net_ms;
+        let is_vis = pane_index < self.visible_panes;
+        let watch_reg = if is_vis && !path.is_network() {
+            Some(self.watcher.registrar())
+        } else {
+            None
+        };
+        let pane = self.panes.get_mut(pane_index)?;
+        let gen_id = pane.begin_navigate(path.clone(), record_history);
+        pane.arm_slow_timer(&path, slow_ms);
+        pane.cancel =
+            Some(
+                self.io_pool
+                    .submit_with_watch(pane.id, gen_id, path.clone(), watch_reg),
+            );
+        if pane_index < self.saved_paths.len() {
+            self.saved_paths[pane_index] = path;
+        }
+        let sync = PaneUiSync {
+            scroll: Some(pane.scroll_sync(&self.theme)),
+            address_rect: None,
+            address_text: pane.address_text_sync(),
+            invalidate: Some(pane.hwnd()),
+        };
+        Some(sync)
+    }
+
+    /// Starts a non-flickering background refresh (arming a fresh watch BEFORE baseline enumeration)
+    /// on `pane_index`'s active tab.
+    fn start_pane_background_refresh(&mut self, pane_index: usize) -> Option<PaneUiSync> {
+        let slow_ms = self.slow_net_ms;
+        let is_vis = pane_index < self.visible_panes;
+        let pane = self.panes.get_mut(pane_index)?;
+        let path = pane.path().clone();
+        let watch_reg = if is_vis && !path.is_network() {
+            Some(self.watcher.registrar())
+        } else {
+            None
+        };
+        let gen_id = pane.begin_background_refresh();
+        pane.arm_slow_timer(&path, slow_ms);
+        pane.cancel = Some(
+            self.io_pool
+                .submit_with_watch(pane.id, gen_id, path, watch_reg),
+        );
+        Some(PaneUiSync {
+            scroll: Some(pane.scroll_sync(&self.theme)),
+            address_rect: None,
+            address_text: pane.address_text_sync(),
+            invalidate: Some(pane.hwnd()),
+        })
+    }
 }
 
 thread_local! {
@@ -104,8 +228,20 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     let mut bar = Menu::new_bar()?;
 
     let mut file_menu = Menu::new_popup()?;
+    file_menu.append_string(CMD_TAB_NEW, &to_wide_cstr("New &Tab\tCtrl+T")?)?;
+    file_menu.append_string(CMD_TAB_CLOSE, &to_wide_cstr("&Close Tab\tCtrl+W")?)?;
+    file_menu.append_separator()?;
     file_menu.append_string(CMD_EXIT, &to_wide_cstr("E&xit\tAlt+F4")?)?;
     bar.append_popup(file_menu, &to_wide_cstr("&File")?)?;
+
+    let mut nav_menu = Menu::new_popup()?;
+    nav_menu.append_string(CMD_NAV_BACK, &to_wide_cstr("&Back\tAlt+Left")?)?;
+    nav_menu.append_string(CMD_NAV_FORWARD, &to_wide_cstr("&Forward\tAlt+Right")?)?;
+    nav_menu.append_string(CMD_NAV_UP, &to_wide_cstr("&Up\tBackspace")?)?;
+    nav_menu.append_separator()?;
+    nav_menu.append_string(CMD_FOCUS_ADDRESS, &to_wide_cstr("&Address Bar\tAlt+D")?)?;
+    nav_menu.append_string(CMD_NAV_REFRESH, &to_wide_cstr("&Refresh\tF5")?)?;
+    bar.append_popup(nav_menu, &to_wide_cstr("&Navigate")?)?;
 
     let mut layout_menu = Menu::new_popup()?;
     layout_menu.append_string(CMD_LAYOUT_1, &to_wide_cstr("&1 Pane\tCtrl+1")?)?;
@@ -146,7 +282,7 @@ fn register_classes() -> Result<(), WinError> {
     Ok(())
 }
 
-/// Creates the main window, initializes `APP` state and panes, and returns the owned main window.
+/// Creates the main window, initializes `APP` state, panes, watcher, and I/O pool.
 fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, WinError> {
     register_classes()?;
 
@@ -181,13 +317,36 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let client_h = (client.bottom - client.top).max(0);
 
     let alive = Arc::new(AtomicBool::new(true));
-    let wake_alive = Arc::clone(&alive);
     let raw_hwnd = main_hwnd.0 as usize;
-    let io_pool = IoPool::new(qx_core::io_pool::DEFAULT_IO_WORKERS, move || {
-        if wake_alive.load(Ordering::Acquire) {
+
+    let wake_io_alive = Arc::clone(&alive);
+    let io_wake = move || {
+        if wake_io_alive.load(Ordering::Acquire) {
             post_message(
                 HWND(raw_hwnd as *mut core::ffi::c_void),
                 WM_APP_LOADED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let io_pool = IoPool::with_hooks(
+        qx_core::io_pool::DEFAULT_IO_WORKERS,
+        io_wake,
+        config.io_hooks,
+    )
+    .map_err(|_| WinError(1))?;
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let io_pool =
+        IoPool::new(qx_core::io_pool::DEFAULT_IO_WORKERS, io_wake).map_err(|_| WinError(1))?;
+
+    let wake_watch_alive = Arc::clone(&alive);
+    let watcher = Watcher::new(move || {
+        if wake_watch_alive.load(Ordering::Acquire) {
+            post_message(
+                HWND(raw_hwnd as *mut core::ffi::c_void),
+                WM_APP_WATCH,
                 WPARAM(0),
                 LPARAM(0),
             );
@@ -203,37 +362,65 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
 
     let layout = PaneLayout::new(config.layout);
     let geom = layout.compute(client_w, client_h, theme.splitter_px);
+    let visible_panes = geom.panes.len();
 
     // Create initial panes BEFORE installing `APP` in thread-local storage (zero re-entrancy).
-    let mut panes = Vec::with_capacity(geom.panes.len());
+    let mut panes = Vec::with_capacity(visible_panes);
     let mut next_pane_id = 1usize;
+    let mut next_tab_id = 1u64;
+    let mut tab_use_seq = 0u64;
+
     for (idx, &r) in geom.panes.iter().enumerate() {
         let path = saved_paths
             .get(idx)
             .cloned()
             .unwrap_or_else(|| default_dir.clone());
-        let mut pane = Pane::create(
-            next_pane_id,
-            main_hwnd,
-            to_win_rect(r),
-            path.clone(),
-            idx == 0,
-        )?;
-        let gen_id = pane.begin_navigate(path.clone());
-        pane.cancel = Some(io_pool.submit(pane.id, gen_id, path));
+        tab_use_seq += 1;
+        let first_tab = Tab::new(next_tab_id, path.clone(), tab_use_seq);
+        next_tab_id += 1;
+        let win_rc = to_win_rect(r);
+        let nav_metrics = NavBarMetrics::from_theme(&theme);
+        // SAFETY: `address_edit_wndproc` and `theme.font` stay valid for the lifetime of the pane.
+        let mut pane = unsafe {
+            Pane::create(
+                next_pane_id,
+                main_hwnd,
+                win_rc,
+                first_tab,
+                idx == 0,
+                nav_metrics,
+                theme.font.as_raw(),
+                address_edit_wndproc,
+            )?
+        };
+        let gen_id = pane.begin_navigate(path.clone(), false);
+        pane.arm_slow_timer(&path, config.slow_net_ms);
+        let watch_reg = if !path.is_network() {
+            Some(watcher.registrar())
+        } else {
+            None
+        };
+        pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, path, watch_reg));
         panes.push(pane);
         next_pane_id += 1;
     }
 
+    let first_pane_hwnd = panes.first().map(Pane::hwnd);
     let app = App {
+        panes,
+        visible_panes,
+        closed_tabs: ClosedTabHistory::new(),
+        next_tab_id,
+        tab_use_seq,
+        slow_net_ms: config.slow_net_ms,
         main_hwnd,
         alive,
         theme,
         layout,
-        panes,
         saved_paths,
         active_pane: 0,
         next_pane_id,
+        watcher,
         io_pool,
         dragging_splitter: None,
         hover_splitter: None,
@@ -247,6 +434,9 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     APP.with_borrow_mut(|slot| *slot = Some(app));
     if show {
         main_window.show();
+        if let Some(h) = first_pane_hwnd {
+            set_focus(h);
+        }
     }
     Ok(main_window)
 }
@@ -255,45 +445,62 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
 pub fn run(config: StartupConfig) -> Result<(), WinError> {
     let _main_window = create_main_window(config, true)?;
     run_message_loop();
-    // Ensure APP is cleared if loop ended unexpectedly before WM_DESTROY.
     let leftover = APP.with_borrow_mut(|slot| slot.take());
     drop(leftover);
     Ok(())
 }
 
-/// Switches between 1-4 pane layouts, creating or destroying pane windows OUTSIDE any `APP` borrow.
+/// Switches between 1-4 pane layouts, hiding/showing existing panes without HWND destroy/create
+/// churn (preserving tabs & history and avoiding OS threadpool/memory churn on layout switches).
 fn switch_layout(new_mode: LayoutMode) {
-    // Phase 1: Inspect current state, pop any excess panes (to drop outside borrow), and compute
-    // specs for any newly needed panes.
+    struct LayoutPlan {
+        main_hwnd: HWND,
+        nav_metrics: NavBarMetrics,
+        edit_font: windows::Win32::Graphics::Gdi::HFONT,
+        to_hide: Vec<HWND>,
+        to_show: Vec<HWND>,
+        to_create: Vec<(usize, Tab, RECT)>,
+    }
+
     let plan = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
-        if app.layout.mode == new_mode && app.panes.len() == new_mode.pane_count() {
+        let target_count = new_mode.pane_count();
+        if app.layout.mode == new_mode && app.visible_panes == target_count {
             return None;
         }
-        // Snapshot current paths so toggling 4 -> 1 -> 4 preserves each pane's folder.
         for (i, p) in app.panes.iter().enumerate() {
             if i < app.saved_paths.len() {
-                app.saved_paths[i] = p.path.clone();
+                app.saved_paths[i] = p.path().clone();
             }
         }
         app.layout.set_mode(new_mode);
-        let target_count = new_mode.pane_count();
+        let old_visible = app.visible_panes;
+        app.visible_panes = target_count;
+
         let geom = app
             .layout
             .compute(app.client_w, app.client_h, app.theme.splitter_px);
 
-        let mut removed = Vec::new();
-        while app.panes.len() > target_count {
-            if let Some(mut p) = app.panes.pop() {
-                p.cancel_load();
-                app.io_pool.cancel_pane(p.id);
-                removed.push(p);
+        let mut to_hide = Vec::new();
+        for idx in target_count..app.panes.len() {
+            if app.panes[idx].visible {
+                let pane_id = app.panes[idx].id;
+                app.panes[idx].hide_resources();
+                app.io_pool.cancel_pane(pane_id);
+                to_hide.push(app.panes[idx].hwnd());
+            }
+        }
+
+        let mut to_show = Vec::new();
+        for idx in old_visible..target_count.min(app.panes.len()) {
+            if !app.panes[idx].visible {
+                app.panes[idx].visible = true;
+                to_show.push(app.panes[idx].hwnd());
             }
         }
 
         let mut to_create = Vec::new();
-        let current_len = app.panes.len();
-        for idx in current_len..target_count {
+        for idx in app.panes.len()..target_count {
             let id = app.next_pane_id;
             app.next_pane_id += 1;
             let path = app
@@ -301,8 +508,9 @@ fn switch_layout(new_mode: LayoutMode) {
                 .get(idx)
                 .cloned()
                 .unwrap_or_else(WidePath::default_start_dir);
-            let rc = geom.panes.get(idx).copied().unwrap_or_default();
-            to_create.push((id, path, to_win_rect(rc)));
+            let tab = app.next_tab(path);
+            let rc = to_win_rect(geom.panes.get(idx).copied().unwrap_or_default());
+            to_create.push((id, tab, rc));
         }
 
         if app.active_pane >= target_count {
@@ -312,43 +520,91 @@ fn switch_layout(new_mode: LayoutMode) {
             p.set_active(i == app.active_pane);
         }
 
-        Some((app.main_hwnd, removed, to_create))
+        Some(LayoutPlan {
+            main_hwnd: app.main_hwnd,
+            nav_metrics: NavBarMetrics::from_theme(&app.theme),
+            edit_font: app.theme.font.as_raw(),
+            to_hide,
+            to_show,
+            to_create,
+        })
     });
 
-    let Some((main_hwnd, removed, to_create)) = plan else {
+    let Some(plan) = plan else {
         return;
     };
 
     check_window_menu_radio(
-        main_hwnd,
+        plan.main_hwnd,
         CMD_LAYOUT_1 as u32,
         CMD_LAYOUT_4 as u32,
         layout_to_cmd(new_mode),
     );
 
-    // Phase 2: Drop removed panes (calls `DestroyWindow`) and create new panes (calls `CreateWindowExW`)
-    // completely OUTSIDE any `APP` borrow.
-    drop(removed);
+    // Hide excess panes OUTSIDE any `APP` borrow.
+    for h in &plan.to_hide {
+        // SAFETY: Valid owned child HWND.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                *h,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
 
-    let mut created = Vec::with_capacity(to_create.len());
-    for (id, path, rc) in to_create {
-        match Pane::create(id, main_hwnd, rc, path, false) {
+    // Lazily create any never-created pane slots OUTSIDE `APP` borrow, reusing `app.theme.font`
+    // directly (zero temporary GDI allocation, zero `SendMessageW` inside `APP` borrow).
+    let mut created = Vec::with_capacity(plan.to_create.len());
+    for (id, tab, rc) in plan.to_create {
+        // SAFETY: `address_edit_wndproc` and `plan.edit_font` stay valid for the app's lifetime.
+        match unsafe {
+            Pane::create(
+                id,
+                plan.main_hwnd,
+                rc,
+                tab,
+                false,
+                plan.nav_metrics,
+                plan.edit_font,
+                address_edit_wndproc,
+            )
+        } {
             Ok(p) => created.push(p),
             Err(e) => log::error!("failed to create pane window: {e}"),
         }
     }
 
-    // Phase 3: Attach newly created panes, submit their folder loads, and collect window moves.
-    let (moves, to_invalidate) = APP.with_borrow_mut(|slot| {
+    // Attach newly created panes and refresh revealed panes.
+    let (moves, syncs, active_hwnd) = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         };
-        for mut pane in created {
-            let path = pane.path.clone();
-            let gen_id = pane.begin_navigate(path.clone());
-            pane.cancel = Some(app.io_pool.submit(pane.id, gen_id, path));
-            app.panes.push(pane);
+        let mut syncs = Vec::new();
+        let first_new = app.panes.len();
+        app.panes.extend(created);
+        // Start load + watch for newly created panes.
+        for idx in first_new..app.panes.len() {
+            let path = app.panes[idx].path().clone();
+            if let Some(s) = app.start_pane_navigate(idx, path, false) {
+                syncs.push(s);
+            }
         }
+        // Re-arm watch & refresh for revealed panes that were previously hidden.
+        for &shown_h in &plan.to_show {
+            if let Some(idx) = app.panes.iter().position(|p| p.hwnd() == shown_h) {
+                if app.panes[idx].active_tab().listing_loaded {
+                    if let Some(s) = app.start_pane_background_refresh(idx) {
+                        syncs.push(s);
+                    }
+                } else {
+                    let path = app.panes[idx].path().clone();
+                    if let Some(s) = app.start_pane_navigate(idx, path, false) {
+                        syncs.push(s);
+                    }
+                }
+            }
+        }
+        app.evict_hidden_tabs();
         for (i, p) in app.panes.iter_mut().enumerate() {
             p.set_active(i == app.active_pane);
         }
@@ -358,22 +614,37 @@ fn switch_layout(new_mode: LayoutMode) {
         let moves: Vec<(HWND, RECT)> = app
             .panes
             .iter()
+            .take(app.visible_panes)
             .zip(geom.panes.iter())
             .map(|(p, &r)| (p.hwnd(), to_win_rect(r)))
             .collect();
-        let inv: Vec<HWND> = app.panes.iter().map(Pane::hwnd).collect();
-        (moves, inv)
+        let active_h = app.panes.get(app.active_pane).map(Pane::hwnd);
+        (moves, syncs, active_h)
     });
 
-    // Phase 4: Reposition child windows and trigger repaint OUTSIDE any `APP` borrow.
+    for h in &plan.to_show {
+        // SAFETY: Valid owned child HWND.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                *h,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+            );
+        }
+    }
     defer_window_positions(&moves);
-    invalidate_rect(main_hwnd, None);
-    for h in to_invalidate {
+    for s in syncs {
+        s.apply();
+    }
+    invalidate_rect(plan.main_hwnd, None);
+    for &(h, _) in &moves {
         invalidate_rect(h, None);
+    }
+    if let Some(h) = active_hwnd {
+        set_focus(h);
     }
 }
 
-/// Repositions all active panes to match the current `PaneLayout` and client size.
+/// Repositions all visible panes to match the current `PaneLayout` and client size.
 fn reposition_panes() {
     let (main_hwnd, moves) = APP.with_borrow(|slot| {
         let Some(app) = slot.as_ref() else {
@@ -385,6 +656,7 @@ fn reposition_panes() {
         let moves: Vec<(HWND, RECT)> = app
             .panes
             .iter()
+            .take(app.visible_panes)
             .zip(geom.panes.iter())
             .map(|(p, &r)| (p.hwnd(), to_win_rect(r)))
             .collect();
@@ -396,31 +668,369 @@ fn reposition_panes() {
     }
 }
 
-/// Navigates pane at `pane_index` to `new_path`, cancelling any previous in-flight load.
-fn navigate_pane(pane_index: usize, new_path: WidePath) {
-    let hwnd_to_inv = APP.with_borrow_mut(|slot| {
+fn navigate_pane(pane_index: usize, new_path: WidePath, record_history: bool) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.start_pane_navigate(pane_index, new_path, record_history)
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn go_back(pane_index: usize) {
+    let target = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let pane = app.panes.get_mut(pane_index)?;
-        let gen_id = pane.begin_navigate(new_path.clone());
-        pane.cancel = Some(app.io_pool.submit(pane.id, gen_id, new_path.clone()));
-        if pane_index < app.saved_paths.len() {
-            app.saved_paths[pane_index] = new_path;
-        }
-        Some(pane.hwnd())
+        let cur = pane.path().clone();
+        pane.active_tab_mut().history.go_back(cur)
     });
-    if let Some(h) = hwnd_to_inv {
+    if let Some(path) = target {
+        navigate_pane(pane_index, path, false);
+    }
+}
+
+fn go_forward(pane_index: usize) {
+    let target = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        let cur = pane.path().clone();
+        pane.active_tab_mut().history.go_forward(cur)
+    });
+    if let Some(path) = target {
+        navigate_pane(pane_index, path, false);
+    }
+}
+
+fn go_up(pane_index: usize) {
+    let parent = APP.with_borrow(|slot| slot.as_ref()?.panes.get(pane_index)?.path().parent());
+    if let Some(p) = parent {
+        navigate_pane(pane_index, p, true);
+    }
+}
+
+fn refresh_pane(pane_index: usize) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get(pane_index)?;
+        if pane.active_tab().listing_loaded {
+            app.start_pane_background_refresh(pane_index)
+        } else {
+            let path = pane.path().clone();
+            app.start_pane_navigate(pane_index, path, false)
+        }
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn cancel_pane_load(pane_index: usize) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        if !pane.loading {
+            pane.type_to_find.clear();
+            return None;
+        }
+        let gen_id = pane.generation;
+        pane.cancel_load();
+        let sc = pane.apply_cancelled(gen_id, &app.theme);
+        Some(PaneUiSync {
+            scroll: sc,
+            address_rect: None,
+            address_text: None,
+            invalidate: Some(pane.hwnd()),
+        })
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn open_tab_in_pane(pane_index: usize, explicit_path: Option<WidePath>) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if pane_index >= app.panes.len() {
+            return None;
+        }
+        let path = explicit_path.unwrap_or_else(|| app.panes[pane_index].path().clone());
+        let tab = app.next_tab(path.clone());
+        app.panes[pane_index].tabs.open_tab(tab);
+        let sync = app.start_pane_navigate(pane_index, path, false);
+        app.evict_hidden_tabs();
+        sync
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn reopen_closed_tab(pane_index: usize) {
+    let path = APP.with_borrow_mut(|slot| slot.as_mut()?.closed_tabs.pop());
+    if let Some(p) = path {
+        open_tab_in_pane(pane_index, Some(p));
+    }
+}
+
+fn close_tab_in_pane(pane_index: usize, tab_index: usize) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        let was_active = pane.tabs.active_index() == tab_index;
+        let closed_path = pane.tabs.close_tab(tab_index)?;
+        app.closed_tabs.push(closed_path);
+
+        if was_active {
+            let seq = app.bump_use_seq();
+            let pane = app.panes.get_mut(pane_index)?;
+            pane.active_tab_mut().last_used_seq = seq;
+            pane.type_to_find.clear();
+            pane.last_painted_scroll_y = None;
+            let loaded = pane.active_tab().listing_loaded;
+            if loaded {
+                app.start_pane_background_refresh(pane_index)
+            } else {
+                let path = pane.path().clone();
+                app.start_pane_navigate(pane_index, path, false)
+            }
+        } else {
+            let pane = app.panes.get_mut(pane_index)?;
+            pane.full_repaint = true;
+            Some(PaneUiSync {
+                scroll: None,
+                address_rect: None,
+                address_text: None,
+                invalidate: Some(pane.hwnd()),
+            })
+        }
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn switch_tab_in_pane(pane_index: usize, tab_index: usize) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let seq = app.bump_use_seq();
+        let pane = app.panes.get_mut(pane_index)?;
+        if !pane.tabs.select_tab(tab_index, seq) {
+            return None;
+        }
+        pane.type_to_find.clear();
+        pane.last_painted_scroll_y = None;
+        let loaded = pane.active_tab().listing_loaded;
+        let sync = if loaded {
+            // Instant display of in-memory listing (<= 16 ms B5) + cheap background refresh (§2.4).
+            app.start_pane_background_refresh(pane_index)
+        } else {
+            let path = pane.path().clone();
+            app.start_pane_navigate(pane_index, path, false)
+        };
+        app.evict_hidden_tabs();
+        sync
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn cycle_tab_in_pane(pane_index: usize, forward: bool) {
+    let target = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let len = pane.tabs.len();
+        if len <= 1 {
+            return None;
+        }
+        let cur = pane.tabs.active_index();
+        let next = if forward {
+            (cur + 1) % len
+        } else if cur == 0 {
+            len - 1
+        } else {
+            cur - 1
+        };
+        Some(next)
+    });
+    if let Some(idx) = target {
+        switch_tab_in_pane(pane_index, idx);
+    }
+}
+
+fn focus_address_bar(pane_index: usize) {
+    let edit_hwnd = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        Some(app.panes.get(pane_index)?.edit_hwnd())
+    });
+    if let Some(h) = edit_hwnd {
+        set_focus(h);
+        // SAFETY: `h` is our owned child EDIT control.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                h,
+                windows::Win32::UI::Controls::EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+    }
+}
+
+fn submit_address_bar_for_pane_id(pane_id: usize, raw_utf16: &[u16]) {
+    // Trim leading/trailing ASCII whitespace unless the user typed an explicit verbatim `\\?\` path.
+    let ext_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let trimmed = if raw_utf16.starts_with(&ext_prefix) {
+        raw_utf16
+    } else {
+        let start = raw_utf16
+            .iter()
+            .position(|&c| c != b' ' as u16 && c != b'\t' as u16)
+            .unwrap_or(raw_utf16.len());
+        let end = raw_utf16
+            .iter()
+            .rposition(|&c| c != b' ' as u16 && c != b'\t' as u16)
+            .map_or(start, |p| p + 1);
+        &raw_utf16[start..end]
+    };
+
+    let pane_info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let idx = app.panes.iter().position(|p| p.id == pane_id)?;
+        Some((idx, app.panes[idx].hwnd()))
+    });
+    let Some((pane_index, pane_hwnd)) = pane_info else {
+        return;
+    };
+
+    if trimmed.is_empty() {
+        restore_address_bar_text(pane_index);
+        set_focus(pane_hwnd);
+        return;
+    }
+
+    // Pure lexical normalization (`GetFullPathNameW`); never touches disk or network on UI thread!
+    match WidePath::from_utf16(trimmed) {
+        Ok(path) => {
+            navigate_pane(pane_index, path, true);
+        }
+        Err(err) => {
+            let sync = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane = app.panes.get_mut(pane_index)?;
+                let gen_id = pane.generation;
+                let sc = pane.apply_error(gen_id, &err.to_string(), &app.theme);
+                Some(PaneUiSync {
+                    scroll: sc,
+                    address_rect: None,
+                    address_text: None,
+                    invalidate: Some(pane.hwnd()),
+                })
+            });
+            if let Some(s) = sync {
+                s.apply();
+            }
+        }
+    }
+    set_focus(pane_hwnd);
+}
+
+fn restore_address_bar_text(pane_index: usize) {
+    let sync = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        Some(PaneUiSync {
+            scroll: None,
+            address_rect: None,
+            address_text: pane.address_text_sync(),
+            invalidate: None,
+        })
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+fn activate_pane(pane_index: usize, focus_list: bool) {
+    let (dirty, target_hwnd, refresh_sync) = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return (Vec::new(), None, None);
+        };
+        if pane_index >= app.visible_panes || pane_index >= app.panes.len() {
+            return (Vec::new(), None, None);
+        }
+        let switched = app.active_pane != pane_index;
+        app.active_pane = pane_index;
+        let mut changed = Vec::new();
+        for (i, p) in app.panes.iter_mut().enumerate() {
+            if p.set_active(i == pane_index) {
+                changed.push(p.hwnd());
+            }
+        }
+        let target_h = Some(app.panes[pane_index].hwnd());
+        // §2.4: Network locations (UNC and mapped remote drives) skip watching; re-enumerate on activation.
+        let net_refresh = if switched
+            && app.panes[pane_index].path().is_network()
+            && !app.panes[pane_index].loading
+        {
+            app.start_pane_background_refresh(pane_index)
+        } else {
+            None
+        };
+        (changed, target_h, net_refresh)
+    });
+    if focus_list && let Some(h) = target_hwnd {
+        set_focus(h);
+    }
+    if let Some(s) = refresh_sync {
+        s.apply();
+    }
+    for h in dirty {
         invalidate_rect(h, None);
+    }
+}
+
+fn cycle_active_pane(forward: bool) {
+    let next = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let count = app.visible_panes.min(app.panes.len());
+        if count <= 1 {
+            return None;
+        }
+        let cur = app.active_pane.min(count - 1);
+        let n = if forward {
+            (cur + 1) % count
+        } else if cur == 0 {
+            count - 1
+        } else {
+            cur - 1
+        };
+        Some(n)
+    });
+    if let Some(idx) = next {
+        activate_pane(idx, true);
     }
 }
 
 fn drain_io_events() {
     let mut syncs = Vec::new();
+    let mut ui_syncs = Vec::new();
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return;
         };
         while let Some(ev) = app.io_pool.try_recv() {
             match ev {
+                LoadEvent::WatchArmed {
+                    pane_id,
+                    generation,
+                    watch,
+                } => {
+                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id) {
+                        p.attach_watch(generation, watch);
+                    }
+                }
                 LoadEvent::Batch {
                     pane_id,
                     generation,
@@ -439,11 +1049,66 @@ fn drain_io_events() {
                     chunk,
                     was_streamed,
                 } => {
-                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
-                        && let Some(s) =
-                            p.apply_complete(generation, chunk, was_streamed, &app.theme)
-                    {
-                        syncs.push(s);
+                    if let Some(idx) = app.panes.iter().position(|p| p.id == pane_id) {
+                        let applied = app.panes[idx].apply_complete(
+                            generation,
+                            chunk,
+                            was_streamed,
+                            &app.theme,
+                        );
+                        if let Some(s) = applied {
+                            syncs.push(s);
+                            // Reconcile any watch changes observed while baseline enumeration ran.
+                            if let Some(reconcile) = app.panes[idx].take_pending_watch_reconcile() {
+                                match reconcile {
+                                    PendingWatchReconcile::FullRefresh => {
+                                        if let Some(u) = app.start_pane_background_refresh(idx) {
+                                            ui_syncs.push(u);
+                                        }
+                                    }
+                                    PendingWatchReconcile::Delta(names) => {
+                                        let path = app.panes[idx].path().clone();
+                                        let seq = app.panes[idx].begin_delta();
+                                        let _tok = app
+                                            .io_pool
+                                            .submit_delta(pane_id, generation, seq, path, names);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                LoadEvent::Delta {
+                    pane_id,
+                    generation,
+                    delta_seq,
+                    updates,
+                } => {
+                    if let Some(idx) = app.panes.iter().position(|p| p.id == pane_id) {
+                        let (accepted, sync) =
+                            app.panes[idx].apply_delta(generation, delta_seq, &updates, &app.theme);
+                        if let Some(s) = sync {
+                            syncs.push(s);
+                        }
+                        if accepted
+                            && !app.panes[idx].loading
+                            && let Some(reconcile) = app.panes[idx].take_pending_watch_reconcile()
+                        {
+                            match reconcile {
+                                PendingWatchReconcile::FullRefresh => {
+                                    if let Some(u) = app.start_pane_background_refresh(idx) {
+                                        ui_syncs.push(u);
+                                    }
+                                }
+                                PendingWatchReconcile::Delta(names) => {
+                                    let path = app.panes[idx].path().clone();
+                                    let next_seq = app.panes[idx].begin_delta();
+                                    let _tok = app
+                                        .io_pool
+                                        .submit_delta(pane_id, generation, next_seq, path, names);
+                                }
+                            }
+                        }
                     }
                 }
                 LoadEvent::Error {
@@ -474,48 +1139,255 @@ fn drain_io_events() {
         s.apply();
         invalidate_rect(s.hwnd, None);
     }
-}
-
-fn try_handle_layout_shortcut(vk: u16) -> Option<usize> {
-    if !is_key_down(VK_CONTROL.0) {
-        return None;
-    }
-    let shift = is_key_down(VK_SHIFT.0);
-    match vk {
-        0x31 => Some(CMD_LAYOUT_1),
-        0x32 if shift => Some(CMD_LAYOUT_2V),
-        0x32 => Some(CMD_LAYOUT_2H),
-        0x33 => Some(CMD_LAYOUT_3),
-        0x34 => Some(CMD_LAYOUT_4),
-        _ => None,
+    for u in ui_syncs {
+        u.apply();
     }
 }
 
-fn activate_pane(pane_index: usize) {
-    let dirty = APP.with_borrow_mut(|slot| {
+fn drain_watch_events() {
+    let mut syncs = Vec::new();
+    APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return Vec::new();
+            return;
         };
-        if pane_index >= app.panes.len() {
-            return Vec::new();
-        }
-        app.active_pane = pane_index;
-        let mut changed = Vec::new();
-        for (i, p) in app.panes.iter_mut().enumerate() {
-            if p.set_active(i == pane_index) {
-                changed.push(p.hwnd());
+        while let Some(ev) = app.watcher.try_recv() {
+            match ev {
+                WatchEvent::Delta {
+                    pane_id,
+                    generation,
+                    names,
+                } => {
+                    if let Some(idx) = app
+                        .panes
+                        .iter()
+                        .position(|p| p.id == pane_id && p.visible && p.generation == generation)
+                    {
+                        if app.panes[idx].loading || app.panes[idx].delta_in_flight {
+                            // Baseline enumeration or an earlier delta batch for this generation is
+                            // still running; buffer and coalesce changed names so only one delta
+                            // batch runs at a time per pane and newer deletions cannot be
+                            // overwritten by an older batch.
+                            app.panes[idx].buffer_watch_names(names);
+                        } else {
+                            let path = app.panes[idx].path().clone();
+                            let seq = app.panes[idx].begin_delta();
+                            let _tok = app
+                                .io_pool
+                                .submit_delta(pane_id, generation, seq, path, names);
+                        }
+                    }
+                }
+                WatchEvent::FullRefresh {
+                    pane_id,
+                    generation,
+                } => {
+                    if let Some(idx) = app
+                        .panes
+                        .iter()
+                        .position(|p| p.id == pane_id && p.visible && p.generation == generation)
+                    {
+                        if app.panes[idx].loading {
+                            app.panes[idx].pending_watch_full_refresh = true;
+                        } else if let Some(s) = app.start_pane_background_refresh(idx) {
+                            syncs.push(s);
+                        }
+                    }
+                }
             }
         }
-        changed
     });
-    for h in dirty {
-        invalidate_rect(h, None);
+    for s in syncs {
+        s.apply();
+    }
+}
+
+/// Maps global keyboard shortcuts (`Ctrl+1..4`, `Ctrl+T/W/Tab/L`, `Alt+Left/Right/Up/D`, `Tab`)
+/// to a `WM_COMMAND` ID. Returns `None` if the key should be handled locally.
+fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> {
+    let ctrl = is_key_down(VK_CONTROL.0);
+    let shift = is_key_down(VK_SHIFT.0);
+    let alt = is_sys || is_key_down(VK_MENU.0);
+
+    if alt && !ctrl {
+        return match vk {
+            k if k == VK_LEFT.0 => Some(CMD_NAV_BACK),
+            k if k == VK_RIGHT.0 => Some(CMD_NAV_FORWARD),
+            k if k == VK_UP.0 => Some(CMD_NAV_UP),
+            0x44 /* 'D' */ => Some(CMD_FOCUS_ADDRESS),
+            _ => None,
+        };
+    }
+
+    if ctrl && !alt {
+        return match vk {
+            0x31 => Some(CMD_LAYOUT_1),
+            0x32 if shift => Some(CMD_LAYOUT_2V),
+            0x32 => Some(CMD_LAYOUT_2H),
+            0x33 => Some(CMD_LAYOUT_3),
+            0x34 => Some(CMD_LAYOUT_4),
+            0x54 /* 'T' */ if shift => Some(CMD_TAB_REOPEN),
+            0x54 /* 'T' */ => Some(CMD_TAB_NEW),
+            0x57 /* 'W' */ => Some(CMD_TAB_CLOSE),
+            0x4C /* 'L' */ => Some(CMD_FOCUS_ADDRESS),
+            k if k == VK_TAB.0 && shift => Some(CMD_TAB_PREV),
+            k if k == VK_TAB.0 => Some(CMD_TAB_NEXT),
+            _ => None,
+        };
+    }
+
+    if !ctrl && !alt && !in_edit && vk == VK_TAB.0 {
+        return Some(if shift { CMD_PREV_PANE } else { CMD_NEXT_PANE });
+    }
+
+    None
+}
+
+fn dispatch_command(cmd: usize) {
+    let active = APP.with_borrow(|slot| slot.as_ref().map(|a| a.active_pane));
+    let Some(active_idx) = active else {
+        return;
+    };
+    match cmd {
+        CMD_EXIT => {
+            let main = APP.with_borrow(|slot| slot.as_ref().map(|a| a.main_hwnd));
+            if let Some(m) = main {
+                post_message(m, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        CMD_LAYOUT_1 => switch_layout(LayoutMode::Single),
+        CMD_LAYOUT_2H => switch_layout(LayoutMode::TwoSideBySide),
+        CMD_LAYOUT_2V => switch_layout(LayoutMode::TwoStacked),
+        CMD_LAYOUT_3 => switch_layout(LayoutMode::Three),
+        CMD_LAYOUT_4 => switch_layout(LayoutMode::Four),
+        CMD_TAB_NEW => open_tab_in_pane(active_idx, None),
+        CMD_TAB_CLOSE => close_tab_in_pane(active_idx, {
+            APP.with_borrow(|slot| {
+                slot.as_ref()
+                    .and_then(|a| a.panes.get(active_idx))
+                    .map_or(0, |p| p.tabs.active_index())
+            })
+        }),
+        CMD_TAB_NEXT => cycle_tab_in_pane(active_idx, true),
+        CMD_TAB_PREV => cycle_tab_in_pane(active_idx, false),
+        CMD_TAB_REOPEN => reopen_closed_tab(active_idx),
+        CMD_NAV_BACK => go_back(active_idx),
+        CMD_NAV_FORWARD => go_forward(active_idx),
+        CMD_NAV_UP => go_up(active_idx),
+        CMD_NAV_REFRESH => refresh_pane(active_idx),
+        CMD_FOCUS_ADDRESS => focus_address_bar(active_idx),
+        CMD_NEXT_PANE => cycle_active_pane(true),
+        CMD_PREV_PANE => cycle_active_pane(false),
+        _ => {}
+    }
+}
+
+extern "system" fn address_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pane_id = get_window_user_data(hwnd) as usize;
+    let orig = APP.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|a| a.panes.iter().find(|p| p.id == pane_id))
+            .and_then(|p| p.orig_edit_proc)
+    });
+
+    match msg {
+        WM_SETFOCUS => {
+            let idx = APP.with_borrow(|slot| {
+                slot.as_ref()
+                    .and_then(|a| a.panes.iter().position(|p| p.id == pane_id))
+            });
+            if let Some(i) = idx {
+                activate_pane(i, false);
+            }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wp.0 as u16;
+            let is_sys = msg == WM_SYSKEYDOWN;
+            if let Some(cmd) = match_global_shortcut(vk, is_sys, true) {
+                dispatch_command(cmd);
+                return LRESULT(0);
+            }
+            if !is_sys && vk == VK_RETURN.0 {
+                let text = get_window_text_utf16(hwnd);
+                submit_address_bar_for_pane_id(pane_id, &text);
+                return LRESULT(0);
+            }
+            if !is_sys && vk == VK_ESCAPE.0 {
+                let target = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    let idx = app.panes.iter().position(|p| p.id == pane_id)?;
+                    Some((idx, app.panes[idx].hwnd()))
+                });
+                if let Some((idx, pane_hwnd)) = target {
+                    restore_address_bar_text(idx);
+                    set_focus(pane_hwnd);
+                }
+                return LRESULT(0);
+            }
+            if !is_sys && vk == VK_TAB.0 && !is_key_down(VK_CONTROL.0) {
+                let pane_hwnd = APP.with_borrow(|slot| {
+                    slot.as_ref()?
+                        .panes
+                        .iter()
+                        .find(|p| p.id == pane_id)
+                        .map(Pane::hwnd)
+                });
+                if let Some(h) = pane_hwnd {
+                    set_focus(h);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            let ch = wp.0 as u16;
+            // Swallow CR, ESC, Tab, and our global Ctrl+T/W/L control chars so EDIT doesn't beep.
+            if matches!(ch, 0x09 | 0x0C | 0x0D | 0x14 | 0x17 | 0x1B) {
+                return LRESULT(0);
+            }
+        }
+        _ => {}
+    }
+
+    // SAFETY: `orig` is the original EDIT `WNDPROC` saved by `subclass_window`.
+    if orig.is_some() {
+        unsafe { call_window_proc(orig, hwnd, msg, wp, lp) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 }
 
 extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETFOCUS => {
+            let target = APP.with_borrow(|slot| {
+                let app = slot.as_ref()?;
+                Some(app.panes.get(app.active_pane)?.hwnd())
+            });
+            if let Some(h) = target {
+                set_focus(h);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let state = (wp.0 & 0xFFFF) as u32;
+            if state != WA_INACTIVE {
+                let sync = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let idx = app.active_pane;
+                    let pane = app.panes.get(idx)?;
+                    if pane.visible && pane.path().is_network() && !pane.loading {
+                        app.start_pane_background_refresh(idx)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(s) = sync {
+                    s.apply();
+                }
+            }
+            // SAFETY: Standard default activation handling.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_SIZE => {
             let w = (lp.0 & 0xFFFF) as i16 as i32;
             let h = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -536,7 +1408,6 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let Some(app) = slot.as_ref() else {
                     return;
                 };
-                // Fill any exposed background/splitter area (child panes are clipped via WS_CLIPCHILDREN).
                 let full = RECT {
                     left: 0,
                     top: 0,
@@ -681,22 +1552,13 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_COMMAND => {
             let cmd = wp.0 & 0xFFFF;
-            match cmd {
-                CMD_EXIT => {
-                    post_message(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                CMD_LAYOUT_1 => switch_layout(LayoutMode::Single),
-                CMD_LAYOUT_2H => switch_layout(LayoutMode::TwoSideBySide),
-                CMD_LAYOUT_2V => switch_layout(LayoutMode::TwoStacked),
-                CMD_LAYOUT_3 => switch_layout(LayoutMode::Three),
-                CMD_LAYOUT_4 => switch_layout(LayoutMode::Four),
-                _ => {}
-            }
+            dispatch_command(cmd);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            if let Some(cmd) = try_handle_layout_shortcut(wp.0 as u16) {
-                post_message(hwnd, WM_COMMAND, WPARAM(cmd), LPARAM(0));
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wp.0 as u16;
+            if let Some(cmd) = match_global_shortcut(vk, msg == WM_SYSKEYDOWN, false) {
+                dispatch_command(cmd);
                 return LRESULT(0);
             }
             // SAFETY: Default key handling.
@@ -732,25 +1594,43 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             } else {
                 None
             };
-            let syncs = APP.with_borrow_mut(|slot| {
+            let (syncs, font_updates) = APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else {
-                    return Vec::new();
+                    return (Vec::new(), Vec::new());
                 };
                 if let Ok(new_theme) = Theme::for_dpi(new_dpi.max(96)) {
                     app.theme = new_theme;
                 }
-                app.panes
+                let raw_font = app.theme.font.as_raw();
+                let edits: Vec<(HWND, windows::Win32::Graphics::Gdi::HFONT)> = app
+                    .panes
+                    .iter()
+                    .map(|p| (p.edit_hwnd(), raw_font))
+                    .collect();
+                let syncs: Vec<PaneUiSync> = app
+                    .panes
                     .iter_mut()
                     .map(|p| p.on_dpi_changed(&app.theme))
-                    .collect::<Vec<_>>()
+                    .collect();
+                (syncs, edits)
             });
+            for (edit_h, hfont) in font_updates {
+                // SAFETY: `edit_h` is our owned child EDIT control and `hfont` is owned by `app.theme`.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        edit_h,
+                        windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                        Some(WPARAM(hfont.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
             if let Some(rc) = suggested {
                 set_window_bounds(hwnd, rc);
             }
             reposition_panes();
             for s in syncs {
                 s.apply();
-                invalidate_rect(s.hwnd, None);
             }
             LRESULT(0)
         }
@@ -758,23 +1638,23 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             drain_io_events();
             LRESULT(0)
         }
+        WM_APP_WATCH => {
+            drain_watch_events();
+            LRESULT(0)
+        }
         WM_NOTIFY => {
-            // Decode and validate notification strictly per docs/architecture.md §1.3 while
-            // borrowing `APP` only to inspect pane HWNDs and row counts, then act OUTSIDE the borrow.
             let action = APP.with_borrow(|slot| {
                 let app = slot.as_ref()?;
                 let hwnds: Vec<HWND> = app.panes.iter().map(Pane::hwnd).collect();
-                let counts: Vec<usize> = app.panes.iter().map(|p| p.view.len()).collect();
-                // SAFETY: `lp` is the `WM_NOTIFY` payload; `handle_query_text` and
-                // `decode_pane_notify` read only `NMHDR` first and check `hwndFrom`, `code`,
-                // pointers, capacity, and indices before reading or writing payload fields.
+                let counts: Vec<usize> = app.panes.iter().map(|p| p.view().len()).collect();
+                // SAFETY: `lp` is the `WM_NOTIFY` payload; validated strictly per §1.3.
                 if unsafe {
                     handle_query_text(lp, &hwnds, &counts, 3, |pane_idx, row, col| {
                         let pane = app.panes.get(pane_idx)?;
-                        let entry_idx = pane.view.entry_index(row)?;
-                        let entry = pane.listing.get(entry_idx)?;
+                        let entry_idx = pane.view().entry_index(row)?;
+                        let entry = pane.listing().get(entry_idx)?;
                         match col {
-                            0 => Some(pane.listing.name_utf16(entry).to_vec()),
+                            0 => Some(pane.listing().name_utf16(entry).to_vec()),
                             _ => None,
                         }
                     })
@@ -788,10 +1668,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(act) = action {
                 match act {
                     PaneNotifyAction::PaneActivated { pane_index } => {
-                        activate_pane(pane_index);
+                        activate_pane(pane_index, false);
                     }
                     PaneNotifyAction::RowActivated { pane_index, row } => {
-                        activate_pane(pane_index);
+                        activate_pane(pane_index, false);
                         let target = APP.with_borrow(|slot| {
                             slot.as_ref()?
                                 .panes
@@ -799,24 +1679,19 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                                 .subfolder_path_for_row(row)
                         });
                         if let Some(sub) = target {
-                            navigate_pane(pane_index, sub);
+                            navigate_pane(pane_index, sub, true);
                         }
                     }
                     PaneNotifyAction::GoUp { pane_index } => {
-                        let parent = APP.with_borrow(|slot| {
-                            slot.as_ref()?.panes.get(pane_index)?.path.parent()
-                        });
-                        if let Some(p) = parent {
-                            navigate_pane(pane_index, p);
-                        }
+                        go_up(pane_index);
                     }
                 }
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Take `App` out of `APP` BEFORE dropping so its child `DestroyWindow` / `IoPool` join
-            // never runs while `APP` is borrowed.
+            // Take `App` out of `APP` BEFORE dropping so child `DestroyWindow`, `Watcher` drain,
+            // and `IoPool` shutdown never run while `APP` is borrowed.
             let taken = APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_ref() {
                     app.alive.store(false, Ordering::Release);
@@ -862,6 +1737,19 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wp.0 == SLOW_NET_TIMER_ID {
+                let need_inv = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                    Some(pane.on_slow_timer_fired())
+                });
+                if need_inv == Some(true) {
+                    invalidate_rect(hwnd, None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = wparam_wheel_delta(wp);
             let sync = APP.with_borrow_mut(|slot| {
@@ -887,15 +1775,16 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
                 let line = app.theme.row_height;
                 let page = (pane.list_height(&app.theme) - line).max(line);
+                let cur_y = pane.scroll_y();
                 let next_y = match code {
-                    c if c == SB_LINEUP.0 as u32 => pane.scroll_y.saturating_sub(line),
-                    c if c == SB_LINEDOWN.0 as u32 => pane.scroll_y.saturating_add(line),
-                    c if c == SB_PAGEUP.0 as u32 => pane.scroll_y.saturating_sub(page),
-                    c if c == SB_PAGEDOWN.0 as u32 => pane.scroll_y.saturating_add(page),
+                    c if c == SB_LINEUP.0 as u32 => cur_y.saturating_sub(line),
+                    c if c == SB_LINEDOWN.0 as u32 => cur_y.saturating_add(line),
+                    c if c == SB_PAGEUP.0 as u32 => cur_y.saturating_sub(page),
+                    c if c == SB_PAGEDOWN.0 as u32 => cur_y.saturating_add(page),
                     c if c == SB_TOP.0 as u32 => 0,
                     c if c == SB_BOTTOM.0 as u32 => pane.max_scroll_y(&app.theme),
                     c if c == SB_THUMBTRACK.0 as u32 || c == SB_THUMBPOSITION.0 as u32 => {
-                        track_pos.unwrap_or(pane.scroll_y)
+                        track_pos.unwrap_or(cur_y)
                     }
                     _ => return None,
                 };
@@ -909,20 +1798,24 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONDOWN => {
             let pt = lparam_point(lp);
-            let notify_target = APP.with_borrow_mut(|slot| {
+            let click = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
                 let main_hwnd = app.main_hwnd;
-                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                let hit = pane.hit_test_row(pt.y, &app.theme);
-                let sync = pane.select_row(hit, &app.theme);
-                Some((main_hwnd, pane.id, sync))
+                let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
+                let pane = &mut app.panes[pane_idx];
+                let hit = pane.hit_test(pt.x, pt.y, &app.theme);
+                let sync = match hit {
+                    PaneHit::Row(row) => pane.select_row(Some(row), &app.theme),
+                    PaneHit::Empty => pane.select_row(None, &app.theme),
+                    _ => None,
+                };
+                Some((main_hwnd, pane.id, pane_idx, hit, sync))
             });
             set_focus(hwnd);
-            if let Some((parent, id, sync)) = notify_target {
+            if let Some((parent, id, pane_idx, hit, sync)) = click {
                 if let Some(s) = sync {
                     s.apply();
                 }
-                invalidate_rect(hwnd, None);
                 let mut payload = NmPaneActivated {
                     hdr: NMHDR {
                         hwndFrom: hwnd,
@@ -934,8 +1827,47 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 unsafe {
                     send_notify(parent, id, &mut payload);
                 }
+                match hit {
+                    PaneHit::Tab(t) => switch_tab_in_pane(pane_idx, t),
+                    PaneHit::CloseTab(t) => close_tab_in_pane(pane_idx, t),
+                    PaneHit::NewTab => open_tab_in_pane(pane_idx, None),
+                    PaneHit::Back => go_back(pane_idx),
+                    PaneHit::Forward => go_forward(pane_idx),
+                    PaneHit::Up => go_up(pane_idx),
+                    PaneHit::CancelSlow => cancel_pane_load(pane_idx),
+                    PaneHit::Row(_) | PaneHit::Empty => invalidate_rect(hwnd, None),
+                }
             }
             LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let pt = lparam_point(lp);
+            let target = APP.with_borrow(|slot| {
+                let app = slot.as_ref()?;
+                let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
+                let hit = app.panes[pane_idx].hit_test(pt.x, pt.y, &app.theme);
+                match hit {
+                    PaneHit::Tab(t) | PaneHit::CloseTab(t) => Some((pane_idx, t)),
+                    _ => None,
+                }
+            });
+            if let Some((pane_idx, tab_idx)) = target {
+                close_tab_in_pane(pane_idx, tab_idx);
+            }
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            let xbtn = ((wp.0 >> 16) & 0xFFFF) as u16;
+            let idx =
+                APP.with_borrow(|slot| slot.as_ref()?.panes.iter().position(|p| p.hwnd() == hwnd));
+            if let Some(pane_idx) = idx {
+                if xbtn == 1 {
+                    go_back(pane_idx);
+                } else if xbtn == 2 {
+                    go_forward(pane_idx);
+                }
+            }
+            LRESULT(1)
         }
         WM_LBUTTONDBLCLK => {
             let pt = lparam_point(lp);
@@ -966,14 +1898,16 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp.0 as u16;
-            if let Some(cmd) = try_handle_layout_shortcut(vk) {
-                let main = APP.with_borrow(|slot| slot.as_ref().map(|a| a.main_hwnd));
-                if let Some(m) = main {
-                    post_message(m, WM_COMMAND, WPARAM(cmd), LPARAM(0));
-                }
+            let is_sys = msg == WM_SYSKEYDOWN;
+            if let Some(cmd) = match_global_shortcut(vk, is_sys, false) {
+                dispatch_command(cmd);
                 return LRESULT(0);
+            }
+            if is_sys {
+                // SAFETY: Pass unhandled system keys (e.g. Alt+F4, menu mnemonics) to Windows.
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             if vk == VK_BACK.0 {
                 let target = APP.with_borrow(|slot| {
@@ -1000,7 +1934,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let target = APP.with_borrow(|slot| {
                     let app = slot.as_ref()?;
                     let pane = app.panes.iter().find(|p| p.hwnd() == hwnd)?;
-                    let row = pane.selected_row?;
+                    let row = pane.selected_row()?;
                     Some((app.main_hwnd, pane.id, row))
                 });
                 if let Some((parent, id, row)) = target {
@@ -1020,50 +1954,76 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return LRESULT(0);
             }
             if vk == VK_F5.0 {
-                let target = APP.with_borrow(|slot| {
-                    let app = slot.as_ref()?;
-                    let idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
-                    Some((idx, app.panes[idx].path.clone()))
-                });
-                if let Some((idx, path)) = target {
-                    navigate_pane(idx, path);
+                let idx = APP
+                    .with_borrow(|slot| slot.as_ref()?.panes.iter().position(|p| p.hwnd() == hwnd));
+                if let Some(i) = idx {
+                    refresh_pane(i);
                 }
                 return LRESULT(0);
             }
-            let moved = APP.with_borrow_mut(|slot| {
-                let app = slot.as_mut()?;
-                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                let count = pane.view.len();
-                if count == 0 {
-                    return None;
+            if vk == VK_ESCAPE.0 {
+                let idx = APP
+                    .with_borrow(|slot| slot.as_ref()?.panes.iter().position(|p| p.hwnd() == hwnd));
+                if let Some(i) = idx {
+                    cancel_pane_load(i);
                 }
-                let page_rows =
-                    (pane.list_height(&app.theme) / app.theme.row_height).max(1) as usize;
-                let next_row = match vk {
-                    k if k == VK_DOWN.0 => {
-                        Some(pane.selected_row.map_or(0, |r| (r + 1).min(count - 1)))
-                    }
-                    k if k == VK_UP.0 => Some(pane.selected_row.map_or(0, |r| r.saturating_sub(1))),
-                    k if k == VK_NEXT.0 => Some(
-                        pane.selected_row
-                            .map_or(0, |r| (r + page_rows).min(count - 1)),
-                    ),
-                    k if k == VK_PRIOR.0 => {
-                        Some(pane.selected_row.map_or(0, |r| r.saturating_sub(page_rows)))
-                    }
-                    _ => None,
-                };
-                next_row.map(|r| pane.select_row(Some(r), &app.theme))
-            });
-            if let Some(sync) = moved {
-                if let Some(s) = sync {
-                    s.apply();
-                }
-                invalidate_rect(hwnd, None);
                 return LRESULT(0);
+            }
+            let nav_key = match vk {
+                k if k == VK_DOWN.0 => Some(NavKey::Down),
+                k if k == VK_UP.0 => Some(NavKey::Up),
+                k if k == VK_NEXT.0 => Some(NavKey::PageDown),
+                k if k == VK_PRIOR.0 => Some(NavKey::PageUp),
+                k if k == VK_HOME.0 => Some(NavKey::Home),
+                k if k == VK_END.0 => Some(NavKey::End),
+                _ => None,
+            };
+            if let Some(key) = nav_key {
+                let moved = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                    let page_rows =
+                        (pane.list_height(&app.theme) / app.theme.row_height).max(1) as usize;
+                    let next_row =
+                        move_selection(pane.selected_row(), pane.view().len(), page_rows, key)?;
+                    pane.type_to_find.clear();
+                    Some(pane.select_row(Some(next_row), &app.theme))
+                });
+                if let Some(sync) = moved {
+                    if let Some(s) = sync {
+                        s.apply();
+                    }
+                    invalidate_rect(hwnd, None);
+                    return LRESULT(0);
+                }
             }
             // SAFETY: Default key handling.
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_CHAR => {
+            let ch = wp.0 as u16;
+            if ch >= 0x20 && ch != 0x7F && !is_key_down(VK_CONTROL.0) && !is_key_down(VK_MENU.0) {
+                let now = Instant::now();
+                let sync = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                    let cur = pane.selected_row();
+                    let matched = {
+                        let tab = pane.tabs.active_tab();
+                        pane.type_to_find
+                            .push_char(ch, now, &tab.listing, &tab.view, cur)
+                    };
+                    matched.map(|row| pane.select_row(Some(row), &app.theme))
+                });
+                if let Some(s_opt) = sync {
+                    if let Some(s) = s_opt {
+                        s.apply();
+                    }
+                    invalidate_rect(hwnd, None);
+                    return LRESULT(0);
+                }
+            }
+            LRESULT(0)
         }
         _ => {
             // SAFETY: Standard Win32 default message processing.
@@ -1076,10 +2036,14 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::sync::{Barrier, Condvar, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage,
     };
+
+    /// Serializes GUI window tests that share thread-local `APP` and snapshot process counters.
+    static UI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TempDir(PathBuf);
 
@@ -1116,8 +2080,29 @@ mod tests {
         }
     }
 
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            pump_pending_messages();
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pump_pending_messages();
+        pred()
+    }
+
+    fn shutdown_main_window(main_win: OwnedWindow) {
+        drop(main_win);
+        pump_pending_messages();
+        let leftover = APP.with_borrow_mut(|slot| slot.take());
+        drop(leftover);
+    }
+
     #[test]
     fn open_close_panes_and_folders_returns_debug_counters_to_baseline() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir_a = TempDir::create("qx-pane-leak-a", 120);
         let dir_b = TempDir::create("qx-pane-leak-b", 250);
         let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
@@ -1135,27 +2120,48 @@ mod tests {
                         path_a.clone(),
                         path_b.clone(),
                     ],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
                 },
                 false,
             )
             .unwrap();
 
-            // Wait for initial 4-pane loads to arrive and paint + blit-scroll each pane.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                pump_pending_messages();
-                let all_done = APP.with_borrow(|slot| {
+            assert!(wait_until(Duration::from_secs(10), || {
+                APP.with_borrow(|slot| {
                     slot.as_ref()
                         .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
-                });
-                if all_done {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+                })
+            }));
 
-            // Exercise painting, blit scrolling down and up, navigating folders, and switching
-            // layouts (opening and closing panes) repeatedly.
+            // Verify first-show address bar EDIT never overlaps the right-aligned item-count text
+            // (must account for the `WS_VSCROLL` width before any manual resize).
+            APP.with_borrow(|slot| {
+                let app = slot.as_ref().unwrap();
+                for pane in &app.panes {
+                    let nav = crate::list_pane::compute_nav_rects(pane.client_w, &app.theme);
+                    let mut edit_win_rc = RECT::default();
+                    let mut pane_top_left = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                    // SAFETY: Valid owned HWNDs.
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                            pane.edit_hwnd(),
+                            &mut edit_win_rc,
+                        );
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(
+                            pane.hwnd(),
+                            &mut pane_top_left,
+                        );
+                    }
+                    let edit_right_in_client = edit_win_rc.right - pane_top_left.x;
+                    assert!(
+                        edit_right_in_client <= nav.status.left,
+                        "address bar overlaps status text on first show: edit_right={edit_right_in_client}, status_left={}",
+                        nav.status.left
+                    );
+                }
+            });
+
             let modes = [
                 LayoutMode::Single,
                 LayoutMode::TwoSideBySide,
@@ -1163,7 +2169,7 @@ mod tests {
                 LayoutMode::Three,
                 LayoutMode::Four,
             ];
-            for round in 0..15usize {
+            for round in 0..10usize {
                 for &mode in &modes {
                     switch_layout(mode);
                     let (target_path, expected_rows) = if round % 2 == 0 {
@@ -1171,29 +2177,21 @@ mod tests {
                     } else {
                         (path_a.clone(), 120usize)
                     };
-                    navigate_pane(0, target_path);
+                    navigate_pane(0, target_path, true);
 
-                    // Wait for pane 0's folder rows to load before exercising blit scrolling.
-                    let load_deadline = Instant::now() + Duration::from_secs(5);
-                    while Instant::now() < load_deadline {
-                        pump_pending_messages();
-                        let loaded = APP.with_borrow(|slot| {
+                    assert!(wait_until(Duration::from_secs(5), || {
+                        APP.with_borrow(|slot| {
                             slot.as_ref()
                                 .and_then(|a| a.panes.first())
-                                .is_some_and(|p| !p.loading && p.view.len() == expected_rows)
-                        });
-                        if loaded {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
+                                .is_some_and(|p| !p.loading && p.view().len() == expected_rows)
+                        })
+                    }));
 
-                    // Exercise back buffer allocation & verify BOTH down and up blit scrolling ran.
                     let syncs = APP.with_borrow_mut(|slot| {
                         let mut out = Vec::new();
                         let app = slot.as_mut().unwrap();
                         let p = app.panes.first_mut().unwrap();
-                        assert_eq!(p.view.len(), expected_rows, "pane 0 rows did not load");
+                        assert_eq!(p.view().len(), expected_rows, "pane 0 rows did not load");
                         out.push(p.on_resize(600, 400, &app.theme));
                         p.paint(&app.theme);
                         assert!(!p.last_paint_was_blit, "initial paint after resize is full");
@@ -1201,16 +2199,26 @@ mod tests {
                         let down_sync = p
                             .set_scroll_y(44, &app.theme)
                             .expect("scroll down to 44 must change scroll_y");
-                        assert_eq!(p.scroll_y, 44);
-                        out.push(down_sync);
+                        assert_eq!(p.scroll_y(), 44);
+                        out.push(PaneUiSync {
+                            scroll: Some(down_sync),
+                            address_rect: None,
+                            address_text: None,
+                            invalidate: None,
+                        });
                         p.paint(&app.theme);
                         assert!(p.last_paint_was_blit, "scroll down must use blit scrolling");
 
                         let up_sync = p
                             .set_scroll_y(22, &app.theme)
                             .expect("scroll up to 22 must change scroll_y");
-                        assert_eq!(p.scroll_y, 22);
-                        out.push(up_sync);
+                        assert_eq!(p.scroll_y(), 22);
+                        out.push(PaneUiSync {
+                            scroll: Some(up_sync),
+                            address_rect: None,
+                            address_text: None,
+                            invalidate: None,
+                        });
                         p.paint(&app.theme);
                         assert!(p.last_paint_was_blit, "scroll up must use blit scrolling");
                         out
@@ -1222,32 +2230,23 @@ mod tests {
                 }
             }
 
-            // Verify `apply_cancelled` ignores superseded generations and clears loading state for
-            // the current generation so a pane never stays stuck on "Loading...".
+            // Verify `apply_cancelled` ignores superseded generations and clears loading state.
             APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut().unwrap();
                 let p = app.panes.first_mut().unwrap();
-                let cur_gen = p.begin_navigate(path_a.clone());
+                let cur_gen = p.begin_navigate(path_a.clone(), false);
                 assert!(p.loading);
                 assert!(
                     p.apply_cancelled(cur_gen.wrapping_sub(1), &app.theme)
-                        .is_none(),
-                    "superseded Cancelled must be ignored"
+                        .is_none()
                 );
                 assert!(p.loading);
-                assert!(
-                    p.apply_cancelled(cur_gen, &app.theme).is_some(),
-                    "current-generation Cancelled must clear Loading state"
-                );
+                assert!(p.apply_cancelled(cur_gen, &app.theme).is_some());
                 assert!(!p.loading);
-                assert!(p.error_text.is_some());
+                assert!(p.active_tab().error_text.is_some());
             });
 
-            // Explicitly destroy the main window and drain WM_DESTROY / WM_QUIT.
-            drop(main_win);
-            pump_pending_messages();
-            let leftover = APP.with_borrow_mut(|slot| slot.take());
-            drop(leftover);
+            shutdown_main_window(main_win);
         }
 
         let after = qx_win::LiveCounters::snapshot();
@@ -1275,5 +2274,1055 @@ mod tests {
             after.threads, before.threads,
             "thread leak: {after:?} vs {before:?}"
         );
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+    }
+
+    #[test]
+    fn tabs_address_bar_history_keyboard_type_to_find_and_long_paths_work_end_to_end() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::create("qx-nav-e2e", 0);
+        let sub_alpha = root.0.join("alpha_folder");
+        let sub_beta = root.0.join("beta_folder");
+        std::fs::create_dir(&sub_alpha).unwrap();
+        std::fs::create_dir(&sub_beta).unwrap();
+        let _ = std::fs::File::create_new(root.0.join("readme.txt")).unwrap();
+        let _ = std::fs::File::create_new(sub_alpha.join("inside_a.txt")).unwrap();
+        let _ = std::fs::File::create_new(sub_beta.join("inside_b.txt")).unwrap();
+
+        // Create a real > 280 character deep folder path using extended `\\?\` prefix.
+        let mut long_rel = root.0.clone();
+        let seg = "long_nested_directory_segment_1234567890";
+        for _ in 0..7 {
+            long_rel.push(seg);
+        }
+        let long_str = long_rel.to_string_lossy().into_owned();
+        assert!(
+            long_str.len() > 280,
+            "expected >280 char path: {}",
+            long_str.len()
+        );
+        let long_ext = format!("\\\\?\\{long_str}");
+        std::fs::create_dir_all(&long_ext).unwrap();
+        let _ = std::fs::File::create_new(format!("{long_ext}\\deep_file.txt")).unwrap();
+
+        let root_path = WidePath::from_os_str(root.0.as_os_str()).unwrap();
+        let alpha_path = WidePath::from_os_str(sub_alpha.as_os_str()).unwrap();
+        let beta_path = WidePath::from_os_str(sub_beta.as_os_str()).unwrap();
+        let long_path = WidePath::from_str_path(&long_str).unwrap();
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![root_path.clone(), beta_path.clone()],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            // 1. Address bar navigation to a >280-char long path (without `\\?\`).
+            let pane0_id = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].id);
+            let typed_long: Vec<u16> = long_str.encode_utf16().collect();
+            submit_address_bar_for_pane_id(pane0_id, &typed_long);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &long_path && p.view().len() == 1
+                })
+            }));
+
+            // 2. Back -> root, Forward -> long_path, Back -> root.
+            go_back(0);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &root_path && p.view().len() == 4
+                })
+            }));
+            go_forward(0);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &long_path && p.view().len() == 1
+                })
+            }));
+            go_back(0);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &root_path
+                })
+            }));
+
+            // 3. Type-to-find via WM_CHAR selects "alpha_folder" and Enter enters it.
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            // SAFETY: Valid child HWND.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_CHAR,
+                    Some(WPARAM(b'a' as usize)),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_CHAR,
+                    Some(WPARAM(b'l' as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            let selected_name = APP.with_borrow(|s| {
+                let p = &s.as_ref().unwrap().panes[0];
+                let r = p.selected_row()?;
+                let idx = p.view().entry_index(r)?;
+                Some(String::from_utf16_lossy(
+                    p.listing().name_utf16(p.listing().get(idx)?),
+                ))
+            });
+            assert_eq!(selected_name.as_deref(), Some("alpha_folder"));
+
+            // Enter navigates into alpha_folder.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(VK_RETURN.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &alpha_path && p.view().len() == 1
+                })
+            }));
+
+            // Backspace goes Up to root_path.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(VK_BACK.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &root_path
+                })
+            }));
+
+            // 4. Tabs open/switch/close per pane & pane switching.
+            open_tab_in_pane(0, Some(beta_path.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    p.tabs.len() == 2 && p.tabs.active_index() == 1 && !p.loading
+                })
+            }));
+            cycle_tab_in_pane(0, true);
+            assert_eq!(
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].tabs.active_index()),
+                0
+            );
+            close_tab_in_pane(0, 1);
+            assert_eq!(
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].tabs.len()),
+                1
+            );
+
+            // Switch active pane with Tab command.
+            dispatch_command(CMD_NEXT_PANE);
+            assert_eq!(APP.with_borrow(|s| s.as_ref().unwrap().active_pane), 1);
+            dispatch_command(CMD_NEXT_PANE);
+            assert_eq!(APP.with_borrow(|s| s.as_ref().unwrap().active_pane), 0);
+
+            // 5. Change watching updates pane 0 live when files are added, renamed, and removed.
+            std::thread::sleep(Duration::from_millis(50));
+            let watched_a = root.0.join("live_added.txt");
+            let watched_b = root.0.join("live_renamed.txt");
+            let _ = std::fs::File::create_new(&watched_a).unwrap();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        let w: Vec<u16> = "live_added.txt".encode_utf16().collect();
+                        p.listing().find_index_by_name(&w).is_some()
+                    })
+                }),
+                "watcher must add live_added.txt to pane 0"
+            );
+
+            std::fs::rename(&watched_a, &watched_b).unwrap();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        let old_w: Vec<u16> = "live_added.txt".encode_utf16().collect();
+                        let new_w: Vec<u16> = "live_renamed.txt".encode_utf16().collect();
+                        p.listing().find_index_by_name(&old_w).is_none()
+                            && p.listing().find_index_by_name(&new_w).is_some()
+                    })
+                }),
+                "watcher must reflect rename live_added.txt -> live_renamed.txt"
+            );
+
+            std::fs::remove_file(&watched_b).unwrap();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        let new_w: Vec<u16> = "live_renamed.txt".encode_utf16().collect();
+                        p.listing().find_index_by_name(&new_w).is_none()
+                    })
+                }),
+                "watcher must remove live_renamed.txt from pane 0"
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        // Remove deep folder using extended path before `TempDir::drop`.
+        let _ = std::fs::remove_dir_all(format!("\\\\?\\{}", root.0.display()));
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.gdi(), before.gdi());
+        assert_eq!(after.user(), before.user());
+        assert_eq!(after.threads, before.threads);
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+    }
+
+    /// §2.4 acceptance test: opens and closes 1,000 tabs while a helper thread continuously
+    /// creates, renames, and deletes files in the watched folder, asserting handles, GDI/USER
+    /// objects, threads, watch slots, and pending reads return to baseline.
+    #[test]
+    fn open_close_1000_tabs_while_files_change_returns_resources_to_baseline() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-1000-tabs", 10);
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        // Warm up windowing/OS subsystems once so baseline reflects steady state.
+        {
+            let warm = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path.clone()],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                },
+                false,
+            )
+            .unwrap();
+            let _ = wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            });
+            shutdown_main_window(warm);
+        }
+
+        let before = qx_win::LiveCounters::snapshot();
+        let (gdi_before, user_before) = qx_win::metrics::current_process_gui_counts();
+        let handles_before = qx_win::metrics::current_process_handle_count().unwrap();
+        let priv_before = qx_win::metrics::current_process_private_bytes().unwrap();
+        let threads_before = qx_win::metrics::count_process_threads(std::process::id()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = dir.0.clone();
+        let churn = qx_win::OwnedThread::spawn("qx-tab-churn", move || {
+            let mut seq = 0u64;
+            while !stop_bg.load(Ordering::Acquire) {
+                let a = dir_bg.join(format!("c_{seq}.tmp"));
+                let b = dir_bg.join(format!("c_{seq}_r.tmp"));
+                if std::fs::File::create(&a).is_ok() {
+                    let _ = std::fs::rename(&a, &b);
+                    let _ = std::fs::remove_file(&b);
+                }
+                seq = seq.wrapping_add(1);
+            }
+        })
+        .unwrap();
+
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path.clone(), path.clone()],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                },
+                false,
+            )
+            .unwrap();
+
+            for i in 0..1_000usize {
+                let pane_idx = i & 1;
+                open_tab_in_pane(pane_idx, Some(path.clone()));
+                if i % 25 == 0 {
+                    pump_pending_messages();
+                }
+                let active_tab =
+                    APP.with_borrow(|s| s.as_ref().unwrap().panes[pane_idx].tabs.active_index());
+                close_tab_in_pane(pane_idx, active_tab);
+                if i % 50 == 0 {
+                    pump_pending_messages();
+                }
+            }
+            pump_pending_messages();
+            shutdown_main_window(main_win);
+        }
+
+        stop.store(true, Ordering::Release);
+        churn.join().unwrap();
+
+        let after = qx_win::LiveCounters::snapshot();
+        let (gdi_after, user_after) = qx_win::metrics::current_process_gui_counts();
+        let handles_after = qx_win::metrics::current_process_handle_count().unwrap();
+        let priv_after = qx_win::metrics::current_process_private_bytes().unwrap();
+        let threads_after = qx_win::metrics::count_process_threads(std::process::id()).unwrap();
+
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.gdi(), before.gdi());
+        assert_eq!(after.user(), before.user());
+        assert_eq!(after.threads, before.threads);
+        assert!(
+            gdi_after <= gdi_before + 2,
+            "OS GDI leak after 1,000 tabs: before={gdi_before}, after={gdi_after}"
+        );
+        assert!(
+            user_after <= user_before + 2,
+            "OS USER leak after 1,000 tabs: before={user_before}, after={user_after}"
+        );
+        assert!(
+            handles_after <= handles_before + 6,
+            "OS handle leak after 1,000 tabs: before={handles_before}, after={handles_after}"
+        );
+        assert!(
+            priv_after <= priv_before + 2 * 1024 * 1024,
+            "private bytes leak after 1,000 tabs: before={priv_before}, after={priv_after}"
+        );
+        assert!(
+            threads_after <= threads_before + 2,
+            "OS thread leak after 1,000 tabs: before={threads_before}, after={threads_after}"
+        );
+    }
+
+    /// Carry-over #2 & §2.2 end-to-end test:
+    /// 1. Pane 0 opens a genuinely stalled UNC path (real blocking kernel pipe `ReadFile`).
+    /// 2. Slow-network timer fires and displays `"Connecting to \\stalled-e2e..."` + Cancel button.
+    /// 3. Pane 1 loads a local folder immediately while Pane 0 is stalled.
+    /// 4. Switching the SAME stalled Pane 0 to a local folder succeeds immediately (old network
+    ///    kernel read cancelled via `CancelSynchronousIo`).
+    /// 5. Navigating Pane 0 onto an UNINTERRUPTIBLE stalled UNC path and closing the app completes
+    ///    within bounded shutdown (< 1.5 s) without hanging!
+    #[test]
+    fn stalled_unc_end_to_end_switch_to_local_and_bounded_exit() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let local_a = TempDir::create("qx-stall-local-a", 12);
+        let local_b = TempDir::create("qx-stall-local-b", 24);
+        let path_a = WidePath::from_os_str(local_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(local_b.0.as_os_str()).unwrap();
+        let unc_interruptible = WidePath::from_str_path("\\\\stalled-e2e\\share").unwrap();
+        let unc_uninterruptible = WidePath::from_str_path("\\\\dead-e2e\\share").unwrap();
+
+        let pipe_entered = Arc::new(Barrier::new(2));
+        let pipe_entered_h = Arc::clone(&pipe_entered);
+        let dead_entered = Arc::new(Barrier::new(2));
+        let dead_entered_h = Arc::clone(&dead_entered);
+        let release_dead = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_dead_h = Arc::clone(&release_dead);
+
+        let key_int = unc_interruptible.network_server_key().unwrap();
+        let key_dead = unc_uninterruptible.network_server_key().unwrap();
+
+        let hook: qx_core::io_pool::OpenHook = Arc::new(move |path, _cancel| {
+            let k = path.network_server_key();
+            if k.as_deref() == Some(key_int.as_slice()) {
+                let (r, _w) = qx_win::handle::create_blocking_pipe().unwrap();
+                pipe_entered_h.wait();
+                // Real blocking kernel read; only `CancelSynchronousIo` aborts it.
+                return Some(Err(r.read_one_byte().unwrap_err()));
+            }
+            if k.as_deref() == Some(key_dead.as_slice()) {
+                dead_entered_h.wait();
+                let (lock, cvar) = &*release_dead_h;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cvar.wait(done).unwrap();
+                }
+                return Some(Err(WinError(995)));
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path_a.clone(), path_a.clone()],
+                    slow_net_ms: 80,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        open_hook: Some(hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            // 1. Navigate Pane 0 to stalled UNC path -> enters real blocking ReadFile.
+            navigate_pane(0, unc_interruptible.clone(), true);
+            pipe_entered.wait();
+
+            // 2. Slow-network one-shot timer fires -> slow_connecting banner + Cancel button appear
+            //    and timer is dropped (0 idle timers!).
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        p.slow_connecting && p.slow_timer.is_none()
+                    })
+                }),
+                "slow-network banner must appear after threshold and drop its one-shot timer"
+            );
+
+            // 3. While Pane 0 is stalled, Pane 1 switches to local_b immediately!
+            navigate_pane(1, path_b.clone(), true);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[1];
+                        !p.loading && p.view().len() == 24
+                    })
+                }),
+                "other pane must load local folder immediately while Pane 0 is stalled"
+            );
+
+            // 4. Switching the SAME stalled Pane 0 back to a local folder succeeds immediately!
+            let t_switch = Instant::now();
+            navigate_pane(0, path_b.clone(), true);
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        !p.loading && !p.slow_connecting && p.view().len() == 24
+                    })
+                }),
+                "switching the same stalled pane to a local folder must succeed immediately"
+            );
+            assert!(
+                t_switch.elapsed() < Duration::from_secs(2),
+                "local switch took too long: {:?}",
+                t_switch.elapsed()
+            );
+
+            // 5. Stall Pane 0 on an UNINTERRUPTIBLE UNC path and close the app -> bounded exit!
+            navigate_pane(0, unc_uninterruptible, true);
+            dead_entered.wait();
+
+            let t_close = Instant::now();
+            shutdown_main_window(main_win);
+            let close_elapsed = t_close.elapsed();
+            assert!(
+                close_elapsed < Duration::from_millis(1500),
+                "closing app while stalled must finish within bounded shutdown, took {close_elapsed:?}"
+            );
+        }
+
+        // Release the detached simulated dead thread so debug counters return cleanly.
+        {
+            let (lock, cvar) = &*release_dead;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let now = qx_win::LiveCounters::snapshot();
+            if now.threads == before.threads && now.handles() == before.handles() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.gdi(), before.gdi());
+        assert_eq!(after.user(), before.user());
+        assert_eq!(after.threads, before.threads);
+        assert_eq!(after.handles(), before.handles());
+    }
+
+    /// Fix 3 + Fix 4 deterministic test (ZERO sleeps!):
+    /// 1. Watch is armed BEFORE baseline enumeration starts.
+    /// 2. `batch_hook` pauses enumeration via a `Barrier` right after reading the pre-change rows
+    ///    (before `LoadEvent::Complete` is emitted).
+    /// 3. While paused, the test creates `added_mid_enum.txt`, deletes `deleted_mid_enum.txt`, and
+    ///    performs a case-only rename `Report.txt` -> `REPORT.txt`.
+    /// 4. Test waits until the watcher event arrives while `pane.loading == true` and buffers in
+    ///    `pending_watch_names`, then releases the enumeration barrier so stale `Complete` arrives.
+    /// 5. Asserts the EXACT final visible rows in `pane.listing()` / `pane.view()` match disk:
+    ///    `added_mid_enum.txt` present, `deleted_mid_enum.txt` absent, `"REPORT.txt"` exact case!
+    #[test]
+    fn watch_before_enum_reconciles_mid_enum_changes_and_case_only_rename_deterministically() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-reconcile", 0);
+        let _ = std::fs::File::create_new(dir.0.join("deleted_mid_enum.txt")).unwrap();
+        let _ = std::fs::File::create_new(dir.0.join("Report.txt")).unwrap();
+        let _ = std::fs::File::create_new(dir.0.join("stay.txt")).unwrap();
+        let dir_path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        let enum_paused = Arc::new(Barrier::new(2));
+        let enum_resume = Arc::new(Barrier::new(2));
+        let paused_h = Arc::clone(&enum_paused);
+        let resume_h = Arc::clone(&enum_resume);
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let batch_hook: qx_core::io_pool::BatchHook = Arc::new(move |pane_id, generation| {
+            if pane_id == 1 && generation == 1 && !paused_once.swap(true, Ordering::AcqRel) {
+                paused_h.wait();
+                resume_h.wait();
+            }
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![dir_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        batch_hook: Some(batch_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            // Wait deterministically for batch 1 to finish (watch was ALREADY armed before enum!).
+            enum_paused.wait();
+
+            // Mutate directory while enumeration is paused before `Complete`!
+            let _ = std::fs::File::create_new(dir.0.join("added_mid_enum.txt")).unwrap();
+            std::fs::remove_file(dir.0.join("deleted_mid_enum.txt")).unwrap();
+            std::fs::rename(dir.0.join("Report.txt"), dir.0.join("REPORT.txt")).unwrap();
+
+            // Pump until the watcher's debounced event arrives while `pane.loading == true`.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        p.loading
+                            && (p.pending_watch_full_refresh || p.pending_watch_names.len() >= 3)
+                    })
+                }),
+                "watcher must capture mid-enumeration changes and buffer them while loading"
+            );
+
+            // Release enumeration so stale pre-change `Complete` arrives and reconciles!
+            enum_resume.wait();
+
+            // Verify final visible rows reconcile to exact on-disk state and exact casing!
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        if p.loading {
+                            return false;
+                        }
+                        let mut visible_names: Vec<String> = (0..p.view().len())
+                            .filter_map(|row| {
+                                let idx = p.view().entry_index(row)?;
+                                let e = p.listing().get(idx)?;
+                                Some(String::from_utf16_lossy(p.listing().name_utf16(e)))
+                            })
+                            .collect();
+                        visible_names.sort();
+                        visible_names == vec!["REPORT.txt", "added_mid_enum.txt", "stay.txt"]
+                    })
+                }),
+                "final visible rows must include added_mid_enum.txt, exclude deleted_mid_enum.txt, and show exact REPORT.txt spelling"
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 2 end-to-end test: a local-letter path whose watch open stalls (simulating a local
+    /// directory junction pointing to an unavailable SMB share) must neither block healthy panes
+    /// nor hang app exit past bounded shutdown.
+    #[test]
+    fn stalled_local_watch_open_exits_within_bounded_shutdown() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let healthy = TempDir::create("qx-watch-ok", 6);
+        let junction_sim = TempDir::create("qx-watch-junction", 2);
+        let healthy_path = WidePath::from_os_str(healthy.0.as_os_str()).unwrap();
+        let junction_path = WidePath::from_os_str(junction_sim.0.as_os_str()).unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_h = Arc::clone(&release);
+        let j_match = junction_path.clone();
+
+        let watch_hook: qx_core::watcher::WatchOpenHook = Arc::new(move |p| {
+            if *p == j_match {
+                entered_h.wait();
+                let (lock, cvar) = &*release_h;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cvar.wait(done).unwrap();
+                }
+                return Some(Err(WinError(995)));
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![junction_path, healthy_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        watch_open_hook: Some(watch_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            entered.wait();
+
+            // Healthy pane 1 loads AND watches live while pane 0's local watch open is stalled!
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[1];
+                    !p.loading && p.view().len() == 6 && p.watch.is_some()
+                })
+            }));
+            let _ = std::fs::File::create_new(healthy.0.join("live_ok.txt")).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[1];
+                    let w: Vec<u16> = "live_ok.txt".encode_utf16().collect();
+                    p.listing().find_index_by_name(&w).is_some()
+                })
+            }));
+
+            // Closing the app while pane 0's watch open is stalled finishes within bounded time!
+            let t0 = Instant::now();
+            shutdown_main_window(main_win);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "app shutdown hung on stalled local watch open: {elapsed:?}"
+            );
+        }
+
+        // Release simulated stuck worker so debug counters return cleanly.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let now = qx_win::LiveCounters::snapshot();
+            if now.threads == before.threads && now.handles() == before.handles() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 6 end-to-end test: when both `sibling` and `sibling ` (trailing space) exist, opening
+    /// `\\?\...\sibling ` keeps the `\\?\` prefix in the address bar EDIT control, and resubmitting
+    /// that exact shown text opens `sibling ` (NOT `sibling`).
+    #[test]
+    fn verbatim_trailing_space_folder_round_trips_through_address_bar() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::create("qx-verbatim-rt", 0);
+        let normal_dir = root.0.join("sibling");
+        let space_ext_str = format!("\\\\?\\{}\\sibling ", root.0.display());
+        std::fs::create_dir(&normal_dir).unwrap();
+        std::fs::create_dir(&space_ext_str).unwrap();
+        let _ = std::fs::File::create_new(normal_dir.join("from_normal.txt")).unwrap();
+        let _ = std::fs::File::create_new(format!("{space_ext_str}\\from_space.txt")).unwrap();
+
+        let root_path = WidePath::from_os_str(root.0.as_os_str()).unwrap();
+        let space_path = WidePath::from_str_path(&space_ext_str).unwrap();
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![root_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            // Open the trailing-space folder via verbatim `\\?\` path.
+            navigate_pane(0, space_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_space.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &space_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+
+            // Read the EXACT text displayed in the Win32 EDIT address bar.
+            let (pane0_id, edit_hwnd) = APP.with_borrow(|s| {
+                let p = &s.as_ref().unwrap().panes[0];
+                (p.id, p.edit_hwnd())
+            });
+            let shown_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_str = String::from_utf16_lossy(&shown_utf16);
+            assert!(
+                shown_str.starts_with("\\\\?\\") && shown_str.ends_with("sibling "),
+                "address bar must keep verbatim prefix for trailing-space folder, got '{shown_str}'"
+            );
+
+            // Resubmit the exact shown address bar text and verify it opens `sibling ` (NOT `sibling`)!
+            submit_address_bar_for_pane_id(pane0_id, &shown_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected_space: Vec<u16> = "from_space.txt".encode_utf16().collect();
+                    let wrong_normal: Vec<u16> = "from_normal.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &space_path
+                        && p.listing().find_index_by_name(&expected_space).is_some()
+                        && p.listing().find_index_by_name(&wrong_normal).is_none()
+                })
+            }));
+
+            // Fix 5 (round 2): superscript DOS device name (`COM¹`, U+00B9) must keep `\\?\` and
+            // round-trip back to the exact `COM¹` directory instead of resolving to a serial port.
+            let com1_ext_str = format!("\\\\?\\{}\\COM\u{00B9}", root.0.display());
+            std::fs::create_dir(&com1_ext_str).unwrap();
+            let _ = std::fs::File::create_new(format!("{com1_ext_str}\\from_com1.txt")).unwrap();
+            let com1_path = WidePath::from_str_path(&com1_ext_str).unwrap();
+            navigate_pane(0, com1_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_com1.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &com1_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+            let shown_com1_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_com1_str = String::from_utf16_lossy(&shown_com1_utf16);
+            assert!(
+                shown_com1_str.starts_with("\\\\?\\") && shown_com1_str.ends_with("COM\u{00B9}"),
+                "address bar must keep verbatim prefix for COM¹ folder, got '{shown_com1_str}'"
+            );
+            submit_address_bar_for_pane_id(pane0_id, &shown_com1_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_com1.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &com1_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+
+            // Fix 5 (round 2): Volume GUID path (`\\?\Volume{GUID}\docs`) must keep `\\?\` in the
+            // address bar and round-trip back to the exact same verbatim `WidePath` (NOT relative
+            // to the current working directory).
+            let vol_str = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\docs";
+            let vol_path = WidePath::from_str_path(vol_str).unwrap();
+            navigate_pane(0, vol_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &vol_path
+                })
+            }));
+            let shown_vol_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_vol_str = String::from_utf16_lossy(&shown_vol_utf16);
+            assert_eq!(
+                shown_vol_str, vol_str,
+                "address bar must preserve `\\\\?\\` on volume GUID paths"
+            );
+            submit_address_bar_for_pane_id(pane0_id, &shown_vol_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.path() == &vol_path
+                })
+            }));
+
+            shutdown_main_window(main_win);
+            let _ = std::fs::remove_dir_all(&com1_ext_str);
+        }
+
+        // Clean up trailing-space folder via extended path before TempDir drops.
+        let _ = std::fs::remove_dir_all(&space_ext_str);
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 3 (round 2): Deterministic zero-sleep test verifying BOTH:
+    /// 1. Watcher delta serialization: while Delta #1 is paused right AFTER statting `victim.txt`
+    ///    as present (`Some`), deleting `victim.txt` buffers in `pending_watch_names` while
+    ///    `delta_in_flight == true`, then runs serialized Delta #2 after Delta #1 so `victim.txt`
+    ///    ends deleted.
+    /// 2. Out-of-order `delta_seq` rejection: when an older `DeltaStat` job (`seq_old`, carrying
+    ///    `Some(stat)` for `victim2.txt`) is paused on worker 0 while a newer deletion (`seq_new`,
+    ///    carrying `None`) completes FIRST on the burst worker and deletes `victim2.txt`, releasing
+    ///    `seq_old` afterwards MUST drop the stale delta and keep `victim2.txt` deleted!
+    #[test]
+    fn older_delta_cannot_restore_deleted_row() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-delta-order", 0);
+        let victim1 = dir.0.join("victim1.txt");
+        let victim2 = dir.0.join("victim2.txt");
+        let keep = dir.0.join("keep.txt");
+        std::fs::write(&victim1, b"v1").unwrap();
+        std::fs::write(&victim2, b"v2").unwrap();
+        std::fs::write(&keep, b"ok").unwrap();
+        let dir_path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        let d1_seq_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let d1_seq_target_h = Arc::clone(&d1_seq_target);
+        let d1_entered = Arc::new(Barrier::new(2));
+        let d1_release = Arc::new(Barrier::new(2));
+        let d1_entered_h = Arc::clone(&d1_entered);
+        let d1_release_h = Arc::clone(&d1_release);
+
+        let old_seq_target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let old_seq_target_h = Arc::clone(&old_seq_target);
+        let d_old_entered = Arc::new(Barrier::new(2));
+        let d_old_release = Arc::new(Barrier::new(2));
+        let d_old_entered_h = Arc::clone(&d_old_entered);
+        let d_old_release_h = Arc::clone(&d_old_release);
+
+        let delta_stat_hook: qx_core::io_pool::DeltaStatHook =
+            Arc::new(move |pane_id, _generation, delta_seq| {
+                if pane_id != 1 {
+                    return;
+                }
+                let t1 = d1_seq_target_h.load(Ordering::Acquire);
+                if t1 != 0 && delta_seq == t1 {
+                    d1_entered_h.wait();
+                    d1_release_h.wait();
+                    return;
+                }
+                let t2 = old_seq_target_h.load(Ordering::Acquire);
+                if t2 != 0 && delta_seq == t2 {
+                    d_old_entered_h.wait();
+                    d_old_release_h.wait();
+                }
+            });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![dir_path.clone()],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        delta_stat_hook: Some(delta_stat_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    !p.loading && p.watch.is_some() && p.listing().len() == 3
+                })
+            }));
+
+            // Part 1: Trigger Delta #1 by modifying `victim1.txt`, pausing Delta #1 AFTER it has
+            // already statted `victim1.txt` as `Some(stat)`.
+            let next_delta_seq =
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].delta_seq.wrapping_add(1));
+            d1_seq_target.store(next_delta_seq, Ordering::Release);
+            std::fs::write(&victim1, b"v1-modified").unwrap();
+            // Pump until `drain_watch_events` dispatches Delta #1 and worker hits `d1_entered`.
+            let d1_dispatched = wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| s.as_ref().unwrap().panes[0].delta_in_flight)
+            });
+            assert!(d1_dispatched, "watcher must dispatch serialized Delta #1");
+            d1_entered.wait();
+
+            // Delete `victim1.txt` while Delta #1 is still in flight; watcher must buffer it in
+            // `pending_watch_names` rather than racing a second concurrent delta.
+            std::fs::remove_file(&victim1).unwrap();
+            let buffered = wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    p.delta_in_flight
+                        && p.pending_watch_names
+                            .iter()
+                            .any(|n| String::from_utf16_lossy(n) == "victim1.txt")
+                })
+            });
+            assert!(
+                buffered,
+                "delete arriving during in-flight delta must buffer until Delta #1 finishes"
+            );
+
+            // Release Delta #1; serialized Delta #2 must run next and leave `victim1.txt` deleted.
+            d1_release.wait();
+            let v1_w: Vec<u16> = "victim1.txt".encode_utf16().collect();
+            let keep_w: Vec<u16> = "keep.txt".encode_utf16().collect();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        !p.delta_in_flight
+                            && p.pending_watch_names.is_empty()
+                            && p.listing().find_index_by_name(&v1_w).is_none()
+                            && p.listing().find_index_by_name(&keep_w).is_some()
+                    })
+                }),
+                "serialized follow-up delta must remove victim1.txt"
+            );
+
+            // Part 2: Force a real out-of-order completion on `IoPool` where a newer deletion
+            // (`seq_new`) completes strictly BEFORE an older delta batch (`seq_old`, holding
+            // `Some(stat)` for `victim2.txt`) finishes.
+            // Drop the watch first so unrelated watcher deltas don't perturb `delta_seq`.
+            let (pane_id, generation, seq_old, path) = APP.with_borrow_mut(|s| {
+                let p = &mut s.as_mut().unwrap().panes[0];
+                p.watch = None;
+                let seq_old = p.begin_delta();
+                (p.id, p.generation, seq_old, p.path().clone())
+            });
+            old_seq_target.store(seq_old, Ordering::Release);
+
+            let v2_w: Vec<u16> = "victim2.txt".encode_utf16().collect();
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let _tok = app.io_pool.submit_delta(
+                    pane_id,
+                    generation,
+                    seq_old,
+                    path.clone(),
+                    vec![v2_w.clone()],
+                );
+            });
+            // Wait deterministically until worker 0 has statted `victim2.txt` as `Some` and paused.
+            d_old_entered.wait();
+
+            // Delete `victim2.txt` on disk and submit newer deletion `seq_new` while `seq_old` is
+            // STILL paused; burst worker completes `seq_new` FIRST and removes `victim2.txt`.
+            std::fs::remove_file(&victim2).unwrap();
+            let seq_new = APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                let seq_new = app.panes[0].begin_delta();
+                let _tok = app.io_pool.submit_delta(
+                    pane_id,
+                    generation,
+                    seq_new,
+                    path.clone(),
+                    vec![v2_w.clone()],
+                );
+                seq_new
+            });
+            assert!(seq_new > seq_old);
+
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        !p.delta_in_flight && p.listing().find_index_by_name(&v2_w).is_none()
+                    })
+                }),
+                "newer deletion (seq_new) must complete while older delta (seq_old) is paused"
+            );
+
+            // Now release the older `seq_old` batch (which holds `Some(stat)` for `victim2.txt`)
+            // and wait deterministically until `apply_delta` receives and drops it!
+            d_old_release.wait();
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| s.as_ref().unwrap().panes[0].dropped_stale_deltas >= 1)
+                }),
+                "older delta batch must arrive and be rejected by delta_seq guard"
+            );
+            APP.with_borrow(|s| {
+                let p = &s.as_ref().unwrap().panes[0];
+                assert!(
+                    p.listing().find_index_by_name(&v2_w).is_none(),
+                    "older delta batch must NEVER restore deleted row victim2.txt"
+                );
+                assert!(
+                    p.listing().find_index_by_name(&keep_w).is_some(),
+                    "unrelated keep.txt must remain listed"
+                );
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
     }
 }

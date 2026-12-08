@@ -28,6 +28,8 @@ pub struct LiveCounters {
     pub com_inits: usize,
     pub pidls: usize,
     pub threads: usize,
+    pub watch_slots: usize,
+    pub watch_pending_reads: usize,
 }
 
 impl LiveCounters {
@@ -80,6 +82,8 @@ impl LiveCounters {
                 com_inits: COM_INITS.load(Ordering::Acquire),
                 pidls: PIDLS.load(Ordering::Acquire),
                 threads: THREADS.load(Ordering::Acquire),
+                watch_slots: WATCH_SLOTS.load(Ordering::Acquire),
+                watch_pending_reads: WATCH_PENDING_READS.load(Ordering::Acquire),
             }
         }
         #[cfg(not(debug_assertions))]
@@ -123,6 +127,10 @@ pub(crate) static COM_INITS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static PIDLS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(debug_assertions)]
 pub(crate) static THREADS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(debug_assertions)]
+pub(crate) static WATCH_SLOTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(debug_assertions)]
+pub(crate) static WATCH_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(debug_assertions)]
 #[inline]

@@ -2,14 +2,14 @@
 
 use std::marker::PhantomData;
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET,
-    DeleteDC, DeleteObject, ETO_CLIPPED, EndPaint, ExtTextOutW, FillRect, GetDC, HBITMAP, HBRUSH,
-    HDC, HFONT, HGDIOBJ, HPEN, HRGN, IntersectClipRect, LineTo, MoveToEx, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteDC, DeleteObject, ETO_CLIPPED, EndPaint, ExtTextOutW, FillRect, GetDC,
+    GetTextExtentPoint32W, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, HRGN, IntersectClipRect,
+    LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC, SRCCOPY,
+    SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -320,6 +320,20 @@ impl MemDc {
                 None,
             )
         };
+    }
+
+    /// Measures the pixel width of a UTF-16 string in the currently selected font.
+    pub fn measure_text_width(&self, text: &[u16]) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut sz = SIZE::default();
+        // SAFETY: `self.raw` is valid and `text` is a valid UTF-16 slice.
+        if unsafe { GetTextExtentPoint32W(self.raw, text, &mut sz) }.as_bool() {
+            sz.cx
+        } else {
+            0
+        }
     }
 
     /// Draws a straight line from `(x0, y0)` to `(x1, y1)` using the currently selected pen.
