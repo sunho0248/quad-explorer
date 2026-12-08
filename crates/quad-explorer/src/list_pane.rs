@@ -3,8 +3,10 @@
 
 use qx_core::{
     CancelToken, DeltaUpdate, Listing, PaneTabs, Tab, TypeToFind, View, Watch, WidePath,
+    watcher::WATCH_MAX_DELTA_NAMES,
 };
 use qx_win::fs::filetime_to_local_parts;
+use qx_win::text::equals_ignore_case;
 use qx_win::user::{
     WindowSpec, get_client_rect, invalidate_rect, set_vscroll_info, set_window_bounds,
     subclass_window,
@@ -106,6 +108,12 @@ fn rect_contains(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
+/// Reconciliation work buffered from `WatchEvent`s that arrived while baseline enumeration ran.
+pub enum PendingWatchReconcile {
+    FullRefresh,
+    Delta(Vec<Vec<u16>>),
+}
+
 /// One pane inside the main window, owning its child window, address-bar `EDIT`, tabs, watch,
 /// and double-buffered GDI surface.
 ///
@@ -124,6 +132,8 @@ pub struct Pane {
     pub generation: u64,
     pub loading: bool,
     pub refresh_in_background: bool,
+    pub pending_watch_names: Vec<Vec<u16>>,
+    pub pending_watch_full_refresh: bool,
     pub slow_connecting: bool,
     pub slow_server_label: Option<Vec<u16>>,
     pub visible: bool,
@@ -218,6 +228,8 @@ impl Pane {
             generation: 0,
             loading: false,
             refresh_in_background: false,
+            pending_watch_names: Vec::new(),
+            pending_watch_full_refresh: false,
             slow_connecting: false,
             slow_server_label: None,
             visible: true,
@@ -285,16 +297,67 @@ impl Pane {
     pub fn hide_resources(&mut self) {
         self.cancel_load();
         self.watch = None;
+        self.pending_watch_names.clear();
+        self.pending_watch_full_refresh = false;
         self.back_buffer = None;
         self.visible = false;
         self.last_painted_scroll_y = None;
         self.full_repaint = true;
     }
 
+    /// Attaches a pre-enumeration `Watch` handle if it matches the current generation and visibility.
+    pub fn attach_watch(&mut self, generation: u64, watch: Watch) {
+        if self.visible && generation == self.generation {
+            self.watch = Some(watch);
+        }
+        // Otherwise `watch` drops immediately, sending `Close(id)` to `qx-watcher`.
+    }
+
+    /// Buffers changed filenames observed by the watcher while baseline enumeration is still running.
+    pub fn buffer_watch_names(&mut self, names: Vec<Vec<u16>>) {
+        if self.pending_watch_full_refresh {
+            return;
+        }
+        for name in names {
+            if let Some(existing) = self
+                .pending_watch_names
+                .iter_mut()
+                .find(|existing| equals_ignore_case(existing, &name))
+            {
+                *existing = name;
+                continue;
+            }
+            if self.pending_watch_names.len() >= WATCH_MAX_DELTA_NAMES {
+                self.pending_watch_full_refresh = true;
+                self.pending_watch_names.clear();
+                return;
+            }
+            self.pending_watch_names.push(name);
+        }
+    }
+
+    /// Consumes any buffered mid-enumeration watch changes so they reconcile against the freshly
+    /// completed baseline listing.
+    pub fn take_pending_watch_reconcile(&mut self) -> Option<PendingWatchReconcile> {
+        if self.pending_watch_full_refresh {
+            self.pending_watch_full_refresh = false;
+            self.pending_watch_names.clear();
+            Some(PendingWatchReconcile::FullRefresh)
+        } else if !self.pending_watch_names.is_empty() {
+            Some(PendingWatchReconcile::Delta(std::mem::take(
+                &mut self.pending_watch_names,
+            )))
+        } else {
+            None
+        }
+    }
+
     /// Starts a foreground navigation in the active tab, incrementing generation and clearing rows.
     pub fn begin_navigate(&mut self, path: WidePath, record_history: bool) -> u64 {
         self.cancel_load();
         self.watch = None;
+        self.pending_watch_names.clear();
+        self.pending_watch_full_refresh = false;
         self.type_to_find.clear();
         self.generation = self.generation.wrapping_add(1);
         let tab = self.tabs.active_tab_mut();
@@ -318,9 +381,12 @@ impl Pane {
     }
 
     /// Starts a non-flickering background refresh of the active tab (keeping existing rows visible
-    /// until the fresh listing arrives). Used on tab switch, UNC activation, F5, and watcher overflow.
+    /// until the fresh listing arrives). Used on tab switch, network activation, F5, and watcher overflow.
     pub fn begin_background_refresh(&mut self) -> u64 {
         self.cancel_load();
+        self.watch = None;
+        self.pending_watch_names.clear();
+        self.pending_watch_full_refresh = false;
         self.generation = self.generation.wrapping_add(1);
         self.loading = true;
         self.refresh_in_background = self.tabs.active_tab().listing_loaded;

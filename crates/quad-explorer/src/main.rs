@@ -2,6 +2,9 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
+
 mod app;
 mod list_pane;
 mod notify;
@@ -117,15 +120,19 @@ fn parse_args() -> app::StartupConfig {
         paths,
         slow_net_ms: list_pane::DEFAULT_SLOW_NET_MS,
         #[cfg(any(test, feature = "test-hooks"))]
-        open_hook: {
+        io_hooks: {
             #[cfg(feature = "test-hooks")]
             {
-                stall_unc_server
-                    .map(|srv| qx_core::io_pool::make_stalled_unc_hook(&srv, stall_uninterruptible))
+                qx_core::io_pool::IoTestHooks {
+                    open_hook: stall_unc_server.map(|srv| {
+                        qx_core::io_pool::make_stalled_unc_hook(&srv, stall_uninterruptible)
+                    }),
+                    ..qx_core::io_pool::IoTestHooks::default()
+                }
             }
             #[cfg(not(feature = "test-hooks"))]
             {
-                None
+                qx_core::io_pool::IoTestHooks::default()
             }
         },
     }

@@ -151,6 +151,7 @@ impl Listing {
             return false;
         }
         let mut changed = false;
+        let mut needs_compact = false;
         let mut removed_mask: Option<Vec<bool>> = None;
 
         for upd in updates {
@@ -159,6 +160,18 @@ impl Listing {
                 (Some(idx), Some(st)) => {
                     if let Some(mask) = removed_mask.as_mut() {
                         mask[idx] = false;
+                    }
+                    let spelling_changed =
+                        self.name_utf16(&self.entries[idx]) != upd.name.as_slice();
+                    if spelling_changed {
+                        let new_len = u16::try_from(upd.name.len()).unwrap_or(u16::MAX);
+                        if let Ok(new_off) = u32::try_from(self.names.len()) {
+                            self.names.extend_from_slice(&upd.name[..new_len as usize]);
+                            self.entries[idx].name_offset = new_off;
+                            self.entries[idx].name_len = new_len;
+                            needs_compact = true;
+                            changed = true;
+                        }
                     }
                     let e = &mut self.entries[idx];
                     if e.size != st.size || e.mtime != st.mtime || e.attrs != st.attrs {
@@ -186,13 +199,15 @@ impl Listing {
             }
         }
 
-        if let Some(mask) = removed_mask
-            && mask.iter().any(|&r| r)
-        {
-            let kept = mask.iter().filter(|&&r| !r).count();
+        let has_removals = removed_mask.as_ref().is_some_and(|m| m.iter().any(|&r| r));
+        if has_removals || needs_compact {
+            let kept = match &removed_mask {
+                Some(mask) => mask.iter().filter(|&&r| !r).count(),
+                None => self.entries.len(),
+            };
             let mut compacted = Listing::with_capacity(kept, self.names.len());
             for (i, e) in self.entries.iter().enumerate() {
-                if !mask[i] {
+                if removed_mask.as_ref().is_none_or(|m| !m[i]) {
                     compacted.push(self.name_utf16(e), e.size, e.mtime, e.attrs);
                 }
             }
@@ -319,5 +334,23 @@ mod tests {
         assert!(listing.get(c_idx).unwrap().is_dir());
         // Name arena was compacted: only beta + gamma code units remain.
         assert_eq!(listing.names.len(), b.len() + c.len());
+
+        // Case-only rename: "beta.txt" -> "BETA.txt" updates displayed spelling & compacts arena.
+        let b_upper: Vec<u16> = "BETA.txt".encode_utf16().collect();
+        let renamed = listing.apply_delta(&[DeltaUpdate {
+            name: b_upper.clone(),
+            stat: Some(qx_win::fs::EntryStat {
+                size: 200,
+                mtime: 250,
+                attrs: 0x20,
+            }),
+        }]);
+        assert!(renamed);
+        let idx = listing.find_index_by_name(&b).unwrap();
+        assert_eq!(
+            listing.name_utf16(listing.get(idx).unwrap()),
+            b_upper.as_slice()
+        );
+        assert_eq!(listing.names.len(), b_upper.len() + c.len());
     }
 }

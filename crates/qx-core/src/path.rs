@@ -101,8 +101,36 @@ impl WidePath {
             .map_err(|e| Error::io("encode_path", self.to_lossy_utf8(), e.code()))
     }
 
-    /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`).
+    /// Returns `true` if stripping the `\\?\` verbatim prefix would lose semantics when passed
+    /// back through Win32 path normalization (`GetFullPathNameW`), e.g. any component with a
+    /// trailing space or dot, an empty/`.`/`..` component, or a reserved DOS device name.
+    pub fn needs_verbatim_prefix(&self) -> bool {
+        let root_len = root_prefix_len(&self.extended);
+        let body = &self.extended[root_len..];
+        let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
+        if trimmed.is_empty() {
+            return false;
+        }
+        for comp in trimmed.split(|&c| c == BACKSLASH) {
+            if comp.is_empty()
+                || comp == [b'.' as u16]
+                || comp == [b'.' as u16, b'.' as u16]
+                || matches!(comp.last(), Some(&c) if c == b' ' as u16 || c == b'.' as u16)
+                || is_dos_device_name(comp)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`),
+    /// preserving the `\\?\` verbatim prefix whenever the path cannot safely round-trip in normal
+    /// form (such as folders with trailing spaces or dots).
     pub fn display_utf16(&self) -> Vec<u16> {
+        if self.needs_verbatim_prefix() {
+            return self.extended.clone();
+        }
         if let Some(rest) = self.extended.strip_prefix(&EXT_UNC_PREFIX) {
             let mut out = Vec::with_capacity(rest.len() + 2);
             out.push(BACKSLASH);
@@ -269,6 +297,27 @@ impl WidePath {
     }
 }
 
+/// Returns `true` if `comp` is a Win32 reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`), optionally followed by `.ext`.
+fn is_dos_device_name(comp: &[u16]) -> bool {
+    let stem = comp.split(|&c| c == b'.' as u16).next().unwrap_or(comp);
+    if !(3..=4).contains(&stem.len()) {
+        return false;
+    }
+    let mut upper = [0u8; 4];
+    for (i, &c) in stem.iter().enumerate() {
+        if c > 0x7F {
+            return false;
+        }
+        upper[i] = (c as u8).to_ascii_uppercase();
+    }
+    let s = &upper[..stem.len()];
+    matches!(s, b"CON" | b"PRN" | b"AUX" | b"NUL")
+        || (s.len() == 4
+            && (s.starts_with(b"COM") || s.starts_with(b"LPT"))
+            && (b'1'..=b'9').contains(&s[3]))
+}
+
 fn to_extended(full: &[u16]) -> Vec<u16> {
     if full.starts_with(&EXT_PREFIX) {
         return full.to_vec();
@@ -401,6 +450,18 @@ mod tests {
             .collect();
         let p = WidePath::from_utf16(&raw).unwrap();
         assert_eq!(p.extended, raw);
+        // Must keep verbatim `\\?\` in display_utf16 so round-tripping through address bar preserves trailing dot.
+        assert!(p.needs_verbatim_prefix());
+        assert_eq!(p.display_utf16(), raw);
+
+        // Trailing space folder keeps `\\?\` in display_utf16 and round-trips to itself, not sibling.
+        let space_raw: Vec<u16> = "\\\\?\\C:\\tmp\\folder ".encode_utf16().collect();
+        let space_path = WidePath::from_utf16(&space_raw).unwrap();
+        assert!(space_path.needs_verbatim_prefix());
+        let displayed = space_path.display_utf16();
+        assert_eq!(displayed, space_raw);
+        let round_tripped = WidePath::from_utf16(&displayed).unwrap();
+        assert_eq!(round_tripped, space_path);
     }
 
     #[test]

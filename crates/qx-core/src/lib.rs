@@ -4,6 +4,9 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
+
 pub mod error;
 pub mod history;
 pub mod io_pool;
@@ -26,7 +29,7 @@ pub use tabs::{
     ClosedTabHistory, MAX_CACHED_HIDDEN_TABS, MAX_CLOSED_TAB_HISTORY, PaneTabs, Tab,
     evict_excess_hidden_listings,
 };
-pub use watcher::{Watch, WatchEvent, Watcher};
+pub use watcher::{Watch, WatchEvent, WatchRegistrar, Watcher};
 
 /// Process-wide lock shared by unit tests that snapshot global `qx_win::LiveCounters` or OS counts.
 #[cfg(test)]

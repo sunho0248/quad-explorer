@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use qx_win::fs::{
     DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches,
-    open_directory_for_listing, stat_entry,
+    open_directory_for_listing, open_directory_for_watch, stat_entry_with_name,
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
 
-use crate::{DeltaUpdate, Error, Listing, WidePath};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::watcher::WatchOpenHook;
+use crate::{DeltaUpdate, Error, Listing, Watch, WatchRegistrar, WidePath};
 
 /// Default fixed local worker count per docs/architecture.md §2.2.
 pub const DEFAULT_IO_WORKERS: usize = 2;
@@ -285,6 +287,12 @@ pub enum LoadEvent {
         generation: u64,
         error: Error,
     },
+    /// Watcher handle armed on `qx-watcher` BEFORE baseline enumeration starts (§2.4).
+    WatchArmed {
+        pane_id: usize,
+        generation: u64,
+        watch: Watch,
+    },
     /// Watcher-triggered delta stat results for specific filenames in the current folder.
     Delta {
         pane_id: usize,
@@ -296,7 +304,9 @@ pub enum LoadEvent {
 }
 
 enum JobKind {
-    Enumerate,
+    Enumerate {
+        watch_registrar: Option<WatchRegistrar>,
+    },
     DeltaStat(Vec<Vec<u16>>),
 }
 
@@ -344,29 +354,43 @@ struct NetWorkerEntry {
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
-#[cfg(test)]
-type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
+#[cfg(any(test, feature = "test-hooks"))]
+pub type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub type OpenHook =
     Arc<dyn Fn(&WidePath, &CancelToken) -> Option<Result<WinHandle, WinError>> + Send + Sync>;
 
+/// Optional hooks for deterministic debug/test control of opens, watch opens, and batches.
+/// Never compiled in release builds (enforced by `compile_error!`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Default)]
+pub struct IoTestHooks {
+    pub batch_hook: Option<BatchHook>,
+    pub open_hook: Option<OpenHook>,
+    pub watch_open_hook: Option<WatchOpenHook>,
+}
+
 #[derive(Clone)]
 struct TestHooks {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     batch_hook: Option<BatchHook>,
     #[cfg(any(test, feature = "test-hooks"))]
     open_hook: Option<OpenHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    watch_open_hook: Option<WatchOpenHook>,
     max_retry_backoff: Duration,
 }
 
 impl Default for TestHooks {
     fn default() -> Self {
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             batch_hook: None,
             #[cfg(any(test, feature = "test-hooks"))]
             open_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            watch_open_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
     }
@@ -405,24 +429,42 @@ impl IoPool {
         )
     }
 
+    /// Creates an I/O pool with custom test hooks (debug/test only; forbidden in release builds).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_hooks(
+        worker_count: usize,
+        notify_ui: impl Fn() + Send + Sync + 'static,
+        hooks: IoTestHooks,
+    ) -> Result<Self, Error> {
+        Self::build(
+            worker_count,
+            Arc::new(notify_ui),
+            TestHooks {
+                batch_hook: hooks.batch_hook,
+                open_hook: hooks.open_hook,
+                watch_open_hook: hooks.watch_open_hook,
+                ..TestHooks::default()
+            },
+            OwnedThread::spawn,
+        )
+    }
+
     /// Creates an I/O pool with a custom `OpenHook` for end-to-end stalled-network testing.
     ///
-    /// Compiled only in tests or with the explicit `test-hooks` Cargo feature (never in default
-    /// release builds).
+    /// Compiled only in tests or with the debug-only `test-hooks` Cargo feature.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_open_hook(
         worker_count: usize,
         notify_ui: impl Fn() + Send + Sync + 'static,
         open_hook: OpenHook,
     ) -> Result<Self, Error> {
-        Self::build(
+        Self::with_hooks(
             worker_count,
-            Arc::new(notify_ui),
-            TestHooks {
+            notify_ui,
+            IoTestHooks {
                 open_hook: Some(open_hook),
-                ..TestHooks::default()
+                ..IoTestHooks::default()
             },
-            OwnedThread::spawn,
         )
     }
 
@@ -506,7 +548,25 @@ impl IoPool {
     /// worker per server, capped at `MAX_NETWORK_WORKERS` across distinct servers) so one stalled
     /// server can never exhaust all network slots or block local folders.
     pub fn submit(&self, pane_id: usize, generation: u64, path: WidePath) -> CancelToken {
-        self.submit_kind(pane_id, generation, path, JobKind::Enumerate)
+        self.submit_with_watch(pane_id, generation, path, None)
+    }
+
+    /// Queues a directory load for `pane_id` at `generation`, optionally opening and arming its
+    /// change watch on `watch_registrar` BEFORE baseline enumeration begins (preventing missed
+    /// changes between enumeration and watch arming, and keeping slow opens off `qx-watcher`).
+    pub fn submit_with_watch(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        path: WidePath,
+        watch_registrar: Option<WatchRegistrar>,
+    ) -> CancelToken {
+        self.submit_kind(
+            pane_id,
+            generation,
+            path,
+            JobKind::Enumerate { watch_registrar },
+        )
     }
 
     /// Queues a watcher-driven delta stat batch for `names` inside `dir_path` on the I/O pool.
@@ -630,7 +690,7 @@ impl IoPool {
             };
             if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
                 // Never let a watcher delta overwrite a full folder enumeration for the same pane.
-                if matches!(slot.kind, JobKind::Enumerate)
+                if matches!(slot.kind, JobKind::Enumerate { .. })
                     && matches!(new_job.kind, JobKind::DeltaStat(_))
                 {
                     drop(entries);
@@ -964,6 +1024,18 @@ fn send_event(tx: &mpsc::Sender<LoadEvent>, notify_ui: &WakeCallback, event: Loa
     }
 }
 
+fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHandle, WinError> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref watch_hook) = hooks.watch_open_hook
+        && let Some(res) = watch_hook(path)
+    {
+        return res;
+    }
+    let _ = hooks;
+    let ext_cstr = path.extended_cstr().map_err(|_| WinError(87))?;
+    open_directory_for_watch(&ext_cstr)
+}
+
 fn open_dir_with_hooks(
     path: &WidePath,
     cancel: &CancelToken,
@@ -1040,35 +1112,107 @@ fn execute_job(
         return;
     }
 
-    if let JobKind::DeltaStat(names) = job.kind {
-        let mut updates = Vec::with_capacity(names.len());
-        for name in names {
-            if job.cancel.is_cancelled() {
-                return;
-            }
-            let child = job.path.join_child(&name);
-            let Ok(ext) = child.extended_cstr() else {
-                continue;
-            };
-            match stat_entry(&ext) {
-                Ok(stat) => updates.push(DeltaUpdate { name, stat }),
-                Err(e) => {
-                    log::debug!("delta stat failed for '{}': {e}", child.to_lossy_utf8());
+    let watch_registrar = match job.kind {
+        JobKind::DeltaStat(names) => {
+            let mut updates = Vec::with_capacity(names.len());
+            for name in names {
+                if job.cancel.is_cancelled() {
+                    return;
+                }
+                let child = job.path.join_child(&name);
+                let Ok(ext) = child.extended_cstr() else {
+                    continue;
+                };
+                match stat_entry_with_name(&ext) {
+                    Ok(Some(res)) => updates.push(DeltaUpdate {
+                        name: res.exact_name.unwrap_or(name),
+                        stat: Some(res.stat),
+                    }),
+                    Ok(None) => updates.push(DeltaUpdate { name, stat: None }),
+                    Err(e) => {
+                        log::debug!("delta stat failed for '{}': {e}", child.to_lossy_utf8());
+                    }
                 }
             }
+            if !job.cancel.is_cancelled() && !updates.is_empty() {
+                send_event(
+                    tx,
+                    notify_ui,
+                    LoadEvent::Delta {
+                        pane_id: job.pane_id,
+                        generation: job.generation,
+                        updates,
+                    },
+                );
+            }
+            return;
         }
-        if !job.cancel.is_cancelled() && !updates.is_empty() {
-            send_event(
-                tx,
-                notify_ui,
-                LoadEvent::Delta {
-                    pane_id: job.pane_id,
-                    generation: job.generation,
-                    updates,
-                },
-            );
+        JobKind::Enumerate { watch_registrar } => watch_registrar,
+    };
+
+    // Arm the change watch BEFORE opening/enumerating the baseline directory so no filesystem
+    // change between enumeration start and watch activation can be missed, while keeping
+    // potentially slow opens (e.g. a local junction to an offline share) off `qx-watcher`.
+    if let Some(reg) = watch_registrar
+        && !job.path.is_network()
+    {
+        match open_watch_dir_with_hooks(&job.path, hooks) {
+            Ok(watch_handle) => {
+                if job.cancel.is_cancelled() {
+                    send_event(
+                        tx,
+                        notify_ui,
+                        LoadEvent::Cancelled {
+                            pane_id: job.pane_id,
+                            generation: job.generation,
+                        },
+                    );
+                    return;
+                }
+                if let Some(watch) =
+                    reg.attach_opened_handle(job.pane_id, job.generation, watch_handle)
+                {
+                    if job.cancel.is_cancelled() {
+                        drop(watch);
+                        send_event(
+                            tx,
+                            notify_ui,
+                            LoadEvent::Cancelled {
+                                pane_id: job.pane_id,
+                                generation: job.generation,
+                            },
+                        );
+                        return;
+                    }
+                    send_event(
+                        tx,
+                        notify_ui,
+                        LoadEvent::WatchArmed {
+                            pane_id: job.pane_id,
+                            generation: job.generation,
+                            watch,
+                        },
+                    );
+                }
+            }
+            Err(_) if job.cancel.is_cancelled() => {
+                send_event(
+                    tx,
+                    notify_ui,
+                    LoadEvent::Cancelled {
+                        pane_id: job.pane_id,
+                        generation: job.generation,
+                    },
+                );
+                return;
+            }
+            Err(e) => {
+                log::debug!(
+                    "pre-enum watch open failed for '{}': {e}",
+                    job.path.to_lossy_utf8()
+                );
+            }
         }
-        return;
     }
 
     let dir_handle = match open_dir_with_hooks(&job.path, &job.cancel, hooks) {
@@ -1131,7 +1275,7 @@ fn execute_job(
                 total_entries += 1;
             }
             DirBatchEvent::BatchEnd => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(ref hook) = hooks.batch_hook {
                     hook(job.pane_id, job.generation);
                 }
@@ -1432,6 +1576,7 @@ mod tests {
                     batch_hook: None,
                     open_hook: Some(open_hook),
                     max_retry_backoff: Duration::from_millis(8),
+                    ..TestHooks::default()
                 },
             );
 
@@ -1935,7 +2080,9 @@ mod tests {
                     pane_id: 0,
                     generation: 2,
                     path: local_path.clone(),
-                    kind: JobKind::Enumerate,
+                    kind: JobKind::Enumerate {
+                        watch_registrar: None,
+                    },
                     cancel: precancelled,
                 });
                 pool.queue.wake.notify_one();

@@ -42,7 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::list_pane::{
-    PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, SLOW_NET_TIMER_ID, compute_nav_rects,
+    PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile, SLOW_NET_TIMER_ID,
+    compute_nav_rects,
 };
 use crate::notify::{
     NmGoUp, NmPaneActivated, NmRowActivated, PaneNotifyAction, QXN_GO_UP, QXN_PANE_ACTIVATED,
@@ -79,7 +80,7 @@ pub struct StartupConfig {
     pub paths: Vec<WidePath>,
     pub slow_net_ms: u32,
     #[cfg(any(test, feature = "test-hooks"))]
-    pub open_hook: Option<qx_core::io_pool::OpenHook>,
+    pub io_hooks: qx_core::io_pool::IoTestHooks,
 }
 
 /// Application state owned on the UI thread.
@@ -134,7 +135,8 @@ impl App {
         let _ = evict_excess_hidden_listings(&mut refs, visible, MAX_CACHED_HIDDEN_TABS);
     }
 
-    /// Starts a foreground load + watch + optional slow-network timer on `pane_index`.
+    /// Starts a foreground load (arming the watch on `IoPool` BEFORE baseline enumeration) +
+    /// optional slow-network timer on `pane_index`.
     fn start_pane_navigate(
         &mut self,
         pane_index: usize,
@@ -143,13 +145,19 @@ impl App {
     ) -> Option<PaneUiSync> {
         let slow_ms = self.slow_net_ms;
         let is_vis = pane_index < self.visible_panes;
+        let watch_reg = if is_vis && !path.is_network() {
+            Some(self.watcher.registrar())
+        } else {
+            None
+        };
         let pane = self.panes.get_mut(pane_index)?;
         let gen_id = pane.begin_navigate(path.clone(), record_history);
         pane.arm_slow_timer(&path, slow_ms);
-        pane.cancel = Some(self.io_pool.submit(pane.id, gen_id, path.clone()));
-        if is_vis && !path.is_network() {
-            pane.watch = Some(self.watcher.watch(pane.id, gen_id, path.clone()));
-        }
+        pane.cancel =
+            Some(
+                self.io_pool
+                    .submit_with_watch(pane.id, gen_id, path.clone(), watch_reg),
+            );
         if pane_index < self.saved_paths.len() {
             self.saved_paths[pane_index] = path;
         }
@@ -162,18 +170,24 @@ impl App {
         Some(sync)
     }
 
-    /// Starts a non-flickering background refresh + fresh watch on `pane_index`'s active tab.
+    /// Starts a non-flickering background refresh (arming a fresh watch BEFORE baseline enumeration)
+    /// on `pane_index`'s active tab.
     fn start_pane_background_refresh(&mut self, pane_index: usize) -> Option<PaneUiSync> {
         let slow_ms = self.slow_net_ms;
         let is_vis = pane_index < self.visible_panes;
         let pane = self.panes.get_mut(pane_index)?;
         let path = pane.path().clone();
+        let watch_reg = if is_vis && !path.is_network() {
+            Some(self.watcher.registrar())
+        } else {
+            None
+        };
         let gen_id = pane.begin_background_refresh();
         pane.arm_slow_timer(&path, slow_ms);
-        pane.cancel = Some(self.io_pool.submit(pane.id, gen_id, path.clone()));
-        if is_vis && !path.is_network() {
-            pane.watch = Some(self.watcher.watch(pane.id, gen_id, path));
-        }
+        pane.cancel = Some(
+            self.io_pool
+                .submit_with_watch(pane.id, gen_id, path, watch_reg),
+        );
         Some(PaneUiSync {
             scroll: Some(pane.scroll_sync(&self.theme)),
             address_rect: None,
@@ -317,10 +331,11 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         }
     };
     #[cfg(any(test, feature = "test-hooks"))]
-    let io_pool = match config.open_hook {
-        Some(hook) => IoPool::with_open_hook(qx_core::io_pool::DEFAULT_IO_WORKERS, io_wake, hook),
-        None => IoPool::new(qx_core::io_pool::DEFAULT_IO_WORKERS, io_wake),
-    }
+    let io_pool = IoPool::with_hooks(
+        qx_core::io_pool::DEFAULT_IO_WORKERS,
+        io_wake,
+        config.io_hooks,
+    )
     .map_err(|_| WinError(1))?;
     #[cfg(not(any(test, feature = "test-hooks")))]
     let io_pool =
@@ -380,10 +395,12 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         };
         let gen_id = pane.begin_navigate(path.clone(), false);
         pane.arm_slow_timer(&path, config.slow_net_ms);
-        pane.cancel = Some(io_pool.submit(pane.id, gen_id, path.clone()));
-        if !path.is_network() {
-            pane.watch = Some(watcher.watch(pane.id, gen_id, path));
-        }
+        let watch_reg = if !path.is_network() {
+            Some(watcher.registrar())
+        } else {
+            None
+        };
+        pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, path, watch_reg));
         panes.push(pane);
         next_pane_id += 1;
     }
@@ -951,16 +968,16 @@ fn activate_pane(pane_index: usize, focus_list: bool) {
             }
         }
         let target_h = Some(app.panes[pane_index].hwnd());
-        // §2.4: Network shares often drop notifications silently; re-enumerate UNC on activation.
-        let unc_refresh = if switched
-            && app.panes[pane_index].path().is_unc()
+        // §2.4: Network locations (UNC and mapped remote drives) skip watching; re-enumerate on activation.
+        let net_refresh = if switched
+            && app.panes[pane_index].path().is_network()
             && !app.panes[pane_index].loading
         {
             app.start_pane_background_refresh(pane_index)
         } else {
             None
         };
-        (changed, target_h, unc_refresh)
+        (changed, target_h, net_refresh)
     });
     if focus_list && let Some(h) = target_hwnd {
         set_focus(h);
@@ -997,12 +1014,22 @@ fn cycle_active_pane(forward: bool) {
 
 fn drain_io_events() {
     let mut syncs = Vec::new();
+    let mut ui_syncs = Vec::new();
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return;
         };
         while let Some(ev) = app.io_pool.try_recv() {
             match ev {
+                LoadEvent::WatchArmed {
+                    pane_id,
+                    generation,
+                    watch,
+                } => {
+                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id) {
+                        p.attach_watch(generation, watch);
+                    }
+                }
                 LoadEvent::Batch {
                     pane_id,
                     generation,
@@ -1021,11 +1048,32 @@ fn drain_io_events() {
                     chunk,
                     was_streamed,
                 } => {
-                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
-                        && let Some(s) =
-                            p.apply_complete(generation, chunk, was_streamed, &app.theme)
-                    {
-                        syncs.push(s);
+                    if let Some(idx) = app.panes.iter().position(|p| p.id == pane_id) {
+                        let applied = app.panes[idx].apply_complete(
+                            generation,
+                            chunk,
+                            was_streamed,
+                            &app.theme,
+                        );
+                        if let Some(s) = applied {
+                            syncs.push(s);
+                            // Reconcile any watch changes observed while baseline enumeration ran.
+                            if let Some(reconcile) = app.panes[idx].take_pending_watch_reconcile() {
+                                match reconcile {
+                                    PendingWatchReconcile::FullRefresh => {
+                                        if let Some(u) = app.start_pane_background_refresh(idx) {
+                                            ui_syncs.push(u);
+                                        }
+                                    }
+                                    PendingWatchReconcile::Delta(names) => {
+                                        let path = app.panes[idx].path().clone();
+                                        let _tok = app
+                                            .io_pool
+                                            .submit_delta(pane_id, generation, path, names);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 LoadEvent::Delta {
@@ -1067,6 +1115,9 @@ fn drain_io_events() {
         s.apply();
         invalidate_rect(s.hwnd, None);
     }
+    for u in ui_syncs {
+        u.apply();
+    }
 }
 
 fn drain_watch_events() {
@@ -1087,8 +1138,15 @@ fn drain_watch_events() {
                         .iter()
                         .position(|p| p.id == pane_id && p.visible && p.generation == generation)
                     {
-                        let path = app.panes[idx].path().clone();
-                        let _tok = app.io_pool.submit_delta(pane_id, generation, path, names);
+                        if app.panes[idx].loading {
+                            // Baseline enumeration for this generation is still running; buffer
+                            // these changed names so `Complete` reconciles them instead of
+                            // overwriting an earlier delta with stale rows.
+                            app.panes[idx].buffer_watch_names(names);
+                        } else {
+                            let path = app.panes[idx].path().clone();
+                            let _tok = app.io_pool.submit_delta(pane_id, generation, path, names);
+                        }
                     }
                 }
                 WatchEvent::FullRefresh {
@@ -1099,9 +1157,12 @@ fn drain_watch_events() {
                         .panes
                         .iter()
                         .position(|p| p.id == pane_id && p.visible && p.generation == generation)
-                        && let Some(s) = app.start_pane_background_refresh(idx)
                     {
-                        syncs.push(s);
+                        if app.panes[idx].loading {
+                            app.panes[idx].pending_watch_full_refresh = true;
+                        } else if let Some(s) = app.start_pane_background_refresh(idx) {
+                            syncs.push(s);
+                        }
                     }
                 }
             }
@@ -1286,7 +1347,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let app = slot.as_mut()?;
                     let idx = app.active_pane;
                     let pane = app.panes.get(idx)?;
-                    if pane.visible && pane.path().is_unc() && !pane.loading {
+                    if pane.visible && pane.path().is_network() && !pane.loading {
                         app.start_pane_background_refresh(idx)
                     } else {
                         None
@@ -2032,7 +2093,7 @@ mod tests {
                         path_b.clone(),
                     ],
                     slow_net_ms: 2_000,
-                    open_hook: None,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
                 },
                 false,
             )
@@ -2201,7 +2262,7 @@ mod tests {
                     layout: LayoutMode::TwoSideBySide,
                     paths: vec![root_path.clone(), beta_path.clone()],
                     slow_net_ms: 2_000,
-                    open_hook: None,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
                 },
                 false,
             )
@@ -2405,7 +2466,7 @@ mod tests {
                     layout: LayoutMode::Single,
                     paths: vec![path.clone()],
                     slow_net_ms: 2_000,
-                    open_hook: None,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
                 },
                 false,
             )
@@ -2445,7 +2506,7 @@ mod tests {
                     layout: LayoutMode::TwoSideBySide,
                     paths: vec![path.clone(), path.clone()],
                     slow_net_ms: 2_000,
-                    open_hook: None,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
                 },
                 false,
             )
@@ -2561,7 +2622,10 @@ mod tests {
                     layout: LayoutMode::TwoSideBySide,
                     paths: vec![path_a.clone(), path_a.clone()],
                     slow_net_ms: 80,
-                    open_hook: Some(hook),
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        open_hook: Some(hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
                 },
                 false,
             )
@@ -2655,5 +2719,287 @@ mod tests {
         assert_eq!(after.user(), before.user());
         assert_eq!(after.threads, before.threads);
         assert_eq!(after.handles(), before.handles());
+    }
+
+    /// Fix 3 + Fix 4 deterministic test (ZERO sleeps!):
+    /// 1. Watch is armed BEFORE baseline enumeration starts.
+    /// 2. `batch_hook` pauses enumeration via a `Barrier` right after reading the pre-change rows
+    ///    (before `LoadEvent::Complete` is emitted).
+    /// 3. While paused, the test creates `added_mid_enum.txt`, deletes `deleted_mid_enum.txt`, and
+    ///    performs a case-only rename `Report.txt` -> `REPORT.txt`.
+    /// 4. Test waits until the watcher event arrives while `pane.loading == true` and buffers in
+    ///    `pending_watch_names`, then releases the enumeration barrier so stale `Complete` arrives.
+    /// 5. Asserts the EXACT final visible rows in `pane.listing()` / `pane.view()` match disk:
+    ///    `added_mid_enum.txt` present, `deleted_mid_enum.txt` absent, `"REPORT.txt"` exact case!
+    #[test]
+    fn watch_before_enum_reconciles_mid_enum_changes_and_case_only_rename_deterministically() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-reconcile", 0);
+        let _ = std::fs::File::create_new(dir.0.join("deleted_mid_enum.txt")).unwrap();
+        let _ = std::fs::File::create_new(dir.0.join("Report.txt")).unwrap();
+        let _ = std::fs::File::create_new(dir.0.join("stay.txt")).unwrap();
+        let dir_path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        let enum_paused = Arc::new(Barrier::new(2));
+        let enum_resume = Arc::new(Barrier::new(2));
+        let paused_h = Arc::clone(&enum_paused);
+        let resume_h = Arc::clone(&enum_resume);
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let batch_hook: qx_core::io_pool::BatchHook = Arc::new(move |pane_id, generation| {
+            if pane_id == 1 && generation == 1 && !paused_once.swap(true, Ordering::AcqRel) {
+                paused_h.wait();
+                resume_h.wait();
+            }
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![dir_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        batch_hook: Some(batch_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            // Wait deterministically for batch 1 to finish (watch was ALREADY armed before enum!).
+            enum_paused.wait();
+
+            // Mutate directory while enumeration is paused before `Complete`!
+            let _ = std::fs::File::create_new(dir.0.join("added_mid_enum.txt")).unwrap();
+            std::fs::remove_file(dir.0.join("deleted_mid_enum.txt")).unwrap();
+            std::fs::rename(dir.0.join("Report.txt"), dir.0.join("REPORT.txt")).unwrap();
+
+            // Pump until the watcher's debounced event arrives while `pane.loading == true`.
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        p.loading
+                            && (p.pending_watch_full_refresh || p.pending_watch_names.len() >= 3)
+                    })
+                }),
+                "watcher must capture mid-enumeration changes and buffer them while loading"
+            );
+
+            // Release enumeration so stale pre-change `Complete` arrives and reconciles!
+            enum_resume.wait();
+
+            // Verify final visible rows reconcile to exact on-disk state and exact casing!
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    APP.with_borrow(|s| {
+                        let p = &s.as_ref().unwrap().panes[0];
+                        if p.loading {
+                            return false;
+                        }
+                        let mut visible_names: Vec<String> = (0..p.view().len())
+                            .filter_map(|row| {
+                                let idx = p.view().entry_index(row)?;
+                                let e = p.listing().get(idx)?;
+                                Some(String::from_utf16_lossy(p.listing().name_utf16(e)))
+                            })
+                            .collect();
+                        visible_names.sort();
+                        visible_names == vec!["REPORT.txt", "added_mid_enum.txt", "stay.txt"]
+                    })
+                }),
+                "final visible rows must include added_mid_enum.txt, exclude deleted_mid_enum.txt, and show exact REPORT.txt spelling"
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 2 end-to-end test: a local-letter path whose watch open stalls (simulating a local
+    /// directory junction pointing to an unavailable SMB share) must neither block healthy panes
+    /// nor hang app exit past bounded shutdown.
+    #[test]
+    fn stalled_local_watch_open_exits_within_bounded_shutdown() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let healthy = TempDir::create("qx-watch-ok", 6);
+        let junction_sim = TempDir::create("qx-watch-junction", 2);
+        let healthy_path = WidePath::from_os_str(healthy.0.as_os_str()).unwrap();
+        let junction_path = WidePath::from_os_str(junction_sim.0.as_os_str()).unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let entered_h = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_h = Arc::clone(&release);
+        let j_match = junction_path.clone();
+
+        let watch_hook: qx_core::watcher::WatchOpenHook = Arc::new(move |p| {
+            if *p == j_match {
+                entered_h.wait();
+                let (lock, cvar) = &*release_h;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cvar.wait(done).unwrap();
+                }
+                return Some(Err(WinError(995)));
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![junction_path, healthy_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        watch_open_hook: Some(watch_hook),
+                        ..qx_core::io_pool::IoTestHooks::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+            entered.wait();
+
+            // Healthy pane 1 loads AND watches live while pane 0's local watch open is stalled!
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[1];
+                    !p.loading && p.view().len() == 6 && p.watch.is_some()
+                })
+            }));
+            let _ = std::fs::File::create_new(healthy.0.join("live_ok.txt")).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[1];
+                    let w: Vec<u16> = "live_ok.txt".encode_utf16().collect();
+                    p.listing().find_index_by_name(&w).is_some()
+                })
+            }));
+
+            // Closing the app while pane 0's watch open is stalled finishes within bounded time!
+            let t0 = Instant::now();
+            shutdown_main_window(main_win);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(1500),
+                "app shutdown hung on stalled local watch open: {elapsed:?}"
+            );
+        }
+
+        // Release simulated stuck worker so debug counters return cleanly.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let now = qx_win::LiveCounters::snapshot();
+            if now.threads == before.threads && now.handles() == before.handles() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
+    }
+
+    /// Fix 6 end-to-end test: when both `sibling` and `sibling ` (trailing space) exist, opening
+    /// `\\?\...\sibling ` keeps the `\\?\` prefix in the address bar EDIT control, and resubmitting
+    /// that exact shown text opens `sibling ` (NOT `sibling`).
+    #[test]
+    fn verbatim_trailing_space_folder_round_trips_through_address_bar() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempDir::create("qx-verbatim-rt", 0);
+        let normal_dir = root.0.join("sibling");
+        let space_ext_str = format!("\\\\?\\{}\\sibling ", root.0.display());
+        std::fs::create_dir(&normal_dir).unwrap();
+        std::fs::create_dir(&space_ext_str).unwrap();
+        let _ = std::fs::File::create_new(normal_dir.join("from_normal.txt")).unwrap();
+        let _ = std::fs::File::create_new(format!("{space_ext_str}\\from_space.txt")).unwrap();
+
+        let root_path = WidePath::from_os_str(root.0.as_os_str()).unwrap();
+        let space_path = WidePath::from_str_path(&space_ext_str).unwrap();
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![root_path],
+                    slow_net_ms: 2_000,
+                    io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            // Open the trailing-space folder via verbatim `\\?\` path.
+            navigate_pane(0, space_path.clone(), true);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected: Vec<u16> = "from_space.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &space_path
+                        && p.listing().find_index_by_name(&expected).is_some()
+                })
+            }));
+
+            // Read the EXACT text displayed in the Win32 EDIT address bar.
+            let (pane0_id, edit_hwnd) = APP.with_borrow(|s| {
+                let p = &s.as_ref().unwrap().panes[0];
+                (p.id, p.edit_hwnd())
+            });
+            let shown_utf16 = get_window_text_utf16(edit_hwnd);
+            let shown_str = String::from_utf16_lossy(&shown_utf16);
+            assert!(
+                shown_str.starts_with("\\\\?\\") && shown_str.ends_with("sibling "),
+                "address bar must keep verbatim prefix for trailing-space folder, got '{shown_str}'"
+            );
+
+            // Resubmit the exact shown address bar text and verify it opens `sibling ` (NOT `sibling`)!
+            submit_address_bar_for_pane_id(pane0_id, &shown_utf16);
+            assert!(wait_until(Duration::from_secs(3), || {
+                APP.with_borrow(|s| {
+                    let p = &s.as_ref().unwrap().panes[0];
+                    let expected_space: Vec<u16> = "from_space.txt".encode_utf16().collect();
+                    let wrong_normal: Vec<u16> = "from_normal.txt".encode_utf16().collect();
+                    !p.loading
+                        && p.path() == &space_path
+                        && p.listing().find_index_by_name(&expected_space).is_some()
+                        && p.listing().find_index_by_name(&wrong_normal).is_none()
+                })
+            }));
+
+            shutdown_main_window(main_win);
+        }
+
+        // Clean up trailing-space folder via extended path before TempDir drops.
+        let _ = std::fs::remove_dir_all(&space_ext_str);
+        let after = qx_win::LiveCounters::snapshot();
+        assert_eq!(after.watch_slots, before.watch_slots);
+        assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
+        assert_eq!(after.handles(), before.handles());
+        assert_eq!(after.threads, before.threads);
     }
 }

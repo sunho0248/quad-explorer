@@ -3,6 +3,9 @@
 //! This is the only crate in the workspace allowed to own raw Win32 handles or invoke raw
 //! release APIs (`CloseHandle`, `DeleteObject`, `DeleteDC`, `ReleaseDC`, `DestroyWindow`, etc.).
 
+#[cfg(all(feature = "test-helpers", not(debug_assertions)))]
+compile_error!("the `test-helpers` feature is strictly forbidden in release builds");
+
 pub mod com;
 pub mod counters;
 pub mod fs;
@@ -313,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_slot_iocp_pinning_and_cancel_returns_counters_to_baseline() {
+    fn watch_port_enforces_pinning_on_close_and_drop_returns_counters_to_baseline() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let _guard = COUNTER_LOCK.lock().unwrap();
@@ -324,15 +327,14 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("qx-watch-slot-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("qx-watch-port-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let ext = WideCString::new(&format!("\\\\?\\{}", dir.display())).unwrap();
 
         {
-            let iocp = watch::IoCompletionPort::new().unwrap();
+            let mut port = watch::WatchPort::new().unwrap();
             let dir_h = fs::open_directory_for_watch(&ext).unwrap();
-            let mut slot = watch::WatchSlot::create(1, dir_h, &iocp).unwrap();
-            slot.arm_read().unwrap();
+            port.add_watch(1, dir_h).unwrap();
 
             #[cfg(debug_assertions)]
             {
@@ -341,38 +343,70 @@ mod tests {
                 assert_eq!(mid.watch_pending_reads, before.watch_pending_reads + 1);
             }
 
-            // Create a file and verify we receive a change packet.
+            // Create a file and verify we receive a change event and slot stays re-armed.
             let _ = std::fs::File::create_new(dir.join("hello.txt")).unwrap();
-            let mut pkts = Vec::new();
-            iocp.dequeue(2000, &mut pkts).unwrap();
-            assert_eq!(pkts.len(), 1);
-            let ev = slot.on_completion(&pkts[0]).unwrap();
-            match ev {
-                watch::WatchCompletion::Changes(names) => {
-                    assert!(
-                        names
-                            .iter()
-                            .any(|n| String::from_utf16_lossy(n).eq_ignore_ascii_case("hello.txt"))
-                    );
+            let mut saw_hello = false;
+            port.poll_completions(2000, |ev| {
+                if let watch::WatchPortEvent::Changes { id: 1, names } = ev
+                    && names
+                        .iter()
+                        .any(|n| String::from_utf16_lossy(n).eq_ignore_ascii_case("hello.txt"))
+                {
+                    saw_hello = true;
                 }
-                other => panic!("expected Changes, got {other:?}"),
-            }
+            })
+            .unwrap();
+            assert!(saw_hello);
+            assert!(port.is_active(1));
 
-            // Re-arm and then close while read is pending: must stay pinned until packet dequeues.
-            slot.arm_read().unwrap();
-            assert!(!slot.begin_close());
-            iocp.dequeue(2000, &mut pkts).unwrap();
-            assert_eq!(pkts.len(), 1);
-            assert_eq!(
-                slot.on_completion(&pkts[0]),
-                Some(watch::WatchCompletion::Closed)
-            );
-            drop(slot);
+            // Close slot 1 explicitly: remains pinned until its completion packet is dequeued.
+            port.begin_close(1);
+            assert_eq!(port.slot_count(), 1);
+            let mut saw_closed = false;
+            port.poll_completions(2000, |ev| {
+                if matches!(ev, watch::WatchPortEvent::Closed { id: 1 }) {
+                    saw_closed = true;
+                }
+            })
+            .unwrap();
+            assert!(saw_closed);
+            assert_eq!(port.slot_count(), 0);
+
+            // Add another watch and drop `WatchPort` directly (simulating early return / unwind)
+            // while a read is still pending: `WatchPort::drop` must cancel & drain safely!
+            let dir_h2 = fs::open_directory_for_watch(&ext).unwrap();
+            port.add_watch(2, dir_h2).unwrap();
+            drop(port);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
         let after = LiveCounters::snapshot();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn stat_entry_with_name_returns_exact_on_disk_casing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx-stat-case-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let f1 = dir.join("Report.txt");
+        let f2 = dir.join("REPORT.txt");
+        let _ = std::fs::File::create_new(&f1).unwrap();
+        std::fs::rename(&f1, &f2).unwrap();
+
+        let query = WideCString::new(&format!("\\\\?\\{}", f1.display())).unwrap();
+        let res = fs::stat_entry_with_name(&query).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&res.exact_name.unwrap()),
+            "REPORT.txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

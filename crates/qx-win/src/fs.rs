@@ -10,9 +10,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO,
     FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetDriveTypeW,
-    GetFileAttributesExW, GetFileExInfoStandard, GetFileInformationByHandleEx, GetFullPathNameW,
-    OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, GetDriveTypeW, GetFileAttributesExW,
+    GetFileExInfoStandard, GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
@@ -74,6 +75,13 @@ pub struct EntryStat {
     pub attrs: u32,
 }
 
+/// On-disk metadata plus exact on-disk UTF-16 filename returned by `stat_entry_with_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStatWithName {
+    pub exact_name: Option<Vec<u16>>,
+    pub stat: EntryStat,
+}
+
 /// Opens a directory handle with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED` for
 /// overlapped `ReadDirectoryChangesW` change watching (docs/architecture.md §2.4).
 pub fn open_directory_for_watch(extended_path: &WideCStr) -> Result<WinHandle, WinError> {
@@ -121,6 +129,71 @@ pub fn stat_entry(extended_path: &WideCStr) -> Result<Option<EntryStat>, WinErro
         size,
         mtime,
         attrs: data.dwFileAttributes,
+    }))
+}
+
+/// Queries metadata AND the exact on-disk UTF-16 filename spelling via `FindFirstFileExW`
+/// (resolving case-only renames such as `Report.txt` -> `REPORT.txt` in a single kernel call).
+///
+/// Falls back to `stat_entry` if the leaf component contains wildcard characters (`*` or `?`).
+pub fn stat_entry_with_name(
+    extended_path: &WideCStr,
+) -> Result<Option<EntryStatWithName>, WinError> {
+    let slice = extended_path.as_slice_without_nul();
+    let leaf = slice.rsplit(|&c| c == b'\\' as u16).next().unwrap_or(slice);
+    if leaf.is_empty() || leaf.contains(&(b'*' as u16)) || leaf.contains(&(b'?' as u16)) {
+        return Ok(stat_entry(extended_path)?.map(|stat| EntryStatWithName {
+            exact_name: None,
+            stat,
+        }));
+    }
+
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `extended_path` is validated NUL-terminated UTF-16; returned handle is immediately
+    // wrapped in `FindHandle` so `FindClose` always runs on drop.
+    let res = unsafe {
+        FindFirstFileExW(
+            extended_path.as_pcwstr(),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            windows::Win32::Storage::FileSystem::FIND_FIRST_EX_FLAGS(0),
+        )
+    };
+    let raw = match res {
+        Ok(h) => h,
+        Err(err) => {
+            let code = WinError::from_windows(&err);
+            if code.code() == ERROR_FILE_NOT_FOUND.0 || code.code() == ERROR_PATH_NOT_FOUND.0 {
+                return Ok(None);
+            }
+            return Err(code);
+        }
+    };
+    // SAFETY: `FindFirstFileExW` succeeded and returned a freshly owned search handle.
+    let _find_guard = unsafe { crate::FindHandle::from_raw(raw)? };
+
+    let name_len = data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cFileName.len());
+    let exact_name = if name_len > 0 {
+        Some(data.cFileName[..name_len].to_vec())
+    } else {
+        None
+    };
+    let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+    let mtime = (((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+        | (data.ftLastWriteTime.dwLowDateTime as u64)) as i64;
+    Ok(Some(EntryStatWithName {
+        exact_name,
+        stat: EntryStat {
+            size,
+            mtime,
+            attrs: data.dwFileAttributes,
+        },
     }))
 }
 
