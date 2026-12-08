@@ -8,13 +8,18 @@
 //! pane by 7 px per frame (B8); `QX_PERF_CHURN=<folder>` repeats "open that folder, page
 //! through it (filling and evicting the icon caches), go back, settle 4 s" and writes the
 //! process's handle / GDI / USER counts after each cycle (B6 zero-growth check).
+//! `QX_PERF_KEYS=1` (with `QX_PERF_NAV`) posts Down keys to pane 1 from another thread, one at a
+//! time, while the navigated folder is still streaming, and writes `key_ms` (post → the pane's
+//! key handler runs) for each (B11).
 //! Nothing here runs, allocates or wakes when the variable is not set.
 
 #![deny(unsafe_code)]
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Tab switches measured for B5 (the first two are warm-up).
 const TAB_SWITCHES: u32 = 9;
@@ -86,6 +91,16 @@ pub struct Probe {
     churn_cycles: u32,
     nav_seen: bool,
     settle_timer: Option<qx_win::user::TimerGuard>,
+    keys_enabled: bool,
+    keys: Option<KeyPoster>,
+    key_ms: Vec<f64>,
+}
+
+/// The B11 key-posting thread: `posted_us` holds the post time of the key not yet handled (0
+/// when none is pending); `stop` ends the thread.
+struct KeyPoster {
+    posted_us: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
 }
 
 pub fn now_us() -> u128 {
@@ -116,6 +131,9 @@ impl Probe {
             churn_cycles: 0,
             nav_seen: false,
             settle_timer: None,
+            keys_enabled: std::env::var("QX_PERF_KEYS").as_deref() == Ok("1"),
+            keys: None,
+            key_ms: Vec::new(),
         })
     }
 
@@ -221,6 +239,7 @@ impl Probe {
                 "private_bytes={}",
                 qx_win::metrics::current_process_private_bytes().unwrap_or(0)
             ));
+            self.finish_keys();
         }
         match self.phase {
             Phase::Loading if self.complete_marked && self.churn_dir.is_some() => {
@@ -273,6 +292,68 @@ impl Probe {
             }
             _ => self.maybe_start_scroll(all_visible_complete),
         }
+    }
+
+    /// B11: pane 1 (`pane`) shows the first rows of the `QX_PERF_NAV` folder and is still
+    /// loading: start posting Down keys to it from another thread, one at a time.
+    pub fn maybe_start_keys(&mut self, pane: isize, rows: usize, loading: bool) {
+        if !self.keys_enabled || self.nav_round != 1 || self.keys.is_some() || rows == 0 || !loading
+        {
+            return;
+        }
+        let posted_us = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (posted, done) = (posted_us.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let hwnd = windows::Win32::Foundation::HWND(pane as *mut core::ffi::c_void);
+            while !done.load(Ordering::Acquire) {
+                posted.store(now_us() as u64, Ordering::Release);
+                let down = windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0 as usize;
+                if !qx_win::user::post_message(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
+                    windows::Win32::Foundation::WPARAM(down),
+                    windows::Win32::Foundation::LPARAM(1),
+                ) {
+                    return;
+                }
+                let t = Instant::now();
+                while posted.load(Ordering::Acquire) != 0 && t.elapsed() < Duration::from_secs(1) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        self.keys = Some(KeyPoster { posted_us, stop });
+    }
+
+    /// Pane 1's key handler is running: record how long the posted key waited.
+    pub fn key_handled(&mut self) {
+        if let Some(k) = &self.keys {
+            let posted = k.posted_us.swap(0, Ordering::AcqRel);
+            if posted != 0 {
+                self.key_ms
+                    .push((now_us() as u64).saturating_sub(posted) as f64 / 1000.0);
+            }
+        }
+    }
+
+    /// The `QX_PERF_NAV` folder is complete: stop posting and write the B11 samples.
+    fn finish_keys(&mut self) {
+        if !self.keys_enabled || self.nav_round != 1 {
+            return;
+        }
+        self.keys_enabled = false;
+        if let Some(k) = self.keys.take() {
+            k.stop.store(true, Ordering::Release);
+        }
+        let mut lines: String = self
+            .key_ms
+            .iter()
+            .map(|ms| format!("key_ms={ms:.3}\n"))
+            .collect();
+        lines.push_str("keys_done=1");
+        self.write(&lines);
     }
 
     /// The posted tab switch is about to run: B5 is timed from here to the next pane 1 paint.

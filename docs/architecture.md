@@ -655,6 +655,7 @@ How a target is checked:
 | B8 | scrolling 4 panes: ≥ 99 % of display refresh, **≤ 1 % janky frames** (≤ 7 of 750), **≤ 25 %** of one core | 75.0 fps, 0 janky, 17 % at 20 % background load; a QA run at 84–100 % load got 71.7 fps and 33 late frames | `--scroll` mode, as in `bench`, under the load guard |
 | B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design estimate in §2.1 | debug counter of listing bytes, checked in a unit test |
 | B10 | soak: flat private bytes, handles, GDI, USER and threads (§4.6) | not measured | `xtask soak` |
+| B11 | key input while a 100,000-entry folder streams: **≤ 16 ms** median (one 60 Hz frame) from posting a Down key to pane 1 until its key handler runs; the slowest key is reported | median 0.40 ms (n = 29), slowest 19.1 ms on the test PC (the slowest lands on the completion step plus its full repaint) | `QX_PERF_KEYS=1`: a thread in the app posts one key at a time between first rows and complete, 3 launches |
 
 Note on B6 counts and OS IME/Text Services injection (measured on PR 1 release build, 4 panes x 10,000 synthetic files, 3 s settle + 10 s idle):
 - **App-owned share (idle):** 3 threads (1 UI + 2 fixed `IoPool` workers), 2 kernel handles (worker thread handles for `CancelSynchronousIo`), 19 GDI objects (11 in `Theme` + 8 across four pane `BackBuffer`s when painted; 11 before paint), and 8 USER objects (1 main window + 4 pane child windows + 3 menu handles).
@@ -670,10 +671,12 @@ the test PC, and 272 on the CI runner, so the limit was raised from 250 to 300. 
 limit cannot hide a leak, `xtask perf` also runs six cycles of "open a 1,000-entry folder with 700
 extensions and 300 `.ico` files, page through every row (filling and evicting both icon caches,
 starting and stopping the shell thread), go back, settle 4 s" and requires handles, GDI and USER
-objects after every cycle to equal the counts after the first (warm-up) cycle exactly. The gate
-only counts a run that really churned: six positive samples per counter, all 1,000 rows listed in
-every cycle (an empty or failed listing stops the script), and evictions in both icon caches
-during the measured cycles. Measured:
+objects after every cycle to be at or below the counts after the first (warm-up) cycle: any
+rise fails, a drop (the OS freeing something, e.g. one USER object) passes, and the report shows
+the real signed change. The gate only counts a run that really churned: six positive samples per
+counter, all rows listed in every cycle (1,000 entries plus the fixture's ownership marker; an
+empty or failed listing stops the script), and evictions in both icon caches in every measured
+cycle. Measured:
 365 handles / 833 GDI / 275 USER after each cycle (with 256 cached per-file icons), zero growth.
 
 How `xtask perf` measures (PR 3). `cargo xtask fixtures` makes `target/qx-fixtures/{f1k,f10k,f100k,ficons}`

@@ -1950,6 +1950,9 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         let visible = app.visible_panes.min(app.panes.len());
                         let all_done = app.panes[..visible].iter().all(|p| !p.loading);
                         let p0 = &app.panes[0];
+                        if p0.hwnd() == hwnd {
+                            probe.maybe_start_keys(hwnd.0 as isize, p0.view().len(), p0.loading);
+                        }
                         let action = probe.after_paint(
                             p0.hwnd() == hwnd,
                             p0.view().len(),
@@ -2195,6 +2198,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            APP.with_borrow_mut(|slot| {
+                if let Some(probe) = slot.as_mut().and_then(|a| a.perf.as_mut()) {
+                    probe.key_handled();
+                }
+            });
             let vk = wp.0 as u16;
             let is_sys = msg == WM_SYSKEYDOWN;
             if let Some(cmd) = match_global_shortcut(vk, is_sys, false) {

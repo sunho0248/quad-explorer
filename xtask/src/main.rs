@@ -440,6 +440,7 @@ fn cmd_perf(args: &[String]) -> Res<()> {
     perf_tab_switch(&cfg, &mut r)?;
     perf_idle(&cfg, &mut r)?;
     perf_churn(&cfg, &mut r)?;
+    perf_keys_during_load(&cfg, &mut r)?;
     perf_scroll(&cfg, &mut r)?;
     perf_in_process(&cfg, &mut r)?;
 
@@ -704,10 +705,65 @@ fn perf_idle(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     Ok(())
 }
 
+/// B11 input while a 100k folder streams: Down keys are posted to pane 1 one at a time from
+/// another thread of the app between the first rows and completion; each sample is post → the
+/// pane's key handler runs. No input budget is stated elsewhere, so the target is one 60 Hz
+/// frame (16 ms) for the median, as for every §5 time (CI x3); the slowest key, which arrives
+/// while the completion step and its full repaint run, is reported but not enforced.
+fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let scale = if cfg.ci { 3.0 } else { 1.0 };
+    let out = cfg.work.join("marks.txt");
+    let (f1k, f100k) = (cfg.fixtures.join("f1k"), cfg.fixtures.join("f100k"));
+    let mut samples = Vec::new();
+    let mut load: f64 = 0.0;
+    for _ in 0..3 {
+        load = load.max(wait_until_quiet(cfg.ci)?);
+        let mut run = Run::start(
+            &cfg.exe,
+            &[&f1k],
+            &[("QX_PERF_NAV", path_str(&f100k)?), ("QX_PERF_KEYS", "1")],
+            &out,
+        )?;
+        let m = run.wait_for("keys_done", Duration::from_secs(60))?;
+        samples.extend(m.get("key_ms").cloned().unwrap_or_default());
+    }
+    let (value, ok) = keys_gate(&mut samples, 16.0 * scale);
+    r.row(
+        "B11",
+        "key input while 100k streams → handled",
+        format!("{value} (load {load:.0}%)"),
+        format!("{:.0} ms", 16.0 * scale),
+        ok,
+        true,
+    );
+    let max = samples.iter().copied().fold(0.0, f64::max);
+    r.row(
+        "B11",
+        "slowest key (lands on completion + repaint)",
+        format!("{max:.2} ms"),
+        format!("{:.0} ms", 16.0 * scale),
+        max <= 16.0 * scale,
+        false,
+    );
+    Ok(())
+}
+
+/// B11 gate: at least one key handled while loading, and the median within `budget_ms`.
+fn keys_gate(samples: &mut [f64], budget_ms: f64) -> (String, bool) {
+    if samples.is_empty() {
+        return ("no key handled while loading".into(), false);
+    }
+    let med = median(samples);
+    (
+        format!("{med:.2} ms median (n={})", samples.len()),
+        med <= budget_ms,
+    )
+}
+
 /// B6 zero growth: the app opens the icon-churn folder, pages through it (filling and evicting
 /// the type and per-file icon caches, starting and stopping the shell thread), goes back and
 /// settles, six times. Counts after the warm-up cycle (which initialises the OS icon cache) are
-/// the baseline; every later cycle must match it exactly.
+/// the baseline; no later cycle may be above it (a drop is not a leak).
 fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let out = cfg.work.join("marks.txt");
     let f1k = cfg.fixtures.join("f1k");
@@ -736,18 +792,26 @@ fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         ("churn_user", "USER objects"),
     ] {
         let v = m.get(key).cloned().unwrap_or_default();
-        let (base, rest) = v.split_first().ok_or("no churn samples")?;
-        let growth = rest.iter().map(|x| x - base).fold(0.0, f64::max);
+        let (base, delta, ok) = churn_growth(&v).ok_or("no churn samples")?;
         r.row(
             "B6",
             &format!("{what} growth over 5 icon/folder churn cycles"),
-            format!("{growth:+} (baseline {base}, samples {rest:?})"),
-            "0".into(),
-            rest.iter().all(|x| x == base),
+            format!("{delta:+} (baseline {base}, samples {:?})", &v[1..]),
+            "≤ 0".into(),
+            ok,
             true,
         );
     }
     Ok(())
+}
+
+/// B6 zero-growth gate for one counter: the first sample (after the warm-up cycle) is the
+/// baseline, and any later sample above it fails; a drop (the OS freeing something) passes.
+/// Returns (baseline, largest signed change from it, pass); `None` without later samples.
+fn churn_growth(v: &[f64]) -> Option<(f64, f64, bool)> {
+    let (base, rest) = v.split_first()?;
+    let delta = rest.iter().map(|x| x - base).reduce(f64::max)?;
+    Some((*base, delta, delta <= 0.0))
 }
 
 /// Rows the app lists for the `ficons` fixture: its entries plus the ownership marker.
@@ -939,6 +1003,32 @@ mod tests {
         assert!(b8_frame_rate_ok(59.9, 60.0));
         assert!(b8_frame_rate_ok(74.7, 75.0));
         assert!(!b8_frame_rate_ok(30.0, 0.0));
+    }
+
+    /// Growth gate: a drop below the baseline passes with its real signed delta, any rise fails.
+    #[test]
+    fn churn_growth_fails_only_on_increase() {
+        assert_eq!(
+            churn_growth(&[276.0, 276.0, 275.0, 276.0, 276.0, 275.0]),
+            Some((276.0, 0.0, true))
+        );
+        assert_eq!(
+            churn_growth(&[276.0, 275.0, 275.0, 275.0, 275.0, 275.0]),
+            Some((276.0, -1.0, true))
+        );
+        assert_eq!(
+            churn_growth(&[365.0, 365.0, 364.0, 366.0, 365.0, 365.0]),
+            Some((365.0, 1.0, false))
+        );
+        assert_eq!(churn_growth(&[365.0]), None);
+        assert_eq!(format!("{:+}", -1.0_f64), "-1");
+    }
+
+    #[test]
+    fn keys_gate_needs_samples_and_bounds_the_median() {
+        assert!(!keys_gate(&mut [], 16.0).1);
+        assert!(keys_gate(&mut [0.4, 2.0, 21.0], 16.0).1);
+        assert!(!keys_gate(&mut [0.4, 16.5, 21.0], 16.0).1);
     }
 
     /// The churn gate rejects a baseline without follow-ups, a short or empty listing and a run
