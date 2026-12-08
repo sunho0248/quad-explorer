@@ -4,19 +4,19 @@
 //! - portable-mode detection (`ConfigPaths::resolve`)
 //! - `settings.toml` and `session.toml` reads, move-aside backups, and atomic writes
 //! - transactional folder-set saves
-//! - validated shutdown session saves (`SessionState::save_checked`) with bounded timeout
+//! - validated shutdown session saves (`SessionState::save_checked_cancellable`) with bounded timeout
 //!
 //! Spawns a single `"qx-config"` thread only while work is queued and exits immediately once the
 //! queue drains, preserving the B6 thread budget (`<= 6`) and B7 idle budget (`0` cycles).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use qx_win::{OwnedThread, WinHandle};
 
-use crate::config::{LoadOutcome, SessionSaveOutcome};
+use crate::config::{LoadOutcome, SaveCancelResult, SavePublishGate, SessionSaveOutcome};
 use crate::{ConfigPaths, Error, SessionState, Settings};
 
 /// Default bounded wait for pending config/session I/O during shutdown.
@@ -26,14 +26,27 @@ pub const DEFAULT_CONFIG_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500)
 pub type ConfigWakeFn = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub type ConfigIoHook = Arc<dyn Fn(&std::path::Path) -> Result<(), Error> + Send + Sync>;
+pub type ConfigIoHook = Arc<dyn Fn(&Path) -> Result<(), Error> + Send + Sync>;
 
-/// Test-only hooks for simulating slow, stalled, or failing config I/O (forbidden in release).
+#[cfg(any(test, feature = "test-hooks"))]
+pub type ConfigPhaseHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub type SpawnFailHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Test-only hooks for simulating slow, stalled, failing, or spawn-failing config I/O
+/// (strictly excluded from shipped release builds).
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Default)]
 pub struct ConfigTestHooks {
     pub read_hook: Option<ConfigIoHook>,
     pub write_hook: Option<ConfigIoHook>,
+    /// Invoked after writing & flushing `.tmp`, immediately BEFORE `begin_publish()` + rename.
+    pub before_publish_hook: Option<ConfigPhaseHook>,
+    /// Invoked immediately AFTER `begin_publish()` transitions to `Publishing` (point of no return).
+    pub during_publish_hook: Option<ConfigPhaseHook>,
+    /// When returning `true`, simulates `OwnedThread::spawn` failure.
+    pub fail_spawn: Option<SpawnFailHook>,
 }
 
 /// Request describing what startup persistence data should be loaded off-thread.
@@ -57,7 +70,10 @@ pub struct ConfigStartupResult {
 #[derive(Debug)]
 pub enum ConfigEvent {
     StartupLoaded(Box<ConfigStartupResult>),
-    SettingsSaved(Result<Settings, Error>),
+    SettingsSaved {
+        paths: Option<ConfigPaths>,
+        result: Result<Settings, Error>,
+    },
 }
 
 /// Result of `ConfigWorker::shutdown_and_save`.
@@ -65,20 +81,27 @@ pub enum ConfigEvent {
 pub enum ShutdownSaveStatus {
     /// No work was pending or all pending work completed cleanly within the timeout.
     Completed,
-    /// Config I/O remained stalled past the bounded timeout; worker was cancelled/detached and
-    /// any pending session write was skipped.
-    TimedOut,
+    /// Config I/O timed out before atomic publication; pending save was cancelled/skipped and
+    /// will not commit.
+    TimedOutSkipped,
+    /// Config I/O timed out while the atomic replace was already underway (past the point of no
+    /// return); on-disk outcome is unknown.
+    TimedOutOutcomeUnknown,
+    /// Could not spawn `"qx-config"` to run the shutdown save.
+    SpawnFailed,
 }
 
 enum ConfigJob {
     StartupLoad(ConfigStartupRequest),
     SaveSettings {
-        path: PathBuf,
+        path: Option<PathBuf>,
         settings: Settings,
+        gate: Arc<SavePublishGate>,
     },
     SaveSession {
-        path: PathBuf,
+        path: Option<PathBuf>,
         session: SessionState,
+        gate: Arc<SavePublishGate>,
     },
 }
 
@@ -86,6 +109,7 @@ enum ConfigJob {
 struct SharedState {
     jobs: VecDeque<ConfigJob>,
     active_thread: Option<Arc<WinHandle>>,
+    active_save_gate: Option<Arc<SavePublishGate>>,
     worker_alive: bool,
     worker_finished: bool,
     shutting_down: bool,
@@ -96,24 +120,26 @@ struct Shared {
     cvar: Condvar,
 }
 
-struct ActiveThreadGuard {
+struct ActiveJobGuard {
     shared: Arc<Shared>,
 }
 
-impl ActiveThreadGuard {
-    fn register(shared: Arc<Shared>) -> Self {
-        if let Ok(h) = WinHandle::open_current_thread() {
-            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_thread = Some(Arc::new(h));
-        }
+impl ActiveJobGuard {
+    fn register(shared: Arc<Shared>, save_gate: Option<Arc<SavePublishGate>>) -> Self {
+        let thread_h = WinHandle::open_current_thread().ok().map(Arc::new);
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_thread = thread_h;
+        st.active_save_gate = save_gate;
+        drop(st);
         Self { shared }
     }
 }
 
-impl Drop for ActiveThreadGuard {
+impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active_thread = None;
+        st.active_save_gate = None;
     }
 }
 
@@ -166,14 +192,27 @@ impl ConfigWorker {
     }
 
     /// Starts resolving `ConfigPaths` and loading `settings.toml` (and optionally `session.toml`)
-    /// on the background `"qx-config"` thread. Returns immediately without blocking.
-    pub fn submit_startup_load(&mut self, request: ConfigStartupRequest) {
-        self.enqueue(ConfigJob::StartupLoad(request));
+    /// on the background `"qx-config"` thread. Returns `Err` immediately if the worker thread
+    /// cannot be spawned so the UI can clear `config_pending` and continue on defaults.
+    pub fn submit_startup_load(&mut self, request: ConfigStartupRequest) -> Result<(), Error> {
+        self.enqueue(ConfigJob::StartupLoad(request))
     }
 
     /// Submits a candidate `Settings` snapshot to be saved atomically off the UI thread.
-    pub fn submit_save_settings(&mut self, path: PathBuf, settings: Settings) {
-        self.enqueue(ConfigJob::SaveSettings { path, settings });
+    /// If `path` is `None`, the worker resolves `ConfigPaths::resolve()` off-thread first.
+    /// Returns `Err` immediately if the worker thread cannot be spawned so the UI can clear
+    /// `settings_save_in_flight` and allow retry.
+    pub fn submit_save_settings(
+        &mut self,
+        path: Option<PathBuf>,
+        settings: Settings,
+    ) -> Result<(), Error> {
+        let gate = Arc::new(SavePublishGate::new());
+        self.enqueue(ConfigJob::SaveSettings {
+            path,
+            settings,
+            gate,
+        })
     }
 
     /// Non-blocking poll for completed config events. Also reaps the exited worker handle once
@@ -197,26 +236,46 @@ impl ConfigWorker {
         }
     }
 
-    /// Runs an optional validated session save (`SessionState::save_checked`) on `"qx-config"`
-    /// and waits up to `self.shutdown_timeout`. If config I/O is stalled (e.g. unreachable UNC
-    /// profile), attempts `CancelSynchronousIo`, detaches the stuck worker, logs a warning, and
-    /// returns without hanging shutdown.
+    /// Runs an optional validated session save (`SessionState::save_checked_cancellable`) on
+    /// `"qx-config"` and waits up to `self.shutdown_timeout`.
+    ///
+    /// Never performs synchronous file I/O or takes the file logger's blocking mutex on the
+    /// calling thread. If a save is still stalled when the timeout expires:
+    /// - Before atomic replace (`Preparing -> Cancelled`): cancels the save so it cannot commit
+    ///   later, calls `CancelSynchronousIo`, detaches if stuck, and returns `TimedOutSkipped`.
+    /// - After atomic replace started (`Publishing`): calls `CancelSynchronousIo`, detaches if
+    ///   stuck, logs non-blockingly that the outcome is unknown, and returns
+    ///   `TimedOutOutcomeUnknown`.
     pub fn shutdown_and_save(
         &mut self,
-        session_save: Option<(PathBuf, SessionState)>,
+        session_save: Option<(Option<PathBuf>, SessionState)>,
     ) -> ShutdownSaveStatus {
         self.shutdown_and_save_with_timeout(session_save, self.shutdown_timeout)
     }
 
     pub fn shutdown_and_save_with_timeout(
         &mut self,
-        session_save: Option<(PathBuf, SessionState)>,
+        session_save: Option<(Option<PathBuf>, SessionState)>,
         timeout: Duration,
     ) -> ShutdownSaveStatus {
         let had_session_save = session_save.is_some();
-        if let Some((path, session)) = session_save {
-            self.enqueue(ConfigJob::SaveSession { path, session });
-        }
+        let queued_gate = if let Some((path, session)) = session_save {
+            let gate = Arc::new(SavePublishGate::new());
+            if let Err(e) = self.enqueue(ConfigJob::SaveSession {
+                path,
+                session,
+                gate: Arc::clone(&gate),
+            }) {
+                crate::logging::warn_nonblocking(
+                    module_path!(),
+                    &format!("skipping session save on shutdown: {e}"),
+                );
+                return ShutdownSaveStatus::SpawnFailed;
+            }
+            Some(gate)
+        } else {
+            None
+        };
 
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.shutting_down = true;
@@ -256,13 +315,34 @@ impl ConfigWorker {
         }
 
         if st.worker_alive {
-            // Still blocked past the bounded timeout: attempt CancelSynchronousIo and give it a
-            // brief window to unwind before detaching.
+            // Cancel any queued (unstarted) saves immediately so they can never run later, and
+            // atomically inspect/cancel the active save gate BEFORE checking/detaching the thread.
+            let mut outcome_unknown = false;
+            for job in st.jobs.drain(..) {
+                match job {
+                    ConfigJob::SaveSettings { gate, .. } | ConfigJob::SaveSession { gate, .. } => {
+                        let _ = gate.cancel_on_timeout();
+                    }
+                    ConfigJob::StartupLoad(_) => {}
+                }
+            }
+            if let Some(ref active_gate) = st.active_save_gate
+                && active_gate.cancel_on_timeout() == SaveCancelResult::PublishInFlightUnknown
+            {
+                outcome_unknown = true;
+            }
+            if let Some(ref q_gate) = queued_gate
+                && q_gate.cancel_on_timeout() == SaveCancelResult::PublishInFlightUnknown
+            {
+                outcome_unknown = true;
+            }
+
             let cancel_handle = st.active_thread.clone();
             drop(st);
             if let Some(h) = cancel_handle {
                 let _ = h.cancel_synchronous_io();
             }
+
             let grace = Instant::now() + Duration::from_millis(50);
             let mut st2 = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             while st2.worker_alive {
@@ -283,22 +363,39 @@ impl ConfigWorker {
                 }
             }
             if st2.worker_alive {
-                // Drop any queued jobs that have not started so the detached thread exits as soon
-                // as the stalled I/O unblocks.
                 st2.jobs.clear();
                 drop(st2);
                 if let Some(handle) = self.worker.take() {
                     handle.detach_stuck();
                 }
-                log::warn!(
-                    "config I/O timed out after {timeout:?} during shutdown; skipping session save"
+                if outcome_unknown {
+                    crate::logging::warn_nonblocking(
+                        module_path!(),
+                        &format!(
+                            "config I/O timed out after {timeout:?} during shutdown while atomic replace was already underway; save outcome is unknown"
+                        ),
+                    );
+                    return ShutdownSaveStatus::TimedOutOutcomeUnknown;
+                }
+                crate::logging::warn_nonblocking(
+                    module_path!(),
+                    &format!(
+                        "config I/O timed out after {timeout:?} during shutdown; pending save cancelled before publication"
+                    ),
                 );
-                return ShutdownSaveStatus::TimedOut;
+                return ShutdownSaveStatus::TimedOutSkipped;
             }
             drop(st2);
-        } else {
-            drop(st);
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            return if outcome_unknown {
+                ShutdownSaveStatus::TimedOutOutcomeUnknown
+            } else {
+                ShutdownSaveStatus::TimedOutSkipped
+            };
         }
+        drop(st);
 
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -306,7 +403,7 @@ impl ConfigWorker {
         ShutdownSaveStatus::Completed
     }
 
-    fn enqueue(&mut self, job: ConfigJob) {
+    fn enqueue(&mut self, job: ConfigJob) -> Result<(), Error> {
         self.reap_if_finished();
         let need_spawn = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,34 +418,48 @@ impl ConfigWorker {
             }
         };
         if need_spawn {
-            let shared = Arc::clone(&self.shared);
-            let tx = self.tx.clone();
-            let wake = Arc::clone(&self.wake);
             #[cfg(any(test, feature = "test-hooks"))]
-            let hooks = self.hooks.clone();
+            let forced_fail = self.hooks.fail_spawn.as_ref().is_some_and(|f| f());
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let forced_fail = false;
 
-            match OwnedThread::spawn("qx-config", move || {
-                worker_loop(
-                    shared,
-                    tx,
-                    wake,
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    hooks,
-                );
-            }) {
+            let spawn_res = if forced_fail {
+                Err(std::io::Error::other("simulated qx-config spawn failure"))
+            } else {
+                let shared = Arc::clone(&self.shared);
+                let tx = self.tx.clone();
+                let wake = Arc::clone(&self.wake);
+                #[cfg(any(test, feature = "test-hooks"))]
+                let hooks = self.hooks.clone();
+                OwnedThread::spawn("qx-config", move || {
+                    worker_loop(
+                        shared,
+                        tx,
+                        wake,
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        hooks,
+                    );
+                })
+            };
+
+            match spawn_res {
                 Ok(handle) => {
                     self.worker = Some(handle);
                 }
                 Err(e) => {
                     let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.worker_alive = false;
-                    st.worker_finished = true;
+                    st.worker_finished = false;
                     st.jobs.clear();
                     self.shared.cvar.notify_all();
-                    log::error!("failed to spawn qx-config worker thread: {e}");
+                    drop(st);
+                    let msg = format!("failed to spawn qx-config worker thread: {e}");
+                    crate::logging::warn_nonblocking(module_path!(), &msg);
+                    return Err(Error::Config(msg));
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -381,9 +492,9 @@ fn worker_loop(
             return;
         };
 
-        let _active = ActiveThreadGuard::register(Arc::clone(&shared));
         match job {
             ConfigJob::StartupLoad(req) => {
+                let _active = ActiveJobGuard::register(Arc::clone(&shared), None);
                 let result = run_startup_load(
                     req,
                     #[cfg(any(test, feature = "test-hooks"))]
@@ -392,20 +503,49 @@ fn worker_loop(
                 let _ = tx.send(ConfigEvent::StartupLoaded(Box::new(result)));
                 wake();
             }
-            ConfigJob::SaveSettings { path, settings } => {
+            ConfigJob::SaveSettings {
+                path,
+                settings,
+                gate,
+            } => {
+                let _active =
+                    ActiveJobGuard::register(Arc::clone(&shared), Some(Arc::clone(&gate)));
+                let (resolved_paths, target_path) = match path {
+                    Some(p) => (None, p),
+                    None => {
+                        let resolved = ConfigPaths::resolve();
+                        let p = resolved.settings_path.clone();
+                        (Some(resolved), p)
+                    }
+                };
                 let res = run_save_settings(
-                    &path,
+                    &target_path,
                     settings,
+                    &gate,
                     #[cfg(any(test, feature = "test-hooks"))]
                     &hooks,
                 );
-                let _ = tx.send(ConfigEvent::SettingsSaved(res));
+                let _ = tx.send(ConfigEvent::SettingsSaved {
+                    paths: resolved_paths,
+                    result: res,
+                });
                 wake();
             }
-            ConfigJob::SaveSession { path, session } => {
+            ConfigJob::SaveSession {
+                path,
+                session,
+                gate,
+            } => {
+                let _active =
+                    ActiveJobGuard::register(Arc::clone(&shared), Some(Arc::clone(&gate)));
+                if gate.is_cancelled() {
+                    continue;
+                }
+                let target_path = path.unwrap_or_else(|| ConfigPaths::resolve().session_path);
                 run_save_session(
-                    &path,
+                    &target_path,
                     &session,
+                    &gate,
                     #[cfg(any(test, feature = "test-hooks"))]
                     &hooks,
                 );
@@ -435,7 +575,7 @@ fn run_startup_load(
             write_protected: true,
             moved_aside: None,
             warnings: vec![format!(
-                "could not read settings file '{}': {err}; using defaults",
+                "could not read settings file '{}': {err}; leaving file untouched and using defaults",
                 paths.settings_path.display()
             )],
         }
@@ -464,7 +604,7 @@ fn run_startup_load(
                 write_protected: true,
                 moved_aside: None,
                 warnings: vec![format!(
-                    "could not read session file '{}': {err}; using defaults",
+                    "could not read session file '{}': {err}; leaving file untouched and using defaults",
                     paths.session_path.display()
                 )],
             }
@@ -487,26 +627,54 @@ fn run_startup_load(
 }
 
 fn run_save_settings(
-    path: &std::path::Path,
+    path: &Path,
     settings: Settings,
+    gate: &SavePublishGate,
     #[cfg(any(test, feature = "test-hooks"))] hooks: &ConfigTestHooks,
 ) -> Result<Settings, Error> {
+    if gate.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref hook) = hooks.write_hook {
         hook(path)?;
     }
-    if let Err(e) = settings.save(path) {
-        log::warn!("failed to save settings.toml: {e}");
+    #[cfg(any(test, feature = "test-hooks"))]
+    let before_pub = hooks
+        .before_publish_hook
+        .as_deref()
+        .map(|f| f as &dyn Fn(&Path));
+    #[cfg(any(test, feature = "test-hooks"))]
+    let during_pub = hooks
+        .during_publish_hook
+        .as_deref()
+        .map(|f| f as &dyn Fn(&Path));
+
+    if let Err(e) = settings.save_cancellable(
+        path,
+        gate,
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_pub,
+        #[cfg(any(test, feature = "test-hooks"))]
+        during_pub,
+    ) {
+        if !matches!(e, Error::Cancelled) {
+            log::warn!("failed to save settings.toml: {e}");
+        }
         return Err(e);
     }
     Ok(settings)
 }
 
 fn run_save_session(
-    path: &std::path::Path,
+    path: &Path,
     session: &SessionState,
+    gate: &SavePublishGate,
     #[cfg(any(test, feature = "test-hooks"))] hooks: &ConfigTestHooks,
 ) {
+    if gate.is_cancelled() {
+        return;
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref hook) = hooks.write_hook
         && let Err(e) = hook(path)
@@ -514,7 +682,25 @@ fn run_save_session(
         log::warn!("failed to save session.toml: {e}");
         return;
     }
-    match session.save_checked(path) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    let before_pub = hooks
+        .before_publish_hook
+        .as_deref()
+        .map(|f| f as &dyn Fn(&Path));
+    #[cfg(any(test, feature = "test-hooks"))]
+    let during_pub = hooks
+        .during_publish_hook
+        .as_deref()
+        .map(|f| f as &dyn Fn(&Path));
+
+    match session.save_checked_cancellable(
+        path,
+        gate,
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_pub,
+        #[cfg(any(test, feature = "test-hooks"))]
+        during_pub,
+    ) {
         Ok(SessionSaveOutcome::Saved { warnings, .. }) => {
             for w in warnings {
                 log::warn!("{w}");
@@ -529,6 +715,7 @@ fn run_save_session(
                 path.display()
             );
         }
+        Err(Error::Cancelled) => {}
         Err(e) => {
             log::warn!("failed to save session.toml: {e}");
         }
@@ -581,10 +768,12 @@ mod tests {
         let mut worker = ConfigWorker::new(move || {
             woke_c.store(true, Ordering::Release);
         });
-        worker.submit_startup_load(ConfigStartupRequest {
-            override_paths: Some(paths.clone()),
-            load_session: true,
-        });
+        worker
+            .submit_startup_load(ConfigStartupRequest {
+                override_paths: Some(paths.clone()),
+                load_session: true,
+            })
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut loaded = None;
@@ -619,7 +808,7 @@ mod tests {
         );
 
         let status = worker.shutdown_and_save(Some((
-            paths.session_path.clone(),
+            Some(paths.session_path.clone()),
             SessionState {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
@@ -651,23 +840,27 @@ mod tests {
                 }
                 Ok(())
             })),
-            write_hook: None,
+            ..ConfigTestHooks::default()
         };
 
         let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
-        worker.submit_startup_load(ConfigStartupRequest {
-            override_paths: Some(paths.clone()),
-            load_session: true,
-        });
+        worker
+            .submit_startup_load(ConfigStartupRequest {
+                override_paths: Some(paths.clone()),
+                load_session: true,
+            })
+            .unwrap();
 
         // Give worker a moment to enter the stalled hook.
         std::thread::sleep(Duration::from_millis(30));
 
         let t0 = Instant::now();
-        let status =
-            worker.shutdown_and_save(Some((paths.session_path.clone(), SessionState::default())));
+        let status = worker.shutdown_and_save(Some((
+            Some(paths.session_path.clone()),
+            SessionState::default(),
+        )));
         let elapsed = t0.elapsed();
-        assert_eq!(status, ShutdownSaveStatus::TimedOut);
+        assert_eq!(status, ShutdownSaveStatus::TimedOutSkipped);
         assert!(
             elapsed < Duration::from_secs(1),
             "shutdown must stay bounded when config I/O stalls (took {elapsed:?})"
@@ -687,6 +880,263 @@ mod tests {
         while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn cancelled_read_via_cancel_synchronous_io_leaves_valid_file_untouched() {
+        let _lock = crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::new("cancel-read");
+        let paths = ConfigPaths::in_dir(&dir.0);
+        let valid_toml = "version = 1\nlang = \"ko\"\n";
+        std::fs::write(&paths.settings_path, valid_toml).unwrap();
+
+        let (read_end, _write_end) = qx_win::handle::create_blocking_pipe().unwrap();
+        let read_end = Arc::new(read_end);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_c = Arc::clone(&entered);
+        let read_end_c = Arc::clone(&read_end);
+
+        let hooks = ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                {
+                    let (lock, cvar) = &*entered_c;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                match read_end_c.read_one_byte() {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(Error::io("read_config", "pipe", e.code())),
+                }
+            })),
+            ..ConfigTestHooks::default()
+        };
+
+        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(300), hooks);
+        worker
+            .submit_startup_load(ConfigStartupRequest {
+                override_paths: Some(paths.clone()),
+                load_session: false,
+            })
+            .unwrap();
+
+        {
+            let (lock, cvar) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cvar.wait(started).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Shutdown cancels the blocking Win32 read via CancelSynchronousIo.
+        let status = worker.shutdown_and_save(None);
+        assert_eq!(status, ShutdownSaveStatus::Completed);
+        drop(worker);
+        drop(read_end);
+        drop(_write_end);
+
+        // The valid settings.toml must NEVER have been moved aside to `.bad`.
+        assert!(paths.settings_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_path).unwrap(),
+            valid_toml
+        );
+        assert!(!dir.0.join("settings.toml.bad").exists());
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn stalled_save_before_publish_is_cancelled_and_original_bytes_survive() {
+        let _lock = crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::new("save-pre-pub");
+        let paths = ConfigPaths::in_dir(&dir.0);
+        let original = "version = 1\nlayout = \"four\"\n";
+        std::fs::write(&paths.session_path, original).unwrap();
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+
+        let hooks = ConfigTestHooks {
+            before_publish_hook: Some(Arc::new(move |_| {
+                {
+                    let (lock, cvar) = &*entered_c;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*release_c;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            })),
+            ..ConfigTestHooks::default()
+        };
+
+        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
+        let status = worker.shutdown_and_save(Some((
+            Some(paths.session_path.clone()),
+            SessionState {
+                layout: crate::LayoutMode::Single,
+                ..SessionState::default()
+            },
+        )));
+        assert_eq!(status, ShutdownSaveStatus::TimedOutSkipped);
+        assert!(
+            *entered.0.lock().unwrap(),
+            "save must have reached pre-publish hook"
+        );
+
+        // Release the stalled save: it MUST see Cancelled and abort without committing!
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Original bytes must survive untouched and no leftover `.tmp` files remain.
+        assert_eq!(
+            std::fs::read_to_string(&paths.session_path).unwrap(),
+            original
+        );
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "temp file must be cleaned up on cancel"
+        );
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn stalled_save_past_point_of_no_return_reports_unknown_outcome() {
+        let _lock = crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::new("save-in-pub");
+        let paths = ConfigPaths::in_dir(&dir.0);
+        std::fs::write(&paths.session_path, "version = 1\nlayout = \"four\"\n").unwrap();
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_c = Arc::clone(&release);
+
+        let hooks = ConfigTestHooks {
+            during_publish_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*release_c;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            })),
+            ..ConfigTestHooks::default()
+        };
+
+        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
+        let status = worker.shutdown_and_save(Some((
+            Some(paths.session_path.clone()),
+            SessionState {
+                layout: crate::LayoutMode::Single,
+                ..SessionState::default()
+            },
+        )));
+        assert_eq!(
+            status,
+            ShutdownSaveStatus::TimedOutOutcomeUnknown,
+            "save timed out past point of no return must report unknown outcome, not skipped"
+        );
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn spawn_failure_returns_error_and_allows_retry_and_exit_save() {
+        let _lock = crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::new("spawn-fail");
+        let paths = ConfigPaths::in_dir(&dir.0);
+
+        let fail_flag = Arc::new(AtomicBool::new(true));
+        let fail_c = Arc::clone(&fail_flag);
+        let hooks = ConfigTestHooks {
+            fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+            ..ConfigTestHooks::default()
+        };
+
+        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(300), hooks);
+        assert!(
+            worker
+                .submit_startup_load(ConfigStartupRequest {
+                    override_paths: Some(paths.clone()),
+                    load_session: true,
+                })
+                .is_err()
+        );
+        assert!(
+            worker
+                .submit_save_settings(Some(paths.settings_path.clone()), Settings::default())
+                .is_err()
+        );
+
+        // Once thread creation succeeds again, retry + exit save must work cleanly.
+        fail_flag.store(false, Ordering::Release);
+        worker
+            .submit_save_settings(
+                Some(paths.settings_path.clone()),
+                Settings {
+                    lang: crate::Lang::Ko,
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saved_ok = false;
+        while Instant::now() < deadline {
+            if let Some(ConfigEvent::SettingsSaved { result: Ok(s), .. }) = worker.try_recv() {
+                assert_eq!(s.lang, crate::Lang::Ko);
+                saved_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saved_ok);
+
+        let status = worker.shutdown_and_save(Some((
+            Some(paths.session_path.clone()),
+            SessionState {
+                layout: crate::LayoutMode::Single,
+                ..SessionState::default()
+            },
+        )));
+        assert_eq!(status, ShutdownSaveStatus::Completed);
+        assert!(paths.session_path.is_file());
+        drop(worker);
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 }

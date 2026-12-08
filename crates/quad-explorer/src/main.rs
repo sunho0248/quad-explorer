@@ -271,6 +271,8 @@ fn parse_args() -> app::StartupConfig {
         },
         #[cfg(any(test, feature = "test-hooks"))]
         config_hooks: qx_core::config_worker::ConfigTestHooks::default(),
+        #[cfg(test)]
+        perf_override: None,
     }
 }
 

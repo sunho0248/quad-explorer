@@ -551,8 +551,18 @@ fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let mut private_100k = 0.0;
     for i in 0..=RUNS {
         load = load.max(wait_until_quiet(cfg.ci)?);
-        // B1: launch with NO CLI path args so the app loads settings.toml + restores session.toml.
-        let mut run = Run::start(&cfg.exe, &[], &[], &out, &b1_profile)?;
+        // B1: launch with NO CLI path args so the app loads settings.toml + restores session.toml,
+        // and require `first_frame` / `complete_painted` to match the restored 1-pane `f1k` session.
+        let mut run = Run::start(
+            &cfg.exe,
+            &[],
+            &[
+                ("QX_PERF_EXPECT_PATH", path_str(&f1k)?),
+                ("QX_PERF_EXPECT_PANES", "1"),
+            ],
+            &out,
+            &b1_profile,
+        )?;
         let m = run.wait_for("complete_painted", Duration::from_secs(20))?;
         let first = (mark(&m, "first_frame")? - run.launched_us as f64) / 1000.0;
         drop(run);

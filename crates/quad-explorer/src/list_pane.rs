@@ -394,6 +394,24 @@ impl Pane {
         self.full_repaint = true;
     }
 
+    /// Resets transient load, watch, delta, and generation state before replacing this pane's
+    /// tab set (late session restore, including deferred UNC tabs, or loading a folder set).
+    /// Advancing `generation` and `delta_seq` ensures no queued completion or watch event from an
+    /// earlier directory can populate the new tab or trigger I/O on a deferred network path.
+    pub fn reset_for_tab_replace(&mut self) {
+        self.cancel_load();
+        self.watch = None;
+        self.delta_in_flight = false;
+        self.delta_seq = self.delta_seq.wrapping_add(1);
+        self.pending_watch_names.clear();
+        self.pending_watch_full_refresh = false;
+        self.type_to_find.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.deferred_network = false;
+        self.last_painted_scroll_y = None;
+        self.full_repaint = true;
+    }
+
     /// Marks a new serialized delta-stat job as in flight for the current generation and returns
     /// its monotonic `delta_seq` token.
     pub fn begin_delta(&mut self) -> u64 {

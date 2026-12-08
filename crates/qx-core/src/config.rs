@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use log::LevelFilter;
 
@@ -245,6 +245,30 @@ impl Settings {
         atomic_write(path, toml_str.as_bytes())
     }
 
+    /// Serializes and atomically writes settings to `path`, checking `gate` immediately before
+    /// publishing the atomic rename so a cancelled/timed-out save never commits late.
+    pub(crate) fn save_cancellable(
+        &self,
+        path: &Path,
+        gate: &SavePublishGate,
+        #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
+        #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+    ) -> Result<(), Error> {
+        if gate.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let toml_str = self.to_toml_string()?;
+        atomic_write_cancellable(
+            path,
+            toml_str.as_bytes(),
+            Some(gate),
+            #[cfg(any(test, feature = "test-hooks"))]
+            before_publish,
+            #[cfg(any(test, feature = "test-hooks"))]
+            during_publish,
+        )
+    }
+
     /// Renders settings to canonical TOML text.
     pub fn to_toml_string(&self) -> Result<String, Error> {
         let mut root = toml::Table::new();
@@ -451,6 +475,45 @@ impl SessionState {
         })
     }
 
+    /// Cancellable variant of `save_checked` used by `ConfigWorker` during shutdown: checks `gate`
+    /// before reading/moving aside AND atomically right before the replacing rename so a save that
+    /// timed out during shutdown never commits after the timeout.
+    pub(crate) fn save_checked_cancellable(
+        &self,
+        path: &Path,
+        gate: &SavePublishGate,
+        #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
+        #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+    ) -> Result<SessionSaveOutcome, Error> {
+        if gate.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let existing = Self::load(path);
+        if existing.write_protected {
+            gate.mark_done();
+            return Ok(SessionSaveOutcome::SkippedWriteProtected {
+                warnings: existing.warnings,
+            });
+        }
+        if gate.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let toml_str = self.to_toml_string()?;
+        atomic_write_cancellable(
+            path,
+            toml_str.as_bytes(),
+            Some(gate),
+            #[cfg(any(test, feature = "test-hooks"))]
+            before_publish,
+            #[cfg(any(test, feature = "test-hooks"))]
+            during_publish,
+        )?;
+        Ok(SessionSaveOutcome::Saved {
+            moved_aside: existing.moved_aside,
+            warnings: existing.warnings,
+        })
+    }
+
     /// Renders session state to canonical TOML text.
     pub fn to_toml_string(&self) -> Result<String, Error> {
         let mut root = toml::Table::new();
@@ -640,6 +703,75 @@ fn is_absolute_utf16(units: &[u16]) -> bool {
 
 const MAX_ATOMIC_TMP_ATTEMPTS: usize = 64;
 
+/// Atomic lifecycle of a single config/session save operation, shared between the worker and the
+/// bounded shutdown path so a timed-out save never commits late and an in-flight replace is
+/// reported as having an unknown outcome rather than "skipped".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SavePhase {
+    Preparing = 0,
+    Cancelled = 1,
+    Publishing = 2,
+    Done = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveCancelResult {
+    CancelledBeforePublish,
+    PublishInFlightUnknown,
+    AlreadyDone,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SavePublishGate {
+    phase: AtomicU8,
+}
+
+impl SavePublishGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(SavePhase::Preparing as u8),
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == SavePhase::Cancelled as u8
+    }
+
+    /// Atomically transitions `Preparing -> Publishing` right before `MoveFileExW`. Returns
+    /// `false` if shutdown already cancelled this save before publication.
+    pub(crate) fn begin_publish(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                SavePhase::Preparing as u8,
+                SavePhase::Publishing as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn mark_done(&self) {
+        self.phase.store(SavePhase::Done as u8, Ordering::Release);
+    }
+
+    /// Called by shutdown on timeout: atomically cancels if still `Preparing`, or reports that
+    /// publication (`MoveFileExW`) is already underway and its outcome is unknown.
+    pub(crate) fn cancel_on_timeout(&self) -> SaveCancelResult {
+        match self.phase.compare_exchange(
+            SavePhase::Preparing as u8,
+            SavePhase::Cancelled as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => SaveCancelResult::CancelledBeforePublish,
+            Err(v) if v == SavePhase::Publishing as u8 => SaveCancelResult::PublishInFlightUnknown,
+            Err(v) if v == SavePhase::Done as u8 => SaveCancelResult::AlreadyDone,
+            Err(_) => SaveCancelResult::CancelledBeforePublish,
+        }
+    }
+}
+
 /// Removes an exclusively created temp file on drop unless disarmed after a successful replace.
 struct TempFileGuard {
     path: PathBuf,
@@ -667,21 +799,78 @@ impl Drop for TempFileGuard {
 /// Atomically writes `bytes` to `target`: creates an exclusive sibling `.tmp` file, writes all
 /// bytes, flushes with `sync_all()`, and replaces `target` via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
 pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), Error> {
-    atomic_write_with_seq(target, bytes, false, MAX_ATOMIC_TMP_ATTEMPTS, || {
-        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    })
+    atomic_write_cancellable(
+        target,
+        bytes,
+        None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        None,
+        #[cfg(any(test, feature = "test-hooks"))]
+        None,
+    )
 }
 
+fn atomic_write_cancellable(
+    target: &Path,
+    bytes: &[u8],
+    gate: Option<&SavePublishGate>,
+    #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
+    #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+) -> Result<(), Error> {
+    atomic_write_with_seq_and_gate(
+        target,
+        bytes,
+        false,
+        MAX_ATOMIC_TMP_ATTEMPTS,
+        || ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
+        gate,
+        #[cfg(any(test, feature = "test-hooks"))]
+        before_publish,
+        #[cfg(any(test, feature = "test-hooks"))]
+        during_publish,
+    )
+}
+
+#[cfg(test)]
 fn atomic_write_with_seq<F>(
     target: &Path,
     bytes: &[u8],
     abort_mid_write: bool,
     max_attempts: usize,
-    mut next_seq: F,
+    next_seq: F,
 ) -> Result<(), Error>
 where
     F: FnMut() -> u64,
 {
+    atomic_write_with_seq_and_gate(
+        target,
+        bytes,
+        abort_mid_write,
+        max_attempts,
+        next_seq,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atomic_write_with_seq_and_gate<F>(
+    target: &Path,
+    bytes: &[u8],
+    abort_mid_write: bool,
+    max_attempts: usize,
+    mut next_seq: F,
+    gate: Option<&SavePublishGate>,
+    #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
+    #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
+) -> Result<(), Error>
+where
+    F: FnMut() -> u64,
+{
+    if gate.is_some_and(SavePublishGate::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
     // Defense-in-depth: never replace a non-regular path (e.g. a directory or symlink).
     match fs::symlink_metadata(target) {
         Ok(meta) if !meta.file_type().is_file() => {
@@ -787,13 +976,36 @@ where
 
     let from_w = WidePath::from_os_str(tmp_path.as_os_str())?.extended_cstr()?;
     let to_w = WidePath::from_os_str(target.as_os_str())?.extended_cstr()?;
-    qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(hook) = before_publish {
+        hook(target);
+    }
+
+    // Cancellation check immediately before atomic publication: if shutdown already timed out,
+    // abort WITHOUT committing the replace (TempFileGuard cleans up our temp file).
+    if let Some(g) = gate
+        && !g.begin_publish()
+    {
+        return Err(Error::Cancelled);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(hook) = during_publish {
+        hook(target);
+    }
+
+    let rename_res = qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
         Error::io(
             "replace_config",
             target.to_string_lossy().into_owned(),
             e.code(),
         )
-    })?;
+    });
+    if let Some(g) = gate {
+        g.mark_done();
+    }
+    rename_res?;
     guard.disarm();
     Ok(())
 }
@@ -866,23 +1078,17 @@ fn load_toml_file<T: Default>(
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LoadOutcome::missing(),
         Err(e) => {
-            let moved = move_bad_file_aside(path, "bad");
-            let mut warnings = vec![format!(
-                "could not read {label} file '{}': {e}; using defaults",
-                path.display()
-            )];
-            if let Some(ref aside) = moved {
-                warnings.push(format!(
-                    "moved unreadable {label} file to '{}'",
-                    aside.display()
-                ));
-            }
+            // Cancellation (`CancelSynchronousIo`) or any read I/O error is NOT corruption:
+            // never move the file aside as `.bad`. Leave it untouched and write-protect it.
             return LoadOutcome {
                 value: T::default(),
                 existed: true,
-                write_protected: moved.is_none(),
-                moved_aside: moved,
-                warnings,
+                write_protected: true,
+                moved_aside: None,
+                warnings: vec![format!(
+                    "could not read {label} file '{}': {e}; leaving file untouched and using defaults",
+                    path.display()
+                )],
             };
         }
     };
@@ -2150,5 +2356,38 @@ panes = [{ active_tab = 0, tabs = ["C:\\"] }]
             SessionSaveOutcome::SkippedWriteProtected { .. }
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), partial_bytes);
+    }
+
+    #[test]
+    fn read_error_never_moves_valid_file_aside_even_when_delete_share_allows_rename() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("read-err-keep");
+        let path = dir.0.join("settings.toml");
+        let valid_body = "version = 1\nlang = \"ko\"\n";
+        fs::write(&path, valid_body).unwrap();
+
+        // FILE_SHARE_DELETE (0x4) ONLY: reading fails with ERROR_SHARING_VIOLATION, while a buggy
+        // `move_bad_file_aside` WOULD have succeeded in renaming this valid file to `.bad`!
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x4)
+            .open(&path)
+            .unwrap();
+
+        let outcome = Settings::load(&path);
+        drop(lock);
+
+        assert!(outcome.existed);
+        assert!(outcome.write_protected);
+        assert!(outcome.moved_aside.is_none());
+        assert!(!outcome.warnings.is_empty());
+        assert!(
+            path.is_file(),
+            "valid file must never be renamed on read error"
+        );
+        assert!(!dir.0.join("settings.toml.bad").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid_body);
     }
 }
