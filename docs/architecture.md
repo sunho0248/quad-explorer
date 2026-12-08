@@ -463,23 +463,15 @@ version that was copied**:
    the file.
 3. The destination is verified (size of every stream, then a re-read through the destination
    handle) and moved into place.
-4. The guarantee covers the **complete stream set**: no existing stream changes, and no stream is
-   added or removed, from verification until the source is deleted. Otherwise the source is kept.
-   The check and the delete must not leave a gap in which a new stream could be added. So the
-   source is first **marked delete-pending** through the held handle (`FileDispositionInfo`,
-   classic semantics, not POSIX). From that moment the file system refuses every new open of the
-   file, including opening or creating a stream. Then size, stream list and `ChangeTime` are read
-   again through the held handle:
-   - If nothing changed, our handles are closed and the delete completes. The deleted version is
-     exactly the copied one.
-   - If anything changed, the pending delete is **cancelled** (`FileDispositionInfo` with
-     `DeleteFile = FALSE`). The source is kept, the copy is kept too, and the item is reported as
-     "source changed during the move, both kept".
-   - On volumes without `ChangeTime` or streams (FAT/exFAT), the last-write time and size are
-     compared, under the same delete-pending protection.
-
-   If the stream list cannot be read, or the volume cannot cancel a pending delete, the item
-   stays at the source and is reported.
+4. The source is deleted only if the **complete stream set that was copied** is guaranteed to
+   stay as it is up to the deletion. That means no existing stream changes, and no stream is added
+   or removed. Deletion is **requested only after** that has been confirmed, never as a way to lock
+   the file during the check: a delete mark left by an interrupted process would remove a source
+   whose copy may be incomplete. If the guarantee cannot be given, for example because the stream
+   list cannot be read or protected, both the copy and the source are kept and the item is reported
+   as a **partial move** ("source kept, copy kept"). On volumes without named streams (FAT/exFAT),
+   the main stream's size and last-write time are what is compared. PR 4 chooses the exact
+   synchronisation method and tests it under interruption (process killed at each step).
 5. Source folders are removed bottom-up only once they are empty, through their held handles.
    There is no recursive force delete. A file that appeared in a source folder during the move
    keeps that folder, and both are reported.
@@ -499,17 +491,19 @@ Acceptance tests (PR 4):
   deleted source equals the destination copy.
 - A source file held open for writing by another process before the move starts stays at the
   source with its newest content, and is reported as not moved.
-- A unit test of the step 4 check with injected metadata (changed size, changed `ChangeTime`, a
-  changed stream list, FAT without `ChangeTime`) always keeps the source.
+- A unit test of the step 4 decision with injected metadata (changed size, changed `ChangeTime`, a
+  changed stream list, FAT without streams) always keeps the source.
 - **Alternate data stream:** the main data stays unchanged, but another handle has a named stream
   of the source open for writing. The source is kept, with both streams intact, and reported as
   not moved.
-- **Stream added after verification:** a test hook creates a new named stream on the source after
-  step 3 and before step 4 (the file is not yet delete-pending, and adding a stream is not blocked
-  by our per-stream handles). The re-check sees the changed stream list, the pending delete is
-  cancelled, and the source is kept with every stream, including the new one. A variant runs the
-  hook after the file is marked delete-pending: there, creating the stream fails, and the source
-  is deleted only if the stream set is unchanged.
+- **Stream added during or after copying:** a test hook creates a new named stream on the source
+  while it is being copied, and in a second run after verification. In both runs the source is
+  kept with every stream, including the new one, and the item is reported as a partial move.
+- PR 4 note: before requesting deletion, compare the final source stream names and sizes with the
+  **manifest of streams actually written to the destination**, not with the list read at the
+  start. That way a stream added during copying is caught.
+- Interruption: the process is killed at each step of a move (during copy, after verify, around
+  the deletion request). Afterwards no source exists without a complete copy at the destination.
 
 CI has one volume, so the tests force the cross-volume code path with a test switch. They also run
 by hand against a real second drive before each release.
