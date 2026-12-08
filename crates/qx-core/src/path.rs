@@ -163,20 +163,62 @@ impl WidePath {
     /// mapped network drive letter (`GetDriveTypeW == DRIVE_REMOTE`, queried locally without
     /// network I/O).
     pub fn is_network(&self) -> bool {
-        if self.is_unc() {
-            return true;
+        self.network_server_key().is_some()
+    }
+
+    /// Returns the normalized per-server admission key for network paths, or `None` for local paths.
+    ///
+    /// - For UNC paths (`\\?\UNC\server\share\...`): returns the server name (ASCII-lowercased),
+    ///   so all shares/folders on the same server share one network worker slot.
+    /// - For mapped network drives (`\\?\Z:\...` with `GetDriveTypeW == DRIVE_REMOTE`): returns
+    ///   the normalized drive key (`"DRIVE:Z"`).
+    pub fn network_server_key(&self) -> Option<Vec<u16>> {
+        if let Some(rest) = self.extended.strip_prefix(&EXT_UNC_PREFIX) {
+            let end = rest
+                .iter()
+                .position(|&c| c == BACKSLASH)
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            let mut key = Vec::with_capacity(end);
+            for &c in &rest[..end] {
+                let lower = if (b'A' as u16..=b'Z' as u16).contains(&c) {
+                    c + 32
+                } else {
+                    c
+                };
+                key.push(lower);
+            }
+            return Some(key);
         }
         // Check drive-letter root `\\?\X:\...` -> query `X:\` via `GetDriveTypeW`.
         if self.extended.starts_with(&EXT_PREFIX)
             && self.extended.len() >= EXT_PREFIX.len() + 2
             && self.extended[EXT_PREFIX.len() + 1] == COLON
         {
-            let root = [self.extended[EXT_PREFIX.len()], COLON, BACKSLASH];
-            if let Ok(root_cstr) = WideCString::from_utf16(&root) {
-                return qx_win::fs::is_remote_drive_root(&root_cstr);
+            let drive = self.extended[EXT_PREFIX.len()];
+            let root = [drive, COLON, BACKSLASH];
+            if let Ok(root_cstr) = WideCString::from_utf16(&root)
+                && qx_win::fs::is_remote_drive_root(&root_cstr)
+            {
+                let upper = if (b'a' as u16..=b'z' as u16).contains(&drive) {
+                    drive - 32
+                } else {
+                    drive
+                };
+                return Some(vec![
+                    b'D' as u16,
+                    b'R' as u16,
+                    b'I' as u16,
+                    b'V' as u16,
+                    b'E' as u16,
+                    COLON,
+                    upper,
+                ]);
             }
         }
-        false
+        None
     }
 }
 
@@ -295,6 +337,12 @@ mod tests {
             String::from_utf16_lossy(&share_root.extended),
             "\\\\?\\UNC\\server\\share\\"
         );
+
+        let same_a = WidePath::from_str_path("\\\\ServerA\\share1\\x").unwrap();
+        let same_b = WidePath::from_str_path("\\\\servera\\share2\\y").unwrap();
+        let other = WidePath::from_str_path("\\\\ServerB\\share1\\x").unwrap();
+        assert_eq!(same_a.network_server_key(), same_b.network_server_key());
+        assert_ne!(same_a.network_server_key(), other.network_server_key());
     }
 
     #[test]

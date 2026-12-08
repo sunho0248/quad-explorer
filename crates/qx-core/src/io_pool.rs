@@ -1,10 +1,10 @@
 //! Fixed background I/O pool for off-UI-thread directory enumeration with reliable cancellation,
-//! network/remote-drive isolation, immediate self-reaping, and bounded shutdown
+//! per-server network/remote-drive admission, immediate self-reaping, and bounded shutdown
 //! (docs/architecture.md §2.2).
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -19,13 +19,9 @@ use crate::{Error, Listing, WidePath};
 /// Default fixed local worker count per docs/architecture.md §2.2.
 pub const DEFAULT_IO_WORKERS: usize = 2;
 
-/// Maximum concurrent active (uncancelled) network/UNC workers per docs/architecture.md §2.2.
+/// Maximum concurrent network/remote-drive workers across distinct servers (at most 1 per server,
+/// capped at 4 total per docs/architecture.md §2.2).
 pub const MAX_NETWORK_WORKERS: usize = 4;
-
-/// Hard ceiling on total live network threads (including cancelled threads still unwinding from
-/// dead SMB servers) so cancelled loads do not block new healthy shares while still bounding
-/// thread count under pathological dead-server churn.
-const MAX_TOTAL_NETWORK_THREADS: usize = MAX_NETWORK_WORKERS * 2;
 
 /// Folders smaller than this threshold are delivered as one complete listing so they never flicker.
 const STREAMING_THRESHOLD_ENTRIES: usize = 5_000;
@@ -37,11 +33,14 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(50);
 /// kernel call before detaching it so app shutdown never hangs forever.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Maximum time a per-job cancel-retry helper keeps nudging `CancelSynchronousIo` during normal
-/// operation when a cancel raced right before a blocking kernel call.
-const CANCEL_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Initial and maximum backoff for the per-job cancel-retry helper.
+///
+/// The helper stays armed with exponential backoff until `ActiveJobGuard` notifies `left_job`
+/// (it never gives up while the job can still enter or remain in a blocking kernel call).
+const CANCEL_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const CANCEL_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(250);
 
-/// Win32 `ERROR_SEM_TIMEOUT` used when network worker slots are saturated.
+/// Win32 `ERROR_SEM_TIMEOUT` used when all network worker slots are busy with stalled servers.
 const ERROR_SEM_TIMEOUT: u32 = 121;
 
 struct CancelInner {
@@ -57,6 +56,8 @@ struct CancelState {
     cancelled: AtomicBool,
     inner: Mutex<CancelInner>,
     left_job: Condvar,
+    max_retry_backoff: Duration,
+    retry_attempts: AtomicUsize,
 }
 
 /// Cancellation handle returned for every queued load job.
@@ -67,6 +68,10 @@ pub struct CancelToken {
 
 impl CancelToken {
     pub fn new() -> Self {
+        Self::with_max_retry_backoff(CANCEL_RETRY_MAX_BACKOFF)
+    }
+
+    fn with_max_retry_backoff(max_retry_backoff: Duration) -> Self {
         Self {
             state: Arc::new(CancelState {
                 cancelled: AtomicBool::new(false),
@@ -75,6 +80,8 @@ impl CancelToken {
                     retry_active: false,
                 }),
                 left_job: Condvar::new(),
+                max_retry_backoff,
+                retry_attempts: AtomicUsize::new(0),
             }),
         }
     }
@@ -84,8 +91,8 @@ impl CancelToken {
     ///
     /// If `CancelSynchronousIo` reports `Ok(false)` (`ERROR_NOT_FOUND`, meaning cancel landed in
     /// the narrow window between the worker's flag check and entering the blocking kernel call),
-    /// spawns a short-lived self-reaping per-job retry helper that retries `CancelSynchronousIo`
-    /// until the job leaves its blocking call (stopping immediately on job exit).
+    /// spawns a self-reaping per-job retry helper that stays armed with exponential backoff until
+    /// this specific job leaves its blocking call (`left_job`).
     pub fn cancel(&self) {
         let spawn_retry = {
             let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,7 +103,7 @@ impl CancelToken {
                     Ok(true) => {}
                     Ok(false) => {
                         // Cancel landed before the blocking kernel call started (or between calls):
-                        // retry until this specific job exits its blocking call.
+                        // stay armed with backoff until this specific job exits its blocking call.
                         if !inner.retry_active {
                             inner.retry_active = true;
                             need_retry = true;
@@ -134,6 +141,11 @@ impl CancelToken {
         self.state.cancelled.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    fn retry_attempts(&self) -> usize {
+        self.state.retry_attempts.load(Ordering::Acquire)
+    }
+
     fn flag(&self) -> &AtomicBool {
         &self.state.cancelled
     }
@@ -168,9 +180,9 @@ impl Drop for ActiveJobGuard<'_> {
     }
 }
 
-/// Spawns a self-reaping per-job cancel-retry helper that nudges `CancelSynchronousIo` while
-/// `state.inner.active_thread` remains `Some`, exiting immediately once the job leaves its
-/// blocking call (zero lingering threads or handles).
+/// Spawns a self-reaping per-job cancel-retry helper that stays armed with exponential backoff
+/// while `state.inner.active_thread` remains `Some`, exiting immediately once the job leaves its
+/// blocking call (`left_job`) so a delayed worker can never enter blocking I/O uncancellably.
 fn spawn_cancel_retry_helper(state: Arc<CancelState>) {
     let handle_slot: Arc<Mutex<Option<OwnedThread<()>>>> = Arc::new(Mutex::new(None));
     let handle_slot_worker = Arc::clone(&handle_slot);
@@ -187,35 +199,37 @@ fn spawn_cancel_retry_helper(state: Arc<CancelState>) {
         }
         let _reset = RetryResetGuard(Arc::clone(&state_worker));
 
-        let deadline = Instant::now() + CANCEL_RETRY_TIMEOUT;
+        let max_backoff = state_worker
+            .max_retry_backoff
+            .max(CANCEL_RETRY_INITIAL_BACKOFF);
+        let mut backoff = CANCEL_RETRY_INITIAL_BACKOFF.min(max_backoff);
+
         let mut inner = state_worker.inner.lock().unwrap_or_else(|e| e.into_inner());
         while inner.active_thread.is_some() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let wait_for = (deadline - now).min(Duration::from_millis(2));
             let (next, _) = state_worker
                 .left_job
-                .wait_timeout(inner, wait_for)
+                .wait_timeout(inner, backoff)
                 .unwrap_or_else(|e| e.into_inner());
             inner = next;
 
             let Some(ref handle) = inner.active_thread else {
                 break;
             };
+            state_worker.retry_attempts.fetch_add(1, Ordering::AcqRel);
             match handle.cancel_synchronous_io() {
                 Ok(true) => {
-                    // Kernel I/O was cancelled; wait briefly for the worker to unwind and clear
-                    // `active_thread` (continuing to retry only if another syscall starts).
+                    // Kernel I/O was aborted; wait briefly for the worker to unwind and clear
+                    // `active_thread`, staying armed in case another blocking call starts.
+                    backoff = CANCEL_RETRY_INITIAL_BACKOFF.min(max_backoff);
                     let (next, _) = state_worker
                         .left_job
-                        .wait_timeout(inner, Duration::from_millis(25))
+                        .wait_timeout(inner, Duration::from_millis(25).min(max_backoff))
                         .unwrap_or_else(|e| e.into_inner());
                     inner = next;
                 }
                 Ok(false) => {
-                    // Still pre-syscall; loop will retry in 2 ms until it enters or exits.
+                    // Still pre-syscall; back off exponentially but NEVER give up until `left_job`.
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
                 }
                 Err(err) => {
                     log::warn!("CancelSynchronousIo retry helper error: {err}");
@@ -300,9 +314,19 @@ struct LocalWorkerSlot {
 
 struct NetWorkerSlot {
     id: u64,
-    cancel: CancelToken,
     done: (Mutex<bool>, Condvar),
     handle: Mutex<Option<OwnedThread<()>>>,
+}
+
+/// Per-server network worker admission entry (at most 1 outstanding worker per server,
+/// capped at `MAX_NETWORK_WORKERS` across distinct servers per docs/architecture.md §2.2).
+struct NetWorkerEntry {
+    slot: Arc<NetWorkerSlot>,
+    server_key: Vec<u16>,
+    current_cancel: CancelToken,
+    /// Single pending replacement job for this same server; repeated refreshes replace this slot
+    /// instead of spawning additional workers for an unresponsive server.
+    pending: Option<LoadJob>,
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -314,24 +338,38 @@ type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
 type OpenHook =
     Arc<dyn Fn(&WidePath, &CancelToken) -> Option<Result<WinHandle, WinError>> + Send + Sync>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct TestHooks {
     #[cfg(test)]
     batch_hook: Option<BatchHook>,
     #[cfg(test)]
     open_hook: Option<OpenHook>,
+    max_retry_backoff: Duration,
 }
 
-/// Fixed-size local worker pool + capped self-reaping network workers.
+impl Default for TestHooks {
+    fn default() -> Self {
+        Self {
+            #[cfg(test)]
+            batch_hook: None,
+            #[cfg(test)]
+            open_hook: None,
+            max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
+        }
+    }
+}
+
+/// Fixed-size local worker pool + per-server capped self-reaping network workers.
 ///
 /// Local folders run on fixed local workers; UNC shares and mapped network drives (`DRIVE_REMOTE`)
-/// run on capped on-demand network workers that self-reap immediately on completion. On drop, all
+/// get at most 1 outstanding worker per server, capped at `MAX_NETWORK_WORKERS` (4) total across
+/// distinct servers. Completed network workers self-reap immediately on completion. On drop, all
 /// workers (local and network) are cancelled and awaited with a bounded timeout so app shutdown
 /// never hangs on an uninterruptible kernel call regardless of path form.
 pub struct IoPool {
     queue: Arc<SharedQueue>,
     workers: Vec<LocalWorkerSlot>,
-    net_workers: Arc<Mutex<Vec<Arc<NetWorkerSlot>>>>,
+    net_workers: Arc<Mutex<Vec<NetWorkerEntry>>>,
     next_net_id: AtomicU64,
     tx: mpsc::Sender<LoadEvent>,
     notify_ui: WakeCallback,
@@ -430,12 +468,13 @@ impl IoPool {
 
     /// Queues a directory load for `pane_id` at `generation` and returns its `CancelToken`.
     ///
-    /// UNC paths and mapped network drives (`DRIVE_REMOTE`) are routed to capped self-reaping
-    /// network workers so stalled servers never block fixed local workers.
+    /// UNC paths and mapped network drives (`DRIVE_REMOTE`) are admitted per server (at most 1
+    /// worker per server, capped at `MAX_NETWORK_WORKERS` across distinct servers) so one stalled
+    /// server can never exhaust all network slots or block local folders.
     pub fn submit(&self, pane_id: usize, generation: u64, path: WidePath) -> CancelToken {
-        let cancel = CancelToken::new();
-        if path.is_network() {
-            self.submit_network(pane_id, generation, path, cancel.clone());
+        let cancel = CancelToken::with_max_retry_backoff(self.hooks.max_retry_backoff);
+        if let Some(server_key) = path.network_server_key() {
+            self.submit_network(pane_id, generation, path, cancel.clone(), server_key);
             return cancel;
         }
         let job = LoadJob {
@@ -450,17 +489,45 @@ impl IoPool {
         cancel
     }
 
-    fn submit_network(&self, pane_id: usize, generation: u64, path: WidePath, cancel: CancelToken) {
-        let mut slots = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
-        // Count ONLY uncancelled active jobs for normal slot admission so cancelled loads that are
-        // unwinding cannot reject healthy new shares, while keeping a hard ceiling on total threads.
-        let active_uncancelled = slots.iter().filter(|s| !s.cancel.is_cancelled()).count();
-        if active_uncancelled >= MAX_NETWORK_WORKERS || slots.len() >= MAX_TOTAL_NETWORK_THREADS {
-            drop(slots);
+    fn submit_network(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        path: WidePath,
+        cancel: CancelToken,
+        server_key: Vec<u16>,
+    ) {
+        let mut entries = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Per-server admission (§2.2): if this server already has an outstanding worker, reuse its
+        // single pending slot instead of spawning another worker thread for the same slow server.
+        if let Some(existing) = entries.iter_mut().find(|e| e.server_key == server_key) {
+            let replaced = existing.pending.replace(LoadJob {
+                pane_id,
+                generation,
+                path,
+                cancel,
+            });
+            drop(entries);
+            if let Some(old_pending) = replaced {
+                old_pending.cancel.cancel();
+                send_event(
+                    &self.tx,
+                    &self.notify_ui,
+                    LoadEvent::Cancelled {
+                        pane_id: old_pending.pane_id,
+                        generation: old_pending.generation,
+                    },
+                );
+            }
+            return;
+        }
+
+        // Different server: enforce the 4-worker cap across distinct servers.
+        if entries.len() >= MAX_NETWORK_WORKERS {
+            drop(entries);
             let err = Error::io("open_network", path.to_lossy_utf8(), ERROR_SEM_TIMEOUT);
-            log::warn!(
-                "network worker cap reached (active={active_uncancelled}, max={MAX_NETWORK_WORKERS}): {err}"
-            );
+            log::warn!("network worker cap ({MAX_NETWORK_WORKERS} servers) reached: {err}");
             send_event(
                 &self.tx,
                 &self.notify_ui,
@@ -476,7 +543,6 @@ impl IoPool {
         let id = self.next_net_id.fetch_add(1, Ordering::Relaxed);
         let slot = Arc::new(NetWorkerSlot {
             id,
-            cancel: cancel.clone(),
             done: (Mutex::new(false), Condvar::new()),
             handle: Mutex::new(None),
         });
@@ -486,11 +552,11 @@ impl IoPool {
         let tx = self.tx.clone();
         let notify = Arc::clone(&self.notify_ui);
         let hooks = self.hooks.clone();
-        let job = LoadJob {
+        let first_job = LoadJob {
             pane_id,
             generation,
             path,
-            cancel,
+            cancel: cancel.clone(),
         };
 
         // Hold `slot.handle` across `OwnedThread::spawn` so the worker cannot finish and look for
@@ -517,15 +583,42 @@ impl IoPool {
                 }
             };
             let mut buf = vec![0u64; DIR_BUFFER_U64_LEN];
-            execute_job(job, self_thread.as_ref(), &mut buf, &tx, &notify, &hooks);
-            drop(self_thread);
+            let mut current_job = first_job;
 
-            // Immediately remove ourselves from `net_workers` and close our own OS JoinHandle so
-            // no thread handle lingers after completion (even with no further network requests).
-            {
-                let mut list = net_workers_ref.lock().unwrap_or_else(|e| e.into_inner());
-                list.retain(|s| s.id != slot_worker.id);
+            loop {
+                execute_job(
+                    current_job,
+                    self_thread.as_ref(),
+                    &mut buf,
+                    &tx,
+                    &notify,
+                    &hooks,
+                );
+
+                // Under the `net_workers` lock, either pick up the single pending replacement job
+                // for this same server or atomically remove our slot and exit.
+                let next_job = {
+                    let mut list = net_workers_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = list.iter().position(|e| e.slot.id == slot_worker.id) {
+                        if let Some(next) = list[pos].pending.take() {
+                            list[pos].current_cancel = next.cancel.clone();
+                            Some(next)
+                        } else {
+                            list.swap_remove(pos);
+                            None
+                        }
+                    } else {
+                        // Pool is shutting down (`IoPool::drop` already drained `list`).
+                        None
+                    }
+                };
+                match next_job {
+                    Some(next) => current_job = next,
+                    None => break,
+                }
             }
+
+            drop(self_thread);
             if let Some(self_t) = slot_worker
                 .handle
                 .lock()
@@ -538,11 +631,16 @@ impl IoPool {
             Ok(thread) => {
                 *handle_guard = Some(thread);
                 drop(handle_guard);
-                slots.push(slot);
+                entries.push(NetWorkerEntry {
+                    slot,
+                    server_key,
+                    current_cancel: cancel,
+                    pending: None,
+                });
             }
             Err(e) => {
                 drop(handle_guard);
-                drop(slots);
+                drop(entries);
                 let err = Error::io(
                     "spawn_network_worker",
                     name,
@@ -589,13 +687,16 @@ impl Drop for IoPool {
         }
         self.queue.wake.notify_all();
 
-        // 2. Snapshot and cancel all active network workers as well.
-        let net_slots = {
+        // 2. Drain and cancel all active and pending network jobs as well.
+        let mut net_entries = {
             let mut guard = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        for slot in &net_slots {
-            slot.cancel.cancel();
+        for entry in &mut net_entries {
+            entry.current_cancel.cancel();
+            if let Some(pending) = entry.pending.take() {
+                pending.cancel.cancel();
+            }
         }
 
         // 3. Bounded wait for EVERY worker (local AND network) so a stalled server behind either a
@@ -635,8 +736,8 @@ impl Drop for IoPool {
             }
         }
 
-        for slot in &net_slots {
-            let (lock, cvar) = &slot.done;
+        for entry in &net_entries {
+            let (lock, cvar) = &entry.slot.done;
             let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*finished {
                 let now = Instant::now();
@@ -649,12 +750,18 @@ impl Drop for IoPool {
                     .unwrap_or_else(|e| e.into_inner());
                 finished = next;
                 if !*finished {
-                    let _ = slot.cancel.retry_cancel_io();
+                    let _ = entry.current_cancel.retry_cancel_io();
                 }
             }
             let is_done = *finished;
             drop(finished);
-            if let Some(thread) = slot.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(thread) = entry
+                .slot
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 if is_done {
                     let _ = thread.join();
                 } else {
@@ -932,7 +1039,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct TempDir(PathBuf);
@@ -1016,6 +1122,7 @@ mod tests {
                 TestHooks {
                     batch_hook: Some(batch_hook),
                     open_hook: None,
+                    ..TestHooks::default()
                 },
             );
             let big_path = WidePath::from_os_str(big_dir.0.as_os_str()).unwrap();
@@ -1064,17 +1171,18 @@ mod tests {
         wait_counters_return_to(before, Duration::from_secs(2));
     }
 
-    /// Reproduces the exact pre-syscall cancellation race WITHOUT any retry loop or flag polling
-    /// in the test:
-    /// 1. Worker passes `enter_worker` and the pre-open `is_cancelled()` check.
-    /// 2. Right before entering a REAL kernel blocking `ReadFile` on an anonymous pipe, the test
-    ///    calls `token.cancel()` ONCE (so immediate `CancelSynchronousIo` gets `ERROR_NOT_FOUND`).
-    /// 3. Worker enters `ReadFile` (nobody ever writes to the pipe; pool is NOT closed).
-    /// 4. `IoPool`'s own per-job cancel-retry helper aborts `ReadFile` via `CancelSynchronousIo`,
-    ///    the job emits `LoadEvent::Cancelled` promptly, and a healthy UNC share is admitted and
-    ///    succeeds immediately even if 4 such jobs were cancelled.
+    /// Reproduces the pre-syscall cancellation race AND delayed resumption past multiple retry
+    /// backoff cycles WITHOUT any retry loop or flag polling in the test:
+    /// 1. 4 distinct slow UNC workers pause right AFTER the pre-open flag check and RIGHT BEFORE
+    ///    entering real blocking Win32 `ReadFile` calls on open pipes.
+    /// 2. The test calls `token.cancel()` ONCE on each, then waits until every cancel-retry helper
+    ///    has already cycled past multiple backoff attempts (>= 6 retries, > 60 ms) BEFORE letting
+    ///    the workers enter `ReadFile` (proving the helper never gives up while registered!).
+    /// 3. Workers enter `ReadFile` (server never answers; pool stays open; no second cancel).
+    /// 4. All 4 reads are still cancelled promptly, all 4 slots are freed, and a 5th distinct
+    ///    healthy server succeeds immediately.
     #[test]
-    fn cancel_right_before_blocking_kernel_io_unblocks_and_frees_network_slots() {
+    fn cancel_right_before_blocking_kernel_io_stays_armed_and_frees_network_slots() {
         let _lock = IO_COUNTER_LOCK.lock().unwrap();
         let before = qx_win::LiveCounters::snapshot();
 
@@ -1083,7 +1191,9 @@ mod tests {
             let _ = std::fs::File::create_new(healthy_dir.0.join(format!("ok_{i}.txt"))).unwrap();
         }
         let healthy_local_path = WidePath::from_os_str(healthy_dir.0.as_os_str()).unwrap();
-        let slow_unc = WidePath::from_str_path("\\\\slow-race-server\\share").unwrap();
+        let slow_servers: Vec<WidePath> = (0..MAX_NETWORK_WORKERS)
+            .map(|i| WidePath::from_str_path(&format!("\\\\slow-race-server-{i}\\share")).unwrap())
+            .collect();
         let healthy_unc = WidePath::from_str_path("\\\\healthy-server\\share").unwrap();
 
         // Keep 4 real blocking pipes alive for the entire test (server never answers!).
@@ -1095,32 +1205,29 @@ mod tests {
             pipes_write.push(w);
         }
 
-        // Synchronize all 4 slow UNC jobs to pause right AFTER the pre-open flag check and RIGHT
-        // BEFORE entering the real blocking `ReadFile` syscall.
         let ready_to_block = Arc::new(Barrier::new(MAX_NETWORK_WORKERS + 1));
         let enter_kernel_io = Arc::new(Barrier::new(MAX_NETWORK_WORKERS + 1));
         let ready_hook = Arc::clone(&ready_to_block);
         let enter_hook = Arc::clone(&enter_kernel_io);
         let reads_hook = Arc::clone(&pipes_read);
         let healthy_real_path = healthy_local_path.clone();
-        let slow_unc_match = slow_unc.clone();
+        let healthy_unc_match = healthy_unc.clone();
 
         let open_hook: OpenHook = Arc::new(move |path, _cancel| {
-            if *path == slow_unc_match {
-                let read_end = reads_hook.lock().unwrap().pop().unwrap();
-                // Signal test: we are right before the blocking syscall (NO cancel polling here!).
-                ready_hook.wait();
-                // Wait for test to call `token.cancel()` ONCE BEFORE we enter `ReadFile`!
-                enter_hook.wait();
-                // Enter a REAL blocking Win32 kernel read. Only `CancelSynchronousIo` can wake it!
-                let err = read_end
-                    .read_one_byte()
-                    .expect_err("pipe write end is never written to");
-                return Some(Err(err));
+            if *path == healthy_unc_match {
+                let cstr = healthy_real_path.extended_cstr().unwrap();
+                return Some(open_directory_for_listing(&cstr));
             }
-            // Healthy UNC share opens the temp directory so it completes with 5 real entries.
-            let cstr = healthy_real_path.extended_cstr().unwrap();
-            Some(open_directory_for_listing(&cstr))
+            let read_end = reads_hook.lock().unwrap().pop().unwrap();
+            // Signal test: we are right before the blocking syscall (NO cancel polling here!).
+            ready_hook.wait();
+            // Wait until test calls `cancel()` ONCE AND delays past multiple retry cycles!
+            enter_hook.wait();
+            // Enter a REAL blocking Win32 kernel read. Only `CancelSynchronousIo` can wake it!
+            let err = read_end
+                .read_one_byte()
+                .expect_err("pipe write end is never written to");
+            Some(Err(err))
         });
 
         {
@@ -1129,13 +1236,14 @@ mod tests {
                 TestHooks {
                     batch_hook: None,
                     open_hook: Some(open_hook),
+                    max_retry_backoff: Duration::from_millis(8),
                 },
             );
 
-            // Launch MAX_NETWORK_WORKERS (4) slow UNC loads.
+            // Fill all 4 distinct network slots.
             let mut tokens = Vec::new();
-            for i in 0..MAX_NETWORK_WORKERS {
-                tokens.push(pool.submit(i, (i + 1) as u64, slow_unc.clone()));
+            for (i, path) in slow_servers.iter().enumerate() {
+                tokens.push(pool.submit(i, (i + 1) as u64, path.clone()));
             }
 
             // Wait until all 4 workers are right before entering `ReadFile`.
@@ -1146,16 +1254,26 @@ mod tests {
                 tok.cancel();
             }
 
-            // Release all 4 workers into their blocking kernel `ReadFile` calls.
+            // Deliberately delay entering `ReadFile` until every helper has already cycled past
+            // >= 6 backoff retries (simulating a worker resuming after a short deadline expired).
+            let retry_wait_deadline = Instant::now() + Duration::from_secs(2);
+            while tokens.iter().any(|t| t.retry_attempts() < 6)
+                && Instant::now() < retry_wait_deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                tokens.iter().all(|t| t.retry_attempts() >= 6),
+                "cancel-retry helpers did not stay active during pre-syscall delay"
+            );
+
+            // Now let all 4 workers enter their REAL blocking `ReadFile` calls — with NO second
+            // cancel call and NO pool shutdown!
             enter_kernel_io.wait();
 
-            // Immediately submit a 5th healthy UNC load (pool still open, pipe never written!).
-            let _healthy_tok = pool.submit(99, 100, healthy_unc);
-
             let mut cancelled_count = 0usize;
-            let mut healthy_entries = None;
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
+            while cancelled_count < MAX_NETWORK_WORKERS && Instant::now() < deadline {
                 if let Some(ev) = pool.recv_timeout(Duration::from_millis(200)) {
                     match ev {
                         LoadEvent::Cancelled { generation, .. }
@@ -1163,37 +1281,184 @@ mod tests {
                         {
                             cancelled_count += 1;
                         }
-                        LoadEvent::Complete {
-                            pane_id: 99,
-                            generation: 100,
-                            chunk,
-                            ..
-                        } => {
-                            healthy_entries = Some(chunk.len());
-                        }
-                        other => panic!("unexpected event: {other:?}"),
-                    }
-                    if cancelled_count == MAX_NETWORK_WORKERS && healthy_entries.is_some() {
-                        break;
+                        other => panic!("unexpected event while awaiting cancels: {other:?}"),
                     }
                 }
             }
+
+            // Wait briefly for self-reaping slots to clear, then submit a 5th distinct healthy server.
+            let slot_deadline = Instant::now() + Duration::from_secs(2);
+            while !pool.net_workers.lock().unwrap().is_empty() && Instant::now() < slot_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let _healthy_tok = pool.submit(99, 100, healthy_unc);
+            let healthy_ev = pool.recv_timeout(Duration::from_secs(3)).unwrap();
 
             // Close pipe write ends AFTER verifying cancellation (so pipes never woke the reads!).
             drop(pipes_write);
 
             assert_eq!(
                 cancelled_count, MAX_NETWORK_WORKERS,
-                "all 4 pre-syscall cancelled UNC jobs must abort promptly without pool shutdown"
+                "all 4 delayed pre-syscall cancelled jobs must abort promptly without a second cancel"
             );
-            assert_eq!(
-                healthy_entries,
-                Some(5),
-                "healthy UNC share must be admitted and complete promptly"
-            );
+            match healthy_ev {
+                LoadEvent::Complete {
+                    pane_id: 99,
+                    generation: 100,
+                    chunk,
+                    ..
+                } => assert_eq!(chunk.len(), 5),
+                other => panic!("expected healthy UNC Complete after slots freed, got {other:?}"),
+            }
         }
 
         wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    /// Verifies per-server admission (§2.2):
+    /// - Repeatedly submitting and cancelling on ONE unresponsive server (`\\stalled-server\...`,
+    ///   including mixed case and different shares) occupies at most 1 of the 4 network slots.
+    /// - A load from a DIFFERENT healthy server succeeds immediately while the stalled server is
+    ///   still stuck.
+    /// - 4 distinct stalled servers reach the 4-worker cap and a 5th distinct server fails fast.
+    #[test]
+    fn repeated_cancels_on_one_stalled_server_never_block_other_healthy_server() {
+        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+
+        let healthy_dir = TempDir::create("qx-per-server-healthy");
+        for i in 0..7usize {
+            let _ = std::fs::File::create_new(healthy_dir.0.join(format!("h_{i}.txt"))).unwrap();
+        }
+        let healthy_real = WidePath::from_os_str(healthy_dir.0.as_os_str()).unwrap();
+        let stalled_a = WidePath::from_str_path("\\\\stalled-server\\share1").unwrap();
+        let stalled_a_other = WidePath::from_str_path("\\\\STALLED-SERVER\\share2\\sub").unwrap();
+        let healthy_b = WidePath::from_str_path("\\\\healthy-server-b\\share").unwrap();
+
+        let release_stalled = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_hook = Arc::clone(&release_stalled);
+        let stalled_entered = Arc::new(AtomicUsize::new(0));
+        let stalled_entered_hook = Arc::clone(&stalled_entered);
+        let healthy_b_key = healthy_b.network_server_key().unwrap();
+        let healthy_real_hook = healthy_real.clone();
+
+        let open_hook: OpenHook = Arc::new(move |path, _cancel| {
+            if path.network_server_key().as_deref() == Some(healthy_b_key.as_slice()) {
+                let cstr = healthy_real_hook.extended_cstr().unwrap();
+                return Some(open_directory_for_listing(&cstr));
+            }
+            stalled_entered_hook.fetch_add(1, Ordering::AcqRel);
+            let (lock, cvar) = &*release_hook;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(Err(WinError(995)))
+        });
+
+        let pool = pool_with_hooks(
+            1,
+            TestHooks {
+                batch_hook: None,
+                open_hook: Some(open_hook),
+                ..TestHooks::default()
+            },
+        );
+
+        // 1. Stall one worker on `stalled-server`, then repeatedly cancel and refresh it 10 times
+        //    across both shares/cases on that same server.
+        let tok0 = pool.submit(0, 1, stalled_a.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stalled_entered.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stalled_entered.load(Ordering::Acquire), 1);
+        tok0.cancel();
+
+        for i in 2..=11u64 {
+            let p = if i % 2 == 0 {
+                stalled_a.clone()
+            } else {
+                stalled_a_other.clone()
+            };
+            let tok = pool.submit(0, i, p);
+            tok.cancel();
+        }
+
+        // At most ONE worker slot may be occupied by `stalled-server`!
+        assert_eq!(
+            pool.net_workers.lock().unwrap().len(),
+            1,
+            "repeated refreshes on one stalled server must consume at most 1 network slot"
+        );
+
+        // 2. A different healthy server gets a worker and succeeds immediately!
+        let _healthy_tok = pool.submit(1, 50, healthy_b);
+        let mut healthy_count = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(LoadEvent::Complete {
+                pane_id: 1,
+                generation: 50,
+                chunk,
+                ..
+            }) = pool.recv_timeout(Duration::from_millis(200))
+            {
+                healthy_count = Some(chunk.len());
+                break;
+            }
+        }
+        assert_eq!(
+            healthy_count,
+            Some(7),
+            "healthy server must succeed while another server is stalled"
+        );
+
+        // Wait for healthy server's self-reaping worker to exit back down to 1 stalled slot.
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while pool.net_workers.lock().unwrap().len() > 1 && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. Verify 4 distinct stalled servers fill the 4-worker cap and a 5th fails fast.
+        for s in 1..MAX_NETWORK_WORKERS {
+            let p = WidePath::from_str_path(&format!("\\\\stalled-extra-{s}\\share")).unwrap();
+            let _ = pool.submit(s, 100 + s as u64, p);
+        }
+        let fill_deadline = Instant::now() + Duration::from_secs(3);
+        while stalled_entered.load(Ordering::Acquire) < MAX_NETWORK_WORKERS
+            && Instant::now() < fill_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool.net_workers.lock().unwrap().len(), MAX_NETWORK_WORKERS);
+
+        let fifth = WidePath::from_str_path("\\\\fifth-server\\share").unwrap();
+        let _ = pool.submit(9, 200, fifth);
+        let mut saw_cap_error = false;
+        let err_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < err_deadline {
+            if let Some(LoadEvent::Error {
+                pane_id: 9,
+                generation: 200,
+                error: Error::Io { code, .. },
+            }) = pool.recv_timeout(Duration::from_millis(200))
+            {
+                assert_eq!(code, ERROR_SEM_TIMEOUT);
+                saw_cap_error = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cap_error,
+            "5th distinct server must fail fast once 4 stalled servers fill the cap"
+        );
+
+        // Release simulated stalled threads before dropping the pool cleanly.
+        let (lock, cvar) = &*release_stalled;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        drop(pool);
     }
 
     /// Verifies finished UNC worker threads are reaped immediately on completion: after several
@@ -1225,6 +1490,7 @@ mod tests {
             TestHooks {
                 batch_hook: None,
                 open_hook: Some(open_hook),
+                ..TestHooks::default()
             },
         );
 
@@ -1313,6 +1579,7 @@ mod tests {
                 TestHooks {
                     batch_hook: None,
                     open_hook: Some(open_hook),
+                    ..TestHooks::default()
                 },
             );
 
@@ -1428,6 +1695,7 @@ mod tests {
             TestHooks {
                 batch_hook: None,
                 open_hook: Some(open_hook),
+                ..TestHooks::default()
             },
         );
         let _tok_drive = pool.submit(0, 1, drive_path);
