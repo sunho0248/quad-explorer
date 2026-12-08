@@ -61,3 +61,4 @@ jobs:
             exit 1
           }
           Write-Host "Confirmed: release build with test-hooks is rejected by compile_error."
+          exit 0
