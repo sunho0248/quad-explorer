@@ -490,6 +490,55 @@ impl IoPool {
         cancel
     }
 
+    /// Removes and cancels any queued pending requests belonging to `pane_id` (and prunes any
+    /// already-cancelled pending entries) across both local and per-server network queues.
+    ///
+    /// Called when a pane closes so stalled servers never accumulate stale pending entries for
+    /// closed panes.
+    pub fn cancel_pane(&self, pane_id: usize) {
+        let mut dropped = Vec::new();
+        {
+            let mut entries = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in entries.iter_mut() {
+                let mut i = 0;
+                while i < entry.pending.len() {
+                    if entry.pending[i].pane_id == pane_id || entry.pending[i].cancel.is_cancelled()
+                    {
+                        if let Some(old) = entry.pending.remove(i) {
+                            dropped.push(old);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        {
+            let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.pending.len() {
+                if guard.pending[i].pane_id == pane_id || guard.pending[i].cancel.is_cancelled() {
+                    if let Some(old) = guard.pending.remove(i) {
+                        dropped.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for old in dropped {
+            old.cancel.cancel();
+            send_event(
+                &self.tx,
+                &self.notify_ui,
+                LoadEvent::Cancelled {
+                    pane_id: old.pane_id,
+                    generation: old.generation,
+                },
+            );
+        }
+    }
+
     fn submit_network(
         &self,
         pane_id: usize,
@@ -500,25 +549,35 @@ impl IoPool {
     ) {
         let mut entries = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Per-server admission (§2.2): if this server already has an outstanding worker, queue at
-        // most one pending request per pane on that worker (replacing only the same pane's
-        // superseded pending job so other panes' requests are never dropped).
+        // Per-server admission (§2.2): if this server already has an outstanding worker, first
+        // prune any already-cancelled pending entries (e.g. from closed panes), then queue at
+        // most one pending request per live pane (replacing only the same pane's superseded job).
         if let Some(existing) = entries.iter_mut().find(|e| e.server_key == server_key) {
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < existing.pending.len() {
+                if existing.pending[i].cancel.is_cancelled() {
+                    if let Some(old) = existing.pending.remove(i) {
+                        dropped.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+
             let new_job = LoadJob {
                 pane_id,
                 generation,
                 path,
                 cancel,
             };
-            let replaced =
-                if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
-                    Some(std::mem::replace(slot, new_job))
-                } else {
-                    existing.pending.push_back(new_job);
-                    None
-                };
+            if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
+                dropped.push(std::mem::replace(slot, new_job));
+            } else {
+                existing.pending.push_back(new_job);
+            }
             drop(entries);
-            if let Some(old_pending) = replaced {
+            for old_pending in dropped {
                 old_pending.cancel.cancel();
                 send_event(
                     &self.tx,
@@ -1901,6 +1960,119 @@ mod tests {
                     other => panic!("unexpected event: {other:?}"),
                 }
             }
+        }
+
+        wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    /// Regression test: closing and reopening panes repeatedly with new pane IDs while a server's
+    /// first open is stalled must never grow the server's pending queue beyond live pane count,
+    /// and the last reopened pane's request completes once the first job is released.
+    #[test]
+    fn closing_and_reopening_panes_on_stalled_server_bounds_pending_queue() {
+        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        let dir = TempDir::create("qx-reopen-stalled");
+        for i in 0..6usize {
+            let _ = std::fs::File::create_new(dir.0.join(format!("f_{i}.txt"))).unwrap();
+        }
+        let real_dir = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let unc_first = WidePath::from_str_path("\\\\reopen-stalled-server\\first").unwrap();
+        let unc_reopen = WidePath::from_str_path("\\\\reopen-stalled-server\\reopen").unwrap();
+
+        let first_entered = Arc::new(Barrier::new(2));
+        let release_first = Arc::new(Barrier::new(2));
+        let first_entered_hook = Arc::clone(&first_entered);
+        let release_first_hook = Arc::clone(&release_first);
+        let unc_first_m = unc_first.clone();
+        let real_dir_hook = real_dir.clone();
+
+        let open_hook: OpenHook = Arc::new(move |path, _cancel| {
+            if *path == unc_first_m {
+                first_entered_hook.wait();
+                release_first_hook.wait();
+            }
+            let cstr = real_dir_hook.extended_cstr().unwrap();
+            Some(open_directory_for_listing(&cstr))
+        });
+
+        {
+            let pool = pool_with_hooks(
+                1,
+                TestHooks {
+                    batch_hook: None,
+                    open_hook: Some(open_hook),
+                    ..TestHooks::default()
+                },
+            );
+
+            // Hold pane 1 on the server.
+            let _tok_first = pool.submit(1, 1, unc_first);
+            first_entered.wait();
+
+            // Simulate shrinking & restoring layout 10 times with fresh pane IDs (10..20).
+            // Alternate between explicit `cancel_pane` on close and token-only `cancel()` so both
+            // cleanup paths (on-close removal and pre-insert pruning) are verified.
+            let mut prev: Option<(usize, CancelToken)> = None;
+            for round in 0..10usize {
+                if let Some((old_pane_id, old_tok)) = prev.take() {
+                    old_tok.cancel();
+                    if round % 2 == 0 {
+                        pool.cancel_pane(old_pane_id);
+                    }
+                }
+                let new_pane_id = 10 + round;
+                let tok = pool.submit(new_pane_id, (100 + round) as u64, unc_reopen.clone());
+                prev = Some((new_pane_id, tok));
+
+                // At most 1 live reopened pane is pending (pane 1 is running); queue must never grow.
+                let list = pool.net_workers.lock().unwrap();
+                assert_eq!(list.len(), 1);
+                assert!(
+                    list[0].pending.len() <= 1,
+                    "closed-pane cancelled entries leaked in pending queue: len={}",
+                    list[0].pending.len()
+                );
+            }
+
+            // Release the held first job; verify the last live pane (pane 19, gen 109) completes.
+            release_first.wait();
+
+            let mut first_done = false;
+            let mut last_done = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (!first_done || last_done.is_none()) && Instant::now() < deadline {
+                if let Some(ev) = pool.recv_timeout(Duration::from_millis(200)) {
+                    match ev {
+                        LoadEvent::Complete {
+                            pane_id: 1,
+                            generation: 1,
+                            chunk,
+                            ..
+                        } => {
+                            assert_eq!(chunk.len(), 6);
+                            first_done = true;
+                        }
+                        LoadEvent::Complete {
+                            pane_id: 19,
+                            generation: 109,
+                            chunk,
+                            ..
+                        } => {
+                            last_done = Some(chunk.len());
+                        }
+                        LoadEvent::Cancelled { .. } => {}
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+            }
+            assert!(first_done, "first job must complete when released");
+            assert_eq!(
+                last_done,
+                Some(6),
+                "last reopened live pane must complete with its listing"
+            );
         }
 
         wait_counters_return_to(before, Duration::from_secs(2));

@@ -286,6 +286,7 @@ fn switch_layout(new_mode: LayoutMode) {
         while app.panes.len() > target_count {
             if let Some(mut p) = app.panes.pop() {
                 p.cancel_load();
+                app.io_pool.cancel_pane(p.id);
                 removed.push(p);
             }
         }
