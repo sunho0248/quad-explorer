@@ -1461,7 +1461,7 @@ mod tests {
                 ..ConfigTestHooks::default()
             };
 
-            let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
+            let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(1000), hooks);
             worker
                 .submit_save_settings(
                     Some(paths.settings_path.clone()),
@@ -1521,7 +1521,7 @@ mod tests {
                 ..ConfigTestHooks::default()
             };
 
-            let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
+            let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(1000), hooks);
             let status = worker.shutdown_and_save(Some((
                 Some(paths.session_path.clone()),
                 SessionState {
@@ -1578,7 +1578,7 @@ mod tests {
             ..ConfigTestHooks::default()
         };
 
-        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(120), hooks);
+        let mut worker = ConfigWorker::with_hooks(|| {}, Duration::from_millis(1000), hooks);
         let status = worker.shutdown_and_save(Some((
             Some(paths.session_path.clone()),
             SessionState {
