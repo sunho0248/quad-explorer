@@ -9,8 +9,9 @@
 //! through it (filling and evicting the icon caches), go back, settle 4 s" and writes the
 //! process's handle / GDI / USER counts after each cycle (B6 zero-growth check).
 //! `QX_PERF_KEYS=1` (with `QX_PERF_NAV`) posts Down keys to pane 1 from another thread, one at a
-//! time, while the navigated folder is still streaming, and writes `key_ms` (post → the pane's
-//! key handler runs) for each (B11).
+//! time (the next only after the previous one is handled), while the navigated folder is still
+//! streaming, and writes `key_ms` (post → the pane's key handler runs) for each, including the
+//! key still pending at completion, plus `key_timeout=1` if a key waited over 1 s (B11).
 //! Nothing here runs, allocates or wakes when the variable is not set.
 
 #![deny(unsafe_code)]
@@ -92,15 +93,76 @@ pub struct Probe {
     nav_seen: bool,
     settle_timer: Option<qx_win::user::TimerGuard>,
     keys_enabled: bool,
-    keys: Option<KeyPoster>,
+    keys: Option<Arc<KeySampler>>,
+    keys_finishing: bool,
     key_ms: Vec<f64>,
 }
 
-/// The B11 key-posting thread: `posted_us` holds the post time of the key not yet handled (0
-/// when none is pending); `stop` ends the thread.
-struct KeyPoster {
-    posted_us: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
+/// B11: a posted key not handled within this is a failed run; no further key is posted.
+const KEY_TIMEOUT: Duration = Duration::from_secs(1);
+/// `KeySampler::posted_us` once sampling has stopped.
+const KEYS_STOPPED: u64 = u64::MAX;
+
+/// B11 sampler shared by the key-posting thread and the UI thread, with at most one key in
+/// flight. `posted_us` is 0 (no key pending), the post time of the pending key, or
+/// `KEYS_STOPPED`; only the poster moves it off 0 to a post time, only the UI thread moves it
+/// back, so a send time is never overwritten before its key is handled.
+#[derive(Default)]
+struct KeySampler {
+    posted_us: AtomicU64,
+    timed_out: AtomicBool,
+}
+
+impl KeySampler {
+    /// Poster thread: post one key, wait until it is handled, repeat. Ends when sampling stops,
+    /// a post fails, or a key is not handled within `timeout` (marked as timed out; that key
+    /// stays pending so its handler, if it ever runs, still records its full wait).
+    fn run(&self, timeout: Duration, mut post: impl FnMut() -> bool) {
+        loop {
+            let t = now_us() as u64;
+            if self
+                .posted_us
+                .compare_exchange(0, t, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return; // stopped
+            }
+            if !post() {
+                let _ = self
+                    .posted_us
+                    .compare_exchange(t, 0, Ordering::AcqRel, Ordering::Acquire);
+                return;
+            }
+            let start = Instant::now();
+            while self.posted_us.load(Ordering::Acquire) == t {
+                if start.elapsed() >= timeout {
+                    self.timed_out.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// UI thread, the key handler runs: the pending key's wait in ms, if a key is pending.
+    fn handled(&self, now_us: u64) -> Option<f64> {
+        let posted = self.posted_us.load(Ordering::Acquire);
+        if posted == 0 || posted == KEYS_STOPPED {
+            return None;
+        }
+        self.posted_us
+            .compare_exchange(posted, 0, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(now_us.saturating_sub(posted) as f64 / 1000.0)
+    }
+
+    /// UI thread: stop sampling if no key is pending; false while one still is.
+    fn try_stop(&self) -> bool {
+        self.posted_us
+            .compare_exchange(0, KEYS_STOPPED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 pub fn now_us() -> u128 {
@@ -133,6 +195,7 @@ impl Probe {
             settle_timer: None,
             keys_enabled: std::env::var("QX_PERF_KEYS").as_deref() == Ok("1"),
             keys: None,
+            keys_finishing: false,
             key_ms: Vec::new(),
         })
     }
@@ -301,57 +364,69 @@ impl Probe {
         {
             return;
         }
-        let posted_us = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (posted, done) = (posted_us.clone(), stop.clone());
+        let sampler = Arc::new(KeySampler::default());
+        let poster = sampler.clone();
         std::thread::spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(pane as *mut core::ffi::c_void);
-            while !done.load(Ordering::Acquire) {
-                posted.store(now_us() as u64, Ordering::Release);
-                let down = windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0 as usize;
-                if !qx_win::user::post_message(
+            let down = windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0 as usize;
+            poster.run(KEY_TIMEOUT, || {
+                qx_win::user::post_message(
                     hwnd,
                     windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN,
                     windows::Win32::Foundation::WPARAM(down),
                     windows::Win32::Foundation::LPARAM(1),
-                ) {
-                    return;
-                }
-                let t = Instant::now();
-                while posted.load(Ordering::Acquire) != 0 && t.elapsed() < Duration::from_secs(1) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+                )
+            });
         });
-        self.keys = Some(KeyPoster { posted_us, stop });
+        self.keys = Some(sampler);
     }
 
     /// Pane 1's key handler is running: record how long the posted key waited.
     pub fn key_handled(&mut self) {
-        if let Some(k) = &self.keys {
-            let posted = k.posted_us.swap(0, Ordering::AcqRel);
-            if posted != 0 {
-                self.key_ms
-                    .push((now_us() as u64).saturating_sub(posted) as f64 / 1000.0);
-            }
+        if let Some(ms) = self.keys.as_ref().and_then(|k| k.handled(now_us() as u64)) {
+            self.key_ms.push(ms);
+        }
+        if self.keys_finishing {
+            self.try_finish_keys();
         }
     }
 
-    /// The `QX_PERF_NAV` folder is complete: stop posting and write the B11 samples.
+    /// The `QX_PERF_NAV` folder is complete: stop posting, then write the B11 samples once the
+    /// key still in flight (if any) is handled.
     fn finish_keys(&mut self) {
         if !self.keys_enabled || self.nav_round != 1 {
             return;
         }
         self.keys_enabled = false;
-        if let Some(k) = self.keys.take() {
-            k.stop.store(true, Ordering::Release);
+        self.keys_finishing = true;
+        self.try_finish_keys();
+    }
+
+    fn try_finish_keys(&mut self) {
+        if self.keys.as_ref().is_some_and(|k| !k.try_stop()) {
+            return; // a key is still pending: its handler calls back here
         }
+        self.keys_finishing = false;
+        let timed_out = self
+            .keys
+            .take()
+            .is_some_and(|k| k.timed_out.load(Ordering::Acquire));
         let mut lines: String = self
             .key_ms
             .iter()
-            .map(|ms| format!("key_ms={ms:.3}\n"))
+            .map(|ms| {
+                format!(
+                    "key_ms={ms:.3}
+"
+                )
+            })
             .collect();
+        if timed_out {
+            lines.push_str(
+                "key_timeout=1
+",
+            );
+        }
         lines.push_str("keys_done=1");
         self.write(&lines);
     }
@@ -409,5 +484,60 @@ impl Probe {
         ));
         self.phase = Phase::Done;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A handler slower than the timeout: no second key is posted, the run is marked timed
+    /// out, and the late key is recorded with its full wait, never as a short sample.
+    #[test]
+    fn delayed_key_is_a_timeout_and_a_long_sample() {
+        let sampler = Arc::new(KeySampler::default());
+        let (tx, rx) = mpsc::channel();
+        let poster = sampler.clone();
+        let t = std::thread::spawn(move || {
+            poster.run(Duration::from_millis(50), || tx.send(()).is_ok())
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(150)); // the UI thread is busy
+        t.join().unwrap(); // the poster gave up after the timeout
+        assert!(rx.try_recv().is_err(), "a second key was posted");
+        assert!(sampler.timed_out.load(Ordering::Acquire));
+        let ms = sampler.handled(now_us() as u64).unwrap();
+        assert!(ms >= 150.0, "{ms}");
+        assert!(sampler.try_stop());
+    }
+
+    /// One key in flight at a time; stopping waits for the pending key, which is counted.
+    #[test]
+    fn one_key_in_flight_and_the_last_one_counts() {
+        let sampler = Arc::new(KeySampler::default());
+        let (tx, rx) = mpsc::channel();
+        let poster = sampler.clone();
+        let t =
+            std::thread::spawn(move || poster.run(Duration::from_secs(5), || tx.send(()).is_ok()));
+        for _ in 0..3 {
+            rx.recv().unwrap();
+            assert!(sampler.handled(now_us() as u64).is_some());
+        }
+        rx.recv().unwrap();
+        assert!(!sampler.try_stop(), "stopped with a key pending");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            rx.try_recv().is_err(),
+            "a second key was posted while one was pending"
+        );
+        assert!(sampler.handled(now_us() as u64).unwrap() >= 30.0);
+        while !sampler.try_stop() {
+            rx.recv().unwrap();
+            sampler.handled(now_us() as u64);
+        }
+        t.join().unwrap();
+        assert!(!sampler.timed_out.load(Ordering::Acquire));
+        assert_eq!(sampler.handled(now_us() as u64), None);
     }
 }

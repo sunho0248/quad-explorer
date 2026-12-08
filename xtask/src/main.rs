@@ -714,7 +714,7 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let scale = if cfg.ci { 3.0 } else { 1.0 };
     let out = cfg.work.join("marks.txt");
     let (f1k, f100k) = (cfg.fixtures.join("f1k"), cfg.fixtures.join("f100k"));
-    let mut samples = Vec::new();
+    let mut launches = Vec::new();
     let mut load: f64 = 0.0;
     for _ in 0..3 {
         load = load.max(wait_until_quiet(cfg.ci)?);
@@ -725,9 +725,12 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
             &out,
         )?;
         let m = run.wait_for("keys_done", Duration::from_secs(60))?;
-        samples.extend(m.get("key_ms").cloned().unwrap_or_default());
+        launches.push((
+            m.get("key_ms").cloned().unwrap_or_default(),
+            m.contains_key("key_timeout"),
+        ));
     }
-    let (value, ok) = keys_gate(&mut samples, 16.0 * scale);
+    let (value, ok) = keys_gate(&launches, 16.0 * scale);
     r.row(
         "B11",
         "key input while 100k streams → handled",
@@ -736,7 +739,11 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         ok,
         true,
     );
-    let max = samples.iter().copied().fold(0.0, f64::max);
+    let max = launches
+        .iter()
+        .flat_map(|l| &l.0)
+        .copied()
+        .fold(0.0, f64::max);
     r.row(
         "B11",
         "slowest key (lands on completion + repaint)",
@@ -748,14 +755,27 @@ fn perf_keys_during_load(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     Ok(())
 }
 
-/// B11 gate: at least one key handled while loading, and the median within `budget_ms`.
-fn keys_gate(samples: &mut [f64], budget_ms: f64) -> (String, bool) {
-    if samples.is_empty() {
-        return ("no key handled while loading".into(), false);
+/// B11 gate over (samples, timed out) per launch: every launch handled at least one key while
+/// loading and none waited past the app's timeout; then the pooled median is within `budget_ms`.
+fn keys_gate(launches: &[(Vec<f64>, bool)], budget_ms: f64) -> (String, bool) {
+    if launches.is_empty() {
+        return ("no launch".into(), false);
     }
-    let med = median(samples);
+    for (i, (samples, timed_out)) in launches.iter().enumerate() {
+        if samples.is_empty() {
+            return (
+                format!("launch {}: no key handled while loading", i + 1),
+                false,
+            );
+        }
+        if *timed_out {
+            return (format!("launch {}: a key waited over 1 s", i + 1), false);
+        }
+    }
+    let mut all: Vec<f64> = launches.iter().flat_map(|l| &l.0).copied().collect();
+    let med = median(&mut all);
     (
-        format!("{med:.2} ms median (n={})", samples.len()),
+        format!("{med:.2} ms median (n={})", all.len()),
         med <= budget_ms,
     )
 }
@@ -1025,10 +1045,14 @@ mod tests {
     }
 
     #[test]
-    fn keys_gate_needs_samples_and_bounds_the_median() {
-        assert!(!keys_gate(&mut [], 16.0).1);
-        assert!(keys_gate(&mut [0.4, 2.0, 21.0], 16.0).1);
-        assert!(!keys_gate(&mut [0.4, 16.5, 21.0], 16.0).1);
+    fn keys_gate_needs_samples_per_launch_and_bounds_the_median() {
+        let ok = |v: &[f64]| (v.to_vec(), false);
+        assert!(!keys_gate(&[], 16.0).1);
+        // Two launches without a key and one fast sample must not pass on pooling.
+        assert!(!keys_gate(&[ok(&[]), ok(&[]), ok(&[0.4])], 16.0).1);
+        assert!(!keys_gate(&[ok(&[0.4]), (vec![0.3, 1200.0], true), ok(&[0.5])], 16.0).1);
+        assert!(keys_gate(&[ok(&[0.4]), ok(&[2.0]), ok(&[21.0])], 16.0).1);
+        assert!(!keys_gate(&[ok(&[0.4]), ok(&[16.5]), ok(&[21.0])], 16.0).1);
     }
 
     /// The churn gate rejects a baseline without follow-ups, a short or empty listing and a run
