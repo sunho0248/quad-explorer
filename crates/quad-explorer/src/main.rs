@@ -2,10 +2,10 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+#[cfg(all(feature = "test-hooks", any(qx_release_profile, not(debug_assertions))))]
 compile_error!("the `test-hooks` feature is strictly forbidden in release builds");
 
-#[cfg(all(not(test), not(debug_assertions)))]
+#[cfg(all(not(test), any(qx_release_profile, not(debug_assertions))))]
 const _: () = {
     assert!(
         !qx_core::TEST_HOOKS_ENABLED,

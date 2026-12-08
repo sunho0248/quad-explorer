@@ -64,3 +64,22 @@ jobs:
           }
           Write-Host "Confirmed: release build with test-hooks is rejected by compile_error."
           exit 0
+      - name: Reject test-hooks in release builds with debug-assertions enabled
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+        run: |
+          foreach ($feat in @("quad-explorer/test-hooks", "qx-core/test-hooks")) {
+            $output = & cargo build --release --locked --features $feat 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) {
+              Write-Error "Expected release build with debug-assertions=true and $feat to be rejected!"
+              exit 1
+            }
+            if ($output -notmatch "forbidden in release builds") {
+              Write-Output $output
+              Write-Error "Release build with debug-assertions=true and $feat failed for an unexpected reason!"
+              exit 1
+            }
+            Write-Host "Confirmed: release build with debug-assertions=true and $feat is rejected."
+          }
+          exit 0
