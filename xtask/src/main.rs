@@ -1,22 +1,43 @@
 //! Workspace automation tasks (`cargo xtask ...`).
 //!
-//! PR 1 provides `fixtures` (synthetic folder generator for manual and QA testing)
-//! and `measure` (process idle CPU / memory / handle / GDI / USER / thread snapshot).
-//! Full `perf` and `soak` harnesses arrive in PR 3 and PR 5 per docs/architecture.md §6.
+//! - `fixtures`: synthetic folders (1k, 10k, 100k mixed Korean/English names) for QA and `perf`.
+//! - `perf`: the §5 budgets of docs/architecture.md against the release app; non-zero exit on a miss.
+//! - `measure`: one-off idle snapshot of any executable.
 
+use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Fixture folders made by `cargo xtask fixtures` (name, entry count).
+const FIXTURES: [(&str, usize); 3] = [("f1k", 1_000), ("f10k", 10_000), ("f100k", 100_000)];
+/// `spikes/ui-bench` load guard: above this whole-machine CPU load timings are not comparable.
+const MAX_BACKGROUND_LOAD: f64 = 25.0;
+/// `SW_SHOWNOACTIVATE`: the app paints but never takes the foreground, so the OS input stack
+/// (TSF/IME, Language Bar) is not injected into it (see the B6 note in §5).
+const SW_SHOWNOACTIVATE: u16 = 4;
+/// Timed runs per time budget, after one untimed warm-up (§5).
+const RUNS: usize = 7;
+
+fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("fixtures") => cmd_fixtures(&args[1..]),
+        Some("perf") => cmd_perf(&args[1..]),
         Some("measure") => cmd_measure(&args[1..]),
         _ => {
             eprintln!("Usage:");
             eprintln!(
-                "  cargo xtask fixtures <dir> <count>     Create a new folder with <count> synthetic files"
+                "  cargo xtask fixtures [dir]             Create f1k, f10k, f100k under [dir] (default target/qx-fixtures)"
+            );
+            eprintln!(
+                "  cargo xtask fixtures <dir> <count>     Create a new folder with <count> synthetic entries"
+            );
+            eprintln!(
+                "  cargo xtask perf [--ci] [--exe <path>] [--fixtures <dir>]   Check the §5 budgets"
             );
             eprintln!(
                 "  cargo xtask measure <exe> [args...]    Launch app, settle 3s, measure 10s idle CPU & counters"
@@ -26,27 +47,683 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn cmd_fixtures(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.len() < 2 {
-        return Err("usage: cargo xtask fixtures <dir> <count>".into());
-    }
-    let dir = Path::new(&args[0]);
-    let count: usize = args[1].parse()?;
-    // Refuse to reuse an existing folder so we never clobber user data.
-    std::fs::create_dir(dir)?;
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+fn default_fixtures_dir() -> PathBuf {
+    workspace_root().join("target").join("qx-fixtures")
+}
+
+/// Fills a NEW folder `dir` with `count` entries: names from `qx_core::listing::fixture_name`,
+/// 1 in 50 a folder, files under 600 bytes (resident in the MFT, so 100k files stay small).
+fn make_fixture(dir: &Path, count: usize) -> Res<()> {
+    std::fs::create_dir(dir)?; // refuse to reuse an existing folder: never clobber user data
     for i in 0..count {
-        let name = if i % 3 == 0 {
-            format!("보고서_{i:05}_최종.xlsx")
+        let path = dir.join(qx_core::listing::fixture_name(i));
+        if i % 50 == 0 {
+            std::fs::create_dir(path)?;
         } else {
-            format!("photo_{i:05}.jpg")
-        };
-        let _ = std::fs::File::create_new(dir.join(name))?;
+            std::fs::File::create_new(path)?.set_len((i as u64 * 7919) % 600)?;
+        }
     }
-    println!("Created {count} files in {}", dir.display());
     Ok(())
 }
 
-fn cmd_measure(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_fixtures(args: &[String]) -> Res<()> {
+    if let [dir, count] = args {
+        let count: usize = count.parse()?;
+        make_fixture(Path::new(dir), count)?;
+        println!("Created {count} entries in {dir}");
+        return Ok(());
+    }
+    let root = args
+        .first()
+        .map_or_else(default_fixtures_dir, PathBuf::from);
+    ensure_fixtures(&root)
+}
+
+/// Creates the standard set under `root`, skipping folders that are already complete.
+fn ensure_fixtures(root: &Path) -> Res<()> {
+    std::fs::create_dir_all(root)?;
+    for (name, count) in FIXTURES {
+        let dir = root.join(name);
+        if dir.is_dir() && std::fs::read_dir(&dir)?.count() == count {
+            continue;
+        }
+        // Build under a temporary name so an interrupted run is never mistaken for complete.
+        let tmp = root.join(format!("{name}.partial"));
+        for stale in [&tmp, &dir] {
+            if stale.exists() {
+                std::fs::remove_dir_all(stale)?;
+            }
+        }
+        let t = Instant::now();
+        make_fixture(&tmp, count)?;
+        std::fs::rename(&tmp, &dir)?;
+        println!(
+            "Created {} ({count} entries) in {:.1} s",
+            dir.display(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+fn now_us() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros())
+}
+
+/// Waits up to 60 s for whole-machine CPU load below 25 % and returns the last reading. Locally
+/// a busy machine is an error; in CI (`allow`) it is only a warning, as times are not enforced
+/// exactly there.
+fn wait_until_quiet(allow: bool) -> Res<f64> {
+    let mut load = 0.0;
+    for _ in 0..120 {
+        load = qx_win::metrics::system_busy_percent(500);
+        if load < MAX_BACKGROUND_LOAD {
+            return Ok(load);
+        }
+    }
+    let msg = format!("background CPU load {load:.0} % stays above {MAX_BACKGROUND_LOAD} %");
+    if allow {
+        eprintln!("warning: {msg}; timings may be inflated");
+        Ok(load)
+    } else {
+        Err(format!("{msg}; stop other work (builds, indexing) and rerun").into())
+    }
+}
+
+/// A launched app with its `QX_PERF_OUT` marks.
+struct Run {
+    child: Child,
+    launched_us: u128,
+    out: PathBuf,
+}
+
+impl Run {
+    fn start(exe: &Path, dirs: &[&Path], env: &[(&str, &str)], out: &Path) -> Res<Self> {
+        let _ = std::fs::remove_file(out);
+        let mut cmd = Command::new(exe);
+        cmd.args(dirs)
+            .env("QX_PERF_OUT", out)
+            .show_window(SW_SHOWNOACTIVATE);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let launched_us = now_us();
+        let child = cmd.spawn()?;
+        Ok(Self {
+            child,
+            launched_us,
+            out: out.to_path_buf(),
+        })
+    }
+
+    /// All `key=value` lines so far (a key may repeat; values keep their order).
+    fn marks(&self) -> HashMap<String, Vec<f64>> {
+        let mut m: HashMap<String, Vec<f64>> = HashMap::new();
+        for line in std::fs::read_to_string(&self.out)
+            .unwrap_or_default()
+            .lines()
+        {
+            if let Some((k, v)) = line.split_once('=')
+                && let Ok(v) = v.trim().parse::<f64>()
+            {
+                m.entry(k.to_string()).or_default().push(v);
+            }
+        }
+        m
+    }
+
+    fn wait_for(&mut self, key: &str, timeout: Duration) -> Res<HashMap<String, Vec<f64>>> {
+        self.wait_for_count(key, 1, timeout)
+    }
+
+    fn wait_for_count(
+        &mut self,
+        key: &str,
+        count: usize,
+        timeout: Duration,
+    ) -> Res<HashMap<String, Vec<f64>>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let m = self.marks();
+            if m.get(key).map_or(0, Vec::len) >= count {
+                return Ok(m);
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Err(format!("app exited ({status}) before `{key}`").into());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("no `{key}` mark within {timeout:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn path_str(p: &Path) -> Res<&str> {
+    p.to_str()
+        .ok_or_else(|| format!("non-UTF-8 path {}", p.display()).into())
+}
+
+fn mark(m: &HashMap<String, Vec<f64>>, key: &str) -> Res<f64> {
+    m.get(key)
+        .and_then(|v| v.first().copied())
+        .ok_or_else(|| format!("missing `{key}` mark").into())
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+#[derive(Default)]
+struct Report {
+    rows: Vec<String>,
+    failures: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl Report {
+    /// One budget row. `enforce` is false for report-only rows.
+    fn row(
+        &mut self,
+        id: &str,
+        what: &str,
+        value: String,
+        budget: String,
+        ok: bool,
+        enforce: bool,
+    ) {
+        let verdict = match (ok, enforce) {
+            (true, _) => "pass",
+            (false, true) => "**FAIL**",
+            (false, false) => "over (report only)",
+        };
+        if !ok && enforce {
+            self.failures
+                .push(format!("{id} {what}: {value} > {budget}"));
+        }
+        println!("{id:4} {what:<44} {value:>22}  budget {budget:<12} {verdict}");
+        self.rows.push(format!(
+            "| {id} | {what} | {value} | {budget} | {verdict} |"
+        ));
+    }
+
+    /// A time budget: median of `runs`, CI gets `scale` x the target.
+    fn time(
+        &mut self,
+        id: &str,
+        what: &str,
+        runs: &mut [f64],
+        target_ms: f64,
+        scale: f64,
+        load: f64,
+    ) {
+        let min = runs.iter().copied().fold(f64::INFINITY, f64::min);
+        let med = median(runs);
+        let budget = target_ms * scale;
+        let value = format!(
+            "{med:.1} ms (min {min:.1}, n={}, load {load:.0}%)",
+            runs.len()
+        );
+        self.row(
+            id,
+            what,
+            value,
+            format!("{budget:.0} ms"),
+            med <= budget,
+            true,
+        );
+    }
+
+    fn count(&mut self, id: &str, what: &str, value: f64, budget: f64, unit: &str, enforce: bool) {
+        self.row(
+            id,
+            what,
+            format!("{value:.2} {unit}"),
+            format!("{budget} {unit}"),
+            value <= budget,
+            enforce,
+        );
+    }
+}
+
+struct PerfCfg {
+    ci: bool,
+    exe: PathBuf,
+    fixtures: PathBuf,
+    work: PathBuf,
+}
+
+fn cmd_perf(args: &[String]) -> Res<()> {
+    let mut ci = false;
+    let mut exe = None;
+    let mut fixtures = default_fixtures_dir();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ci" => ci = true,
+            "--exe" => exe = it.next().map(PathBuf::from),
+            "--fixtures" => fixtures = it.next().map(PathBuf::from).ok_or("--fixtures <dir>")?,
+            other => return Err(format!("unknown perf argument `{other}`").into()),
+        }
+    }
+    let root = workspace_root();
+    let exe = match exe {
+        Some(e) => e,
+        None => {
+            let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "--release", "--locked", "-p", "quad-explorer"])
+                .current_dir(&root)
+                .status()?;
+            if !status.success() {
+                return Err("release build failed".into());
+            }
+            root.join("target")
+                .join("release")
+                .join("quad-explorer.exe")
+        }
+    };
+    ensure_fixtures(&fixtures)?;
+    let work = root.join("target").join("qx-perf");
+    std::fs::create_dir_all(&work)?;
+    let cfg = PerfCfg {
+        ci,
+        exe,
+        fixtures,
+        work,
+    };
+
+    let mut r = Report::default();
+    println!(
+        "quad-explorer perf ({}): {}",
+        if ci {
+            "CI: times x3, counts exact"
+        } else {
+            "local: exact budgets"
+        },
+        cfg.exe.display()
+    );
+    perf_startup_and_navigation(&cfg, &mut r)?;
+    perf_tab_switch(&cfg, &mut r)?;
+    perf_idle(&cfg, &mut r)?;
+    perf_scroll(&cfg, &mut r)?;
+    perf_in_process(&cfg, &mut r)?;
+
+    let mut md = String::from("# quad-explorer perf report\n\n");
+    md += &format!(
+        "Mode: {}. Exe: `quad-explorer.exe` (release).\n\n| # | metric | measured | budget | result |\n|---|---|---|---|---|\n",
+        if ci {
+            "CI (times x3, counts exact)"
+        } else {
+            "local (exact budgets)"
+        }
+    );
+    for row in &r.rows {
+        md += row;
+        md.push('\n');
+    }
+    for n in &r.notes {
+        md += &format!("\n{n}\n");
+    }
+    let report = cfg.work.join("perf-report.md");
+    std::fs::write(&report, md)?;
+    println!("\nReport: {}", report.display());
+    if r.failures.is_empty() {
+        println!("All enforced budgets met.");
+        Ok(())
+    } else {
+        Err(format!("budgets missed:\n  {}", r.failures.join("\n  ")).into())
+    }
+}
+
+/// B1 start, B2 10k navigation, B3 100k first rows / complete: one warm-up then `RUNS` launches.
+fn perf_startup_and_navigation(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let scale = if cfg.ci { 3.0 } else { 1.0 };
+    let out = cfg.work.join("marks.txt");
+    let f1k = cfg.fixtures.join("f1k");
+    let f10k = cfg.fixtures.join("f10k");
+    let f100k = cfg.fixtures.join("f100k");
+
+    let (mut b1, mut b2, mut b3a, mut b3b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut load: f64 = 0.0;
+    let mut private_100k = 0.0;
+    for i in 0..=RUNS {
+        load = load.max(wait_until_quiet(cfg.ci)?);
+        let mut run = Run::start(&cfg.exe, &[&f1k], &[], &out)?;
+        let m = run.wait_for("complete_painted", Duration::from_secs(20))?;
+        let first = (mark(&m, "first_frame")? - run.launched_us as f64) / 1000.0;
+        drop(run);
+
+        // B2 and B3 are navigations in a running app (from the 1k folder), not part of startup.
+        let mut run = Run::start(
+            &cfg.exe,
+            &[&f1k],
+            &[("QX_PERF_NAV", path_str(&f10k)?)],
+            &out,
+        )?;
+        let m = run.wait_for("nav2_complete_painted", Duration::from_secs(20))?;
+        let nav10 = (mark(&m, "nav2_complete_painted")? - mark(&m, "nav2_start")?) / 1000.0;
+        drop(run);
+
+        let mut run = Run::start(
+            &cfg.exe,
+            &[&f1k],
+            &[("QX_PERF_NAV", path_str(&f100k)?)],
+            &out,
+        )?;
+        // The second `private_bytes` is written when the 100k folder is complete.
+        let m = run.wait_for_count("private_bytes", 2, Duration::from_secs(60))?;
+        let start = mark(&m, "nav2_start")?;
+        let rows = (mark(&m, "nav2_rows_painted")? - start) / 1000.0;
+        let done = (mark(&m, "nav2_complete_painted")? - start) / 1000.0;
+        private_100k = m
+            .get("private_bytes")
+            .and_then(|v| v.get(1))
+            .copied()
+            .unwrap_or(0.0)
+            / 1_048_576.0;
+        drop(run);
+
+        if i > 0 {
+            b1.push(first);
+            b2.push(nav10);
+            b3a.push(rows);
+            b3b.push(done);
+        }
+    }
+    r.time(
+        "B1",
+        "start → first composed frame (1k)",
+        &mut b1,
+        120.0,
+        scale,
+        load,
+    );
+    r.time(
+        "B2",
+        "navigate 10k → complete, sorted, painted",
+        &mut b2,
+        30.0,
+        scale,
+        load,
+    );
+    r.time(
+        "B3",
+        "navigate 100k → first rows painted",
+        &mut b3a,
+        50.0,
+        scale,
+        load,
+    );
+    r.time(
+        "B3",
+        "navigate 100k → complete, sorted, painted",
+        &mut b3b,
+        200.0,
+        scale,
+        load,
+    );
+    r.row(
+        "B3",
+        "private bytes with 100k listed",
+        format!("{private_100k:.1} MB"),
+        "-".into(),
+        true,
+        false,
+    );
+    Ok(())
+}
+
+/// B5: tab switch with both listings in memory (the app's scripted `tab_switch_ms` marks).
+fn perf_tab_switch(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let load = wait_until_quiet(cfg.ci)?;
+    let out = cfg.work.join("marks.txt");
+    let f10k = cfg.fixtures.join("f10k");
+    let mut run = Run::start(
+        &cfg.exe,
+        &[&f10k],
+        &[("QX_PERF_SCRIPT", "tab_switch")],
+        &out,
+    )?;
+    let m = run.wait_for("tab_switch_done", Duration::from_secs(60))?;
+    let mut v = m.get("tab_switch_ms").cloned().unwrap_or_default();
+    if v.len() < RUNS {
+        return Err(format!("only {} tab switches measured", v.len()).into());
+    }
+    let scale = if cfg.ci { 3.0 } else { 1.0 };
+    r.time(
+        "B5",
+        "tab switch (10k, listing in memory)",
+        &mut v,
+        16.0,
+        scale,
+        load,
+    );
+    Ok(())
+}
+
+/// B6 idle counters and B7 idle CPU with 4 panes x 10k, 3 s settle + 10 s idle.
+///
+/// B7 uses per-thread `QueryThreadCycleTime` rather than only `GetProcessTimes`: the latter
+/// advances in 15.625 ms timer ticks and charges whichever thread ran at the tick, including
+/// OS threads (thread-pool workers of the loader, RPC/COM, DWM) that the app does not run. App
+/// threads are the UI (main) thread and every thread named `qx-*`; they must use 0 cycles.
+fn perf_idle(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    use qx_win::metrics::{ThreadSample, process_cpu_ms, process_snapshot, process_thread_samples};
+    let out = cfg.work.join("marks.txt");
+    let f10k = cfg.fixtures.join("f10k");
+    let mut run = Run::start(&cfg.exe, &[&f10k, &f10k, &f10k, &f10k], &[], &out)?;
+    run.wait_for("complete_painted", Duration::from_secs(30))?;
+    std::thread::sleep(Duration::from_secs(3));
+    let pid = run.child.id();
+
+    let cpu0 = process_cpu_ms(&run.child)?;
+    let t0 = process_thread_samples(pid)?;
+    std::thread::sleep(Duration::from_secs(10));
+    let t1 = process_thread_samples(pid)?;
+    let cpu1 = process_cpu_ms(&run.child)?;
+    let snap = process_snapshot(&run.child, pid)?;
+
+    let main_tid = t1.iter().min_by_key(|t| t.created).map(|t| t.tid);
+    let is_app = |t: &ThreadSample| Some(t.tid) == main_tid || t.name.starts_with("qx-");
+    let (mut app_cycles, mut os_cycles) = (0u64, 0u64);
+    let mut busy = Vec::new();
+    for t in &t1 {
+        let before = t0.iter().find(|b| b.tid == t.tid).map_or(0, |b| b.cycles);
+        let d = t.cycles.saturating_sub(before);
+        if is_app(t) {
+            app_cycles += d;
+            if d > 0 {
+                busy.push(format!("{} ({}): {d} cycles", t.name, t.tid));
+            }
+        } else {
+            os_cycles += d;
+        }
+    }
+    for t in t0.iter().filter(|t| is_app(t)) {
+        if !t1.iter().any(|n| n.tid == t.tid) {
+            busy.push(format!(
+                "{} ({}) exited during the idle window",
+                t.name, t.tid
+            ));
+            app_cycles += 1;
+        }
+    }
+    let app_threads = t1.iter().filter(|t| is_app(t)).count();
+
+    r.count(
+        "B6",
+        "idle private bytes (4 x 10k)",
+        snap.private_bytes as f64 / 1_048_576.0,
+        25.0,
+        "MB",
+        true,
+    );
+    r.count(
+        "B6",
+        "idle working set (4 x 10k)",
+        snap.working_set_bytes as f64 / 1_048_576.0,
+        35.0,
+        "MB",
+        true,
+    );
+    r.count("B6", "threads", f64::from(snap.threads), 6.0, "", true);
+    r.count("B6", "handles", f64::from(snap.handles), 250.0, "", true);
+    r.count(
+        "B6",
+        "GDI objects",
+        f64::from(snap.gdi_objects),
+        100.0,
+        "",
+        true,
+    );
+    r.count(
+        "B6",
+        "USER objects",
+        f64::from(snap.user_objects),
+        60.0,
+        "",
+        true,
+    );
+    r.count(
+        "B7",
+        "idle CPU cycles, app threads (10 s)",
+        app_cycles as f64,
+        0.0,
+        "cycles",
+        true,
+    );
+    r.notes.push(format!(
+        "B7 detail: {app_threads} app threads (UI + `qx-*`), {} OS threads. OS threads used {os_cycles} \
+         cycles; `GetProcessTimes` delta {:.3} ms (tick-granular, includes OS threads). Busy app \
+         threads: {}.",
+        t1.len() - app_threads,
+        cpu1 - cpu0,
+        if busy.is_empty() { "none".to_string() } else { busy.join(", ") }
+    ));
+    println!(
+        "     OS threads: {os_cycles} cycles; process times {:.3} ms",
+        cpu1 - cpu0
+    );
+    Ok(())
+}
+
+/// B8: scroll 4 panes x 10k by 7 px per composed frame. Report-only in CI (no GPU, virtual display).
+fn perf_scroll(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let load = wait_until_quiet(cfg.ci)?;
+    let out = cfg.work.join("marks.txt");
+    let f10k = cfg.fixtures.join("f10k");
+    let mut run = Run::start(
+        &cfg.exe,
+        &[&f10k, &f10k, &f10k, &f10k],
+        &[("QX_PERF_SCROLL", "1")],
+        &out,
+    )?;
+    run.wait_for("scroll_start", Duration::from_secs(30))?;
+    let (cpu0, t0) = (qx_win::metrics::process_cpu_ms(&run.child)?, Instant::now());
+    let m = run.wait_for("scroll_done", Duration::from_secs(60))?;
+    let cpu = qx_win::metrics::process_cpu_ms(&run.child)? - cpu0;
+    let core_pct = 100.0 * cpu / (t0.elapsed().as_secs_f64() * 1000.0);
+    let fps = mark(&m, "fps")?;
+    let refresh = mark(&m, "refresh_hz")?;
+    let enforce = !cfg.ci;
+    r.row(
+        "B8",
+        "scroll 4 panes: frame rate vs refresh",
+        format!("{fps:.1} fps of {refresh:.1} Hz (load {load:.0}%)"),
+        "≥ 99 %".into(),
+        fps >= 0.99 * refresh,
+        enforce,
+    );
+    r.count(
+        "B8",
+        "janky frames (of 750)",
+        mark(&m, "janky")?,
+        7.0,
+        "",
+        enforce,
+    );
+    r.count(
+        "B8",
+        "CPU while scrolling",
+        core_pct,
+        25.0,
+        "% core",
+        enforce,
+    );
+    Ok(())
+}
+
+/// B4 (release `qx-core` perf test) and B9 (bytes per entry of a 100k fixture listing + view).
+fn perf_in_process(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
+    let l = qx_core::listing::fixture_listing(100_000);
+    // The view holds two u32 per entry (`indices` + `name_order`).
+    let per_entry = (l.non_name_bytes() + l.len() * 2 * size_of::<u32>()) / l.len();
+    r.count(
+        "B9",
+        "bytes per entry incl. sort key + view",
+        per_entry as f64,
+        150.0,
+        "B",
+        true,
+    );
+
+    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args([
+            "test",
+            "--release",
+            "--locked",
+            "-p",
+            "qx-core",
+            "--lib",
+            "--",
+            "--ignored",
+            "perf_resort",
+            "--nocapture",
+        ])
+        .env("QX_PERF_TIME_SCALE", if cfg.ci { "3" } else { "1" })
+        .current_dir(workspace_root())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout
+        .lines()
+        .filter(|l| l.starts_with("B4") || l.starts_with("full name sort"))
+    {
+        println!("     {line}");
+        r.notes.push(format!("{line}  "));
+    }
+    r.row(
+        "B4",
+        "re-sort 100k (name ≤15 ms, size/date/type ≤5 ms)",
+        if output.status.success() {
+            "within"
+        } else {
+            "exceeded"
+        }
+        .into(),
+        if cfg.ci { "x3" } else { "x1" }.into(),
+        output.status.success(),
+        true,
+    );
+    Ok(())
+}
+
+fn cmd_measure(args: &[String]) -> Res<()> {
     if args.is_empty() {
         return Err("usage: cargo xtask measure <exe> [args...]".into());
     }

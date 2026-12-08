@@ -28,7 +28,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
     name: Test
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
 
   release-build:
     name: Release build (locked)
@@ -64,12 +64,27 @@ jobs:
           }
           Write-Host "Confirmed: release build with test-hooks is rejected by compile_error."
           exit 0
+      - name: Reject qx-win test-helpers alone in release builds
+        shell: pwsh
+        run: |
+          $output = & cargo build --release --locked --features qx-win/test-helpers 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0) {
+            Write-Error "Expected release build with qx-win/test-helpers to be rejected!"
+            exit 1
+          }
+          if ($output -notmatch "forbidden in release builds") {
+            Write-Output $output
+            Write-Error "Release build with qx-win/test-helpers failed for an unexpected reason!"
+            exit 1
+          }
+          Write-Host "Confirmed: release build with qx-win/test-helpers alone is rejected."
+          exit 0
       - name: Reject test-hooks in release builds with debug-assertions enabled
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
         run: |
-          foreach ($feat in @("quad-explorer/test-hooks", "qx-core/test-hooks")) {
+          foreach ($feat in @("quad-explorer/test-hooks", "qx-core/test-hooks", "qx-win/test-helpers")) {
             $output = & cargo build --release --locked --features $feat 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0) {
               Write-Error "Expected release build with debug-assertions=true and $feat to be rejected!"
@@ -83,3 +98,22 @@ jobs:
             Write-Host "Confirmed: release build with debug-assertions=true and $feat is rejected."
           }
           exit 0
+
+  perf:
+    name: Perf budgets (§5)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fixtures (1k, 10k, 100k)
+        run: cargo xtask fixtures
+      - name: Budgets (counts exact, times x3, B8 report-only)
+        run: cargo xtask perf --ci
+      - name: Upload perf report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: target/qx-perf/perf-report.md
+          if-no-files-found: warn

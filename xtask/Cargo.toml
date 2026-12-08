@@ -9,4 +9,5 @@ publish = false
 workspace = true
 
 [dependencies]
+qx-core = { path = "../crates/qx-core" }
 qx-win = { path = "../crates/qx-win" }
