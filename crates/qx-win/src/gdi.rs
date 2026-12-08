@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::PCWSTR;
 
-use crate::WinError;
+use crate::{WideCStr, WinError};
 
 /// Marker trait linking each GDI object kind to its Win32 handle type and debug counter.
 pub trait GdiKind: Sized {
@@ -141,14 +141,9 @@ pub type Bitmap = GdiObj<BitmapKind>;
 pub type Region = GdiObj<RegionKind>;
 
 impl Font {
-    /// Creates a ClearType UI font with the given negative pixel height, weight, and UTF-16 face name.
-    pub fn create_ui(
-        height_px: i32,
-        weight: i32,
-        face_utf16_nul: &[u16],
-    ) -> Result<Self, WinError> {
-        debug_assert!(face_utf16_nul.ends_with(&[0]));
-        // SAFETY: `face_utf16_nul` is NUL-terminated.
+    /// Creates a ClearType UI font with the given pixel height, weight, and validated UTF-16 face name.
+    pub fn create_ui(height_px: i32, weight: i32, face: &WideCStr) -> Result<Self, WinError> {
+        // SAFETY: `face` is validated NUL-terminated UTF-16.
         let h = unsafe {
             CreateFontW(
                 -height_px.abs(),
@@ -164,7 +159,7 @@ impl Font {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 0,
-                PCWSTR(face_utf16_nul.as_ptr()),
+                face.as_pcwstr(),
             )
         };
         // SAFETY: `CreateFontW` returned a freshly owned HFONT (checked inside `from_raw`).

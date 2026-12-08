@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::WinError;
+use crate::{WideCStr, WinError};
 
 /// Shared system cursor (never owned, never destroyed).
 #[derive(Debug, Clone, Copy)]
@@ -133,10 +133,9 @@ impl Menu {
         })
     }
 
-    pub fn append_string(&mut self, id: usize, label_utf16_nul: &[u16]) -> Result<(), WinError> {
-        debug_assert!(label_utf16_nul.ends_with(&[0]));
-        // SAFETY: `self.raw` is valid and `label_utf16_nul` is NUL-terminated.
-        unsafe { AppendMenuW(self.raw, MF_STRING, id, PCWSTR(label_utf16_nul.as_ptr())) }
+    pub fn append_string(&mut self, id: usize, label: &WideCStr) -> Result<(), WinError> {
+        // SAFETY: `self.raw` is valid and `label` is validated NUL-terminated UTF-16.
+        unsafe { AppendMenuW(self.raw, MF_STRING, id, label.as_pcwstr()) }
             .map_err(|e| WinError::from_windows(&e))
     }
 
@@ -146,19 +145,14 @@ impl Menu {
             .map_err(|e| WinError::from_windows(&e))
     }
 
-    pub fn append_popup(
-        &mut self,
-        mut submenu: Menu,
-        label_utf16_nul: &[u16],
-    ) -> Result<(), WinError> {
-        debug_assert!(label_utf16_nul.ends_with(&[0]));
-        // SAFETY: Both `self.raw` and `submenu.raw` are valid menus.
+    pub fn append_popup(&mut self, mut submenu: Menu, label: &WideCStr) -> Result<(), WinError> {
+        // SAFETY: Both `self.raw` and `submenu.raw` are valid menus; `label` is validated NUL-terminated.
         unsafe {
             AppendMenuW(
                 self.raw,
                 MF_POPUP,
                 submenu.raw.0 as usize,
-                PCWSTR(label_utf16_nul.as_ptr()),
+                label.as_pcwstr(),
             )
         }
         .map_err(|e| WinError::from_windows(&e))?;
@@ -188,6 +182,10 @@ impl Menu {
     fn mark_owned_by_window(&mut self) {
         self.owned_by_parent = true;
     }
+
+    fn mark_detached_from_window(&mut self) {
+        self.owned_by_parent = false;
+    }
 }
 
 impl Drop for Menu {
@@ -207,8 +205,8 @@ impl Drop for Menu {
 /// Parameters for creating a Win32 window wrapped in `OwnedWindow`.
 pub struct WindowSpec<'a> {
     pub ex_style: WINDOW_EX_STYLE,
-    pub class_name_nul: &'a [u16],
-    pub title_nul: &'a [u16],
+    pub class_name: &'a WideCStr,
+    pub title: &'a WideCStr,
     pub style: WINDOW_STYLE,
     pub x: i32,
     pub y: i32,
@@ -228,17 +226,15 @@ pub struct OwnedWindow {
 impl OwnedWindow {
     /// Creates a Win32 window and tracks it with debug live counters.
     pub fn create(spec: &WindowSpec<'_>) -> Result<Self, WinError> {
-        debug_assert!(spec.class_name_nul.ends_with(&[0]));
-        debug_assert!(spec.title_nul.ends_with(&[0]));
         // SAFETY: `GetModuleHandleW(None)` returns the current executable's HINSTANCE.
         let inst = unsafe { GetModuleHandleW(None) }.map_err(|e| WinError::from_windows(&e))?;
         let menu_or_id = spec.child_id.map(|id| HMENU(id as *mut core::ffi::c_void));
-        // SAFETY: Class and title buffers are NUL-terminated.
+        // SAFETY: `spec.class_name` and `spec.title` are validated NUL-terminated UTF-16.
         let hwnd = unsafe {
             CreateWindowExW(
                 spec.ex_style,
-                PCWSTR(spec.class_name_nul.as_ptr()),
-                PCWSTR(spec.title_nul.as_ptr()),
+                spec.class_name.as_pcwstr(),
+                spec.title.as_pcwstr(),
                 spec.style,
                 spec.x,
                 spec.y,
@@ -265,13 +261,19 @@ impl OwnedWindow {
         self.hwnd
     }
 
-    /// Attaches a menu bar to this top-level window. The window now manages its Win32 lifetime.
+    /// Attaches a menu bar to this top-level window.
+    ///
+    /// Win32 `SetMenu` detaches any previous menu without destroying it; after `SetMenu` succeeds,
+    /// we reclaim ownership of the detached previous menu and immediately destroy it via `Drop`.
     pub fn set_menu(&mut self, mut menu: Menu) -> Result<(), WinError> {
         // SAFETY: `self.hwnd` and `menu.as_raw()` are valid.
         unsafe { SetMenu(self.hwnd, Some(menu.as_raw())) }
             .map_err(|e| WinError::from_windows(&e))?;
         menu.mark_owned_by_window();
-        self.attached_menu = Some(menu);
+        if let Some(mut old) = self.attached_menu.replace(menu) {
+            old.mark_detached_from_window();
+            drop(old);
+        }
         Ok(())
     }
 
@@ -360,12 +362,11 @@ pub fn set_process_dpi_aware_v2() {
 
 /// Registers a Win32 window class. Succeeds cleanly if the class is already registered.
 pub fn register_window_class(
-    class_name_nul: &[u16],
+    class_name: &WideCStr,
     wndproc: WNDPROC,
     style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES,
     cursor: SharedCursor,
 ) -> Result<(), WinError> {
-    debug_assert!(class_name_nul.ends_with(&[0]));
     // SAFETY: `GetModuleHandleW(None)` returns current HINSTANCE.
     let inst = unsafe { GetModuleHandleW(None) }.map_err(|e| WinError::from_windows(&e))?;
     let wc = WNDCLASSW {
@@ -373,10 +374,10 @@ pub fn register_window_class(
         lpfnWndProc: wndproc,
         hInstance: inst.into(),
         hCursor: cursor.as_raw(),
-        lpszClassName: PCWSTR(class_name_nul.as_ptr()),
+        lpszClassName: class_name.as_pcwstr(),
         ..Default::default()
     };
-    // SAFETY: `class_name_nul` is NUL-terminated.
+    // SAFETY: `class_name` is validated NUL-terminated UTF-16.
     let atom = unsafe { RegisterClassW(&wc) };
     if atom == 0 {
         let err = WinError::last();

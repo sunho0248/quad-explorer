@@ -6,6 +6,8 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
+use qx_win::WideCString;
+
 use crate::Error;
 
 const BACKSLASH: u16 = b'\\' as u16;
@@ -53,13 +55,14 @@ impl WidePath {
             });
         }
 
-        let mut nul_term = Vec::with_capacity(slice.len() + 1);
+        let mut normalized = Vec::with_capacity(slice.len());
         for &c in slice {
-            nul_term.push(if c == SLASH { BACKSLASH } else { c });
+            normalized.push(if c == SLASH { BACKSLASH } else { c });
         }
-        nul_term.push(0);
+        let input_cstr = WideCString::from_utf16(&normalized)
+            .map_err(|e| Error::io("normalize_path", String::from_utf16_lossy(slice), e.code()))?;
 
-        let full = qx_win::fs::get_full_path_name(&nul_term)
+        let full = qx_win::fs::get_full_path_name(&input_cstr)
             .map_err(|e| Error::io("normalize_path", String::from_utf16_lossy(slice), e.code()))?;
 
         let extended = to_extended(&full);
@@ -92,12 +95,10 @@ impl WidePath {
         }
     }
 
-    /// Returns the extended Win32 path with a trailing NUL for Win32 file API calls.
-    pub fn extended_nul(&self) -> Vec<u16> {
-        let mut out = Vec::with_capacity(self.extended.len() + 1);
-        out.extend_from_slice(&self.extended);
-        out.push(0);
-        out
+    /// Returns the extended Win32 path as a validated NUL-terminated `WideCString`.
+    pub fn extended_cstr(&self) -> Result<WideCString, Error> {
+        WideCString::from_utf16(&self.extended)
+            .map_err(|e| Error::io("encode_path", self.to_lossy_utf8(), e.code()))
     }
 
     /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`).

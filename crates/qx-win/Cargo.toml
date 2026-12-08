@@ -27,3 +27,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_Pipes"] }

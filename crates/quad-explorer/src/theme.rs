@@ -7,7 +7,7 @@
 
 use qx_win::gdi::rgb;
 use qx_win::user::scale_for_dpi;
-use qx_win::{Brush, Font, Pen, WinError};
+use qx_win::{Brush, Font, Pen, WideCString, WinError};
 
 /// Owns all GDI drawing resources for a given DPI. Dropping replaces/frees every handle cleanly.
 pub struct Theme {
@@ -41,7 +41,7 @@ pub struct Theme {
 
 impl Theme {
     pub fn for_dpi(dpi: u32) -> Result<Self, WinError> {
-        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let face = WideCString::new("Segoe UI")?;
         let font_px = scale_for_dpi(13, dpi);
         let header_font_px = scale_for_dpi(13, dpi);
 

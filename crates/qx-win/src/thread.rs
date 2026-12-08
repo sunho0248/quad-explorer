@@ -52,6 +52,15 @@ impl<T: Send + 'static> OwnedThread<T> {
             None => unreachable!("OwnedThread handle was already joined"),
         }
     }
+
+    /// Detaches a worker thread that is genuinely stuck in an uninterruptible kernel call
+    /// (e.g. a dead SMB server during shutdown per docs/architecture.md §2.2 & §4.4).
+    ///
+    /// The `ThreadExitGuard` inside the thread still decrements the live thread counter if/when
+    /// the kernel call eventually returns.
+    pub fn detach_stuck(mut self) {
+        let _ = self.handle.take();
+    }
 }
 
 impl<T> Drop for OwnedThread<T> {

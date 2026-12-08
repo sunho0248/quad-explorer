@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::FindClose;
 use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenThread, THREAD_SET_CONTEXT, THREAD_SYNCHRONIZE,
+    GetCurrentThreadId, OpenThread, THREAD_SYNCHRONIZE, THREAD_TERMINATE,
 };
 
 use crate::WinError;
@@ -33,11 +33,12 @@ impl WinHandle {
         Ok(Self { inner })
     }
 
-    /// Opens a real, shareable handle to the current thread suitable for `CancelSynchronousIo`.
+    /// Opens a real, shareable handle to the current thread with `THREAD_TERMINATE`
+    /// (required by Win32 `CancelSynchronousIo`) and `THREAD_SYNCHRONIZE`.
     pub fn open_current_thread() -> Result<Self, WinError> {
         // SAFETY: `GetCurrentThreadId` and `OpenThread` are safe with valid access flags.
         let tid = unsafe { GetCurrentThreadId() };
-        let h = unsafe { OpenThread(THREAD_SET_CONTEXT | THREAD_SYNCHRONIZE, false, tid) }
+        let h = unsafe { OpenThread(THREAD_TERMINATE | THREAD_SYNCHRONIZE, false, tid) }
             .map_err(|e| WinError::from_windows(&e))?;
         // SAFETY: `OpenThread` returned a freshly owned handle.
         unsafe { Self::from_raw(h) }

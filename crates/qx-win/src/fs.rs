@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::{WideCStr, WinError, WinHandle};
 use windows::Win32::Foundation::{
     ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, FILETIME, SYSTEMTIME,
 };
@@ -12,9 +13,6 @@ use windows::Win32::Storage::FileSystem::{
     GetFullPathNameW, OPEN_EXISTING,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
-use windows::core::PCWSTR;
-
-use crate::{WinError, WinHandle};
 
 /// 64 KiB batch buffer length in `u64` units (guarantees 8-byte alignment for `FILE_FULL_DIR_INFO`).
 pub const DIR_BUFFER_U64_LEN: usize = (64 * 1024) / size_of::<u64>();
@@ -37,18 +35,16 @@ pub struct LocalDateTime {
 }
 
 /// Normalizes a Win32 path via `GetFullPathNameW` (returns UTF-16 without trailing NUL).
-pub fn get_full_path_name(input_utf16_nul: &[u16]) -> Result<Vec<u16>, WinError> {
-    debug_assert!(input_utf16_nul.ends_with(&[0]));
+pub fn get_full_path_name(input: &WideCStr) -> Result<Vec<u16>, WinError> {
     // First pass: query required length (in UTF-16 code units, including NUL).
-    // SAFETY: `input_utf16_nul` is NUL-terminated.
-    let needed = unsafe { GetFullPathNameW(PCWSTR(input_utf16_nul.as_ptr()), None, None) };
+    // SAFETY: `input` is validated NUL-terminated UTF-16.
+    let needed = unsafe { GetFullPathNameW(input.as_pcwstr(), None, None) };
     if needed == 0 {
         return Err(WinError::last());
     }
     let mut buf = vec![0u16; needed as usize + 1];
     // SAFETY: `buf` has space for `needed` code units including NUL.
-    let written =
-        unsafe { GetFullPathNameW(PCWSTR(input_utf16_nul.as_ptr()), Some(&mut buf), None) };
+    let written = unsafe { GetFullPathNameW(input.as_pcwstr(), Some(&mut buf), None) };
     if written == 0 {
         return Err(WinError::last());
     }
@@ -58,12 +54,11 @@ pub fn get_full_path_name(input_utf16_nul: &[u16]) -> Result<Vec<u16>, WinError>
 }
 
 /// Opens a directory handle for enumeration with `GetFileInformationByHandleEx`.
-pub fn open_directory_for_listing(extended_path_nul: &[u16]) -> Result<WinHandle, WinError> {
-    debug_assert!(extended_path_nul.ends_with(&[0]));
-    // SAFETY: `extended_path_nul` is NUL-terminated; handle is immediately wrapped in `WinHandle`.
+pub fn open_directory_for_listing(extended_path: &WideCStr) -> Result<WinHandle, WinError> {
+    // SAFETY: `extended_path` is validated NUL-terminated UTF-16; handle is wrapped in `WinHandle`.
     let raw = unsafe {
         CreateFileW(
-            PCWSTR(extended_path_nul.as_ptr()),
+            extended_path.as_pcwstr(),
             FILE_LIST_DIRECTORY.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,

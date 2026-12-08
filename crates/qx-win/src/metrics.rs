@@ -11,8 +11,8 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetGuiResources, GetProcessHandleCount, GetProcessTimes,
-    GetSystemTimes,
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+    GetProcessTimes, GetSystemTimes,
 };
 
 use crate::{WinError, WinHandle};
@@ -107,6 +107,18 @@ pub fn count_process_threads(pid: u32) -> Result<u32, WinError> {
         }
     }
     Ok(count)
+}
+
+/// Returns `(gdi_objects, user_objects)` for the current process from `GetGuiResources`.
+pub fn current_process_gui_counts() -> (u32, u32) {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `GetGuiResources`.
+    unsafe {
+        let h = GetCurrentProcess();
+        (
+            GetGuiResources(h, GR_GDIOBJECTS),
+            GetGuiResources(h, GR_USEROBJECTS),
+        )
+    }
 }
 
 /// Whole-machine CPU busy percentage over `sample_ms` milliseconds across all cores.
