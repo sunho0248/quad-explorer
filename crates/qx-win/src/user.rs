@@ -755,6 +755,47 @@ pub fn update_window(hwnd: HWND) {
     let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) };
 }
 
+/// Refresh rate (Hz) of the monitor showing `hwnd`, from the display settings, so it never
+/// depends on how fast the app itself draws. VMs that report 0/1 ("hardware default") fall back
+/// to DWM's composition rate. `None` if neither is known.
+pub fn monitor_refresh_hz(hwnd: HWND) -> Option<f64> {
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `mi` / `dm` have their sizes set; `szDevice` is NUL-terminated by the OS.
+    let hz = unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        (GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()).as_bool()
+            && EnumDisplaySettingsW(
+                windows::core::PCWSTR(mi.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool())
+        .then_some(dm.dmDisplayFrequency)
+    };
+    if let Some(hz) = hz.filter(|&hz| hz > 1) {
+        return Some(f64::from(hz));
+    }
+    let mut t = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `t.cbSize` is set; a null window asks for the composition timing.
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut t) }.ok()?;
+    let r = t.rateRefresh;
+    (r.uiNumerator != 0 && r.uiDenominator != 0)
+        .then(|| f64::from(r.uiNumerator) / f64::from(r.uiDenominator))
+}
+
 pub fn dwm_flush() {
     // SAFETY: Standard compositor sync call.
     let _ = unsafe { DwmFlush() };

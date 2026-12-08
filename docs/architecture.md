@@ -129,7 +129,11 @@ What the choice costs us, and the plan for it:
   (Invoke sorts; ItemStatus says "Sorted ascending/descending") and one ListItem per row
   (SelectionItem, Invoke = open, ScrollItem) with one Text cell per column (GridItem,
   TableItem). A row's Name carries the column values ("a.txt, Size: 1 KB, Modified: …, Type: …")
-  because Narrator reads the focused item's Name, not its cells. The providers are non-agile
+  because Narrator reads the focused item's Name, not its cells. A row provider remembers the
+  item it was created for (pane load generation + file name); Invoke, Select and ScrollIntoView
+  fail with `UIA_E_ELEMENTNOTAVAILABLE` once another item sits in its row (after a sort, a
+  streamed batch or a watcher update), and the posted open request carries the same identity,
+  which the UI thread checks again before it activates anything. The providers are non-agile
   COM objects on the UI thread (which is STA): UIA marshals every call there, so they read the
   pane state without locks. The provider exists only after a client asks for it, and events
   (selection, focus, structure changed) are raised only when a client listens, so there is no
@@ -256,8 +260,9 @@ At 10,000 entries the two Win32 calls are within noise of each other (an earlier
   with one packed `u128` key per entry (folder flag, column value, name position), so they are
   name-ordered within equal values without comparing names again. Folders stay first in both
   directions; descending inverts only the column value. The Type column shows the shell's type
-  name ("Microsoft Excel Worksheet") but sorts by extension: the type name comes from the shell
-  thread later, and sorting must not wait for it or change when it arrives.
+  name ("Microsoft Excel Worksheet") but sorts by the whole extension (ASCII case folded; the
+  packed key holds 4 units and ties are broken on the rest, so `json` < `jsonl`): the type name
+  comes from the shell thread later, and sorting must not wait for it or change when it arrives.
 - Input: click a column header (again to reverse), Ctrl+F3 name, Ctrl+F4 type, Ctrl+F5
   modified, Ctrl+F6 size (the Sort menu has the same), or Invoke on a UIA header item.
   The selected item stays selected across a re-sort.
@@ -332,10 +337,14 @@ detaches it like a stuck I/O worker.
 1. **File icons.** `SHGetFileInfoW(path, attrs, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)`
    gives an index into the system image list from the extension alone, without opening the
    file. Cache: extension → index, LRU capped at 512. Drawing uses the system image list
-   (owned by the shell, never destroyed by us). Per-file icons (`.exe`, `.lnk`, `.ico`, `.cur`,
-   `.ani`, `.url`) are loaded only for visible rows on local drives, into an `HICON` LRU capped
-   at 256; eviction drops an `Icon` wrapper that calls `DestroyIcon`. Network paths always use
-   the type icon. The same `SHGetFileInfoW` call returns the type name for the Type column.
+   (owned by the shell, never destroyed by us). Per-file icons are loaded only for visible rows
+   on local drives, only for plain files (no folder, reparse point, offline or recall-on-access
+   placeholder) of types whose icon is read from the file itself (`.exe`, `.ico`), into an
+   `HICON` LRU capped at 256; eviction drops an `Icon` wrapper that calls `DestroyIcon`.
+   Shortcuts (`.lnk`, `.url`) and every other type use the type icon with
+   `SHGFI_USEFILEATTRIBUTES` (no file access): their icon handler would follow the icon location
+   the shortcut names, which can be a remote share. Network paths always use the type icon.
+   A per-file request the bounded queue drops is forgotten, so revisiting its row asks again. The same `SHGetFileInfoW` call returns the type name for the Type column.
    Paint never waits: a missing icon is queued (at most 256 pending per-file jobs), the row is
    drawn with the folder/generic icon, and the shell thread posts `WM_APP` when results are in.
    A test runs 20 cache fill/evict/thread-exit cycles and checks HICON, GDI and USER counts
@@ -651,12 +660,18 @@ the test PC, and 272 on the CI runner, so the limit was raised from 250 to 300. 
 limit cannot hide a leak, `xtask perf` also runs six cycles of "open a 1,000-entry folder with 700
 extensions and 300 `.ico` files, page through every row (filling and evicting both icon caches,
 starting and stopping the shell thread), go back, settle 4 s" and requires handles, GDI and USER
-objects after every cycle to equal the counts after the first (warm-up) cycle exactly. Measured:
+objects after every cycle to equal the counts after the first (warm-up) cycle exactly. The gate
+only counts a run that really churned: six positive samples per counter, all 1,000 rows listed in
+every cycle (an empty or failed listing stops the script), and evictions in both icon caches
+during the measured cycles. Measured:
 365 handles / 833 GDI / 275 USER after each cycle (with 256 cached per-file icons), zero growth.
 
-How `xtask perf` measures (PR 3). `cargo xtask fixtures` makes `target/qx-fixtures/{f1k,f10k,f100k}`
+How `xtask perf` measures (PR 3). `cargo xtask fixtures` makes `target/qx-fixtures/{f1k,f10k,f100k,ficons}`
 (names from `qx_core::listing::fixture_name`, 1 in 50 a folder, files under 600 bytes so they
-stay in the MFT). `cargo xtask perf [--ci]` builds the release app and launches it with
+stay in the MFT). It never deletes or rebuilds a folder it did not create: each one is built in a
+fresh, exclusively created temp folder, renamed into place and marked with a sibling
+`<name>.qx-fixture` file; an existing name without that marker (or with a changed entry count)
+stops `fixtures` and `perf` with an error and is left as it is. `cargo xtask perf [--ci]` builds the release app and launches it with
 `QX_PERF_OUT=<file>`; only then does the app append `key=value` marks (Unix µs) to that file, so
 the shipped binary pays nothing. The app is started with `SW_SHOWNOACTIVATE`: it paints, but never
 becomes the foreground window, so the IME / Language Bar stack described in the B6 note is not
@@ -674,8 +689,10 @@ injected and the counts are the app's own, as on a CI runner.
   threads included. That explains the single 15.625 ms sample seen in PR 2: one tick landing on a
   thread, not 15 ms of app work. With per-thread cycles, app threads were at 0 cycles.
 - B8: `QX_PERF_SCROLL=1` scrolls every pane 7 px per frame, painting synchronously and pacing with
-  `DwmFlush`, 30 warm-up + 750 measured frames; frame rate is compared with the refresh
-  rate of the window's monitor (the mean of the on-time frame intervals). In CI B8 is printed but not enforced (no GPU, virtual display).
+  `DwmFlush`, 30 warm-up + 750 measured frames; frame rate is compared with the refresh rate
+  of the window's monitor read from its display settings (DWM's composition rate when a VM
+  reports none), never derived from the app's own frames, and a frame longer than 1.5 display
+  intervals counts as janky, so a steady 30 fps on a 60 Hz display fails. In CI B8 is printed but not enforced (no GPU, virtual display).
 - B4 runs the ignored `qx-core` perf test in release (`QX_PERF_TIME_SCALE=3` in CI); B9 is
   computed from a 100k fixture listing including the view's two `u32` per entry.
 - The report goes to `target/qx-perf/perf-report.md` (a CI artifact); a missed enforced budget

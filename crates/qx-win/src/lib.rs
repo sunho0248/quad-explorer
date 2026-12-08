@@ -77,7 +77,7 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     /// Serializes tests that assert process-wide debug resource counters return to baseline.
-    static COUNTER_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn gdi_wrappers_return_counters_to_baseline() {

@@ -168,7 +168,8 @@ impl Probe {
     }
 
     /// The churn settle timer fired: record the counts, then start the next cycle or finish.
-    pub fn churn_settled(&mut self) -> Option<Action> {
+    /// `evictions` are the icon caches' cumulative (type, per-file) eviction counts.
+    pub fn churn_settled(&mut self, evictions: (u64, u64)) -> Option<Action> {
         if self.phase != Phase::ChurnSettle {
             return None;
         }
@@ -176,7 +177,9 @@ impl Probe {
         let (gdi, user) = qx_win::metrics::current_process_gui_counts();
         let handles = qx_win::metrics::current_process_handle_count().unwrap_or(0);
         self.write(&format!(
-            "churn_handles={handles}\nchurn_gdi={gdi}\nchurn_user={user}"
+            "churn_handles={handles}\nchurn_gdi={gdi}\nchurn_user={user}\n\
+             churn_type_evictions={}\nchurn_file_evictions={}",
+            evictions.0, evictions.1
         ));
         self.churn_cycles += 1;
         if self.churn_cycles >= CHURN_CYCLES {
@@ -226,6 +229,13 @@ impl Probe {
                 Some(Action::Navigate)
             }
             Phase::ChurnIn if self.nav_seen && !loading => {
+                self.write(&format!("churn_rows={rows}"));
+                if rows == 0 {
+                    // Empty or failed listing: nothing to page through, so stop; xtask rejects it.
+                    self.phase = Phase::Done;
+                    self.write("churn_done=1");
+                    return None;
+                }
                 self.phase = Phase::ChurnPaging;
                 Some(Action::PageDown)
             }
@@ -282,7 +292,8 @@ impl Probe {
     }
 
     /// Records one presented scroll frame; returns `true` while more frames are wanted.
-    pub fn scroll_frame_done(&mut self) -> bool {
+    /// `display_hz` is the monitor's refresh rate, read independently of these frames.
+    pub fn scroll_frame_done(&mut self, display_hz: impl FnOnce() -> Option<f64>) -> bool {
         if self.phase != Phase::Scrolling {
             return false;
         }
@@ -301,18 +312,18 @@ impl Probe {
         v.sort_by(f32::total_cmp);
         let pct = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
         let median = pct(0.5);
-        let janky = v.iter().filter(|&&x| x > median * 1.5).count();
+        let display_hz = display_hz().unwrap_or(0.0);
+        // A frame is janky when it took more than 1.5 display intervals (one missed vsync); a
+        // steady 30 fps on a 60 Hz display is all janky. Unknown rate: fall back to the median.
+        let period = if display_hz > 0.0 {
+            1000.0 / display_hz as f32
+        } else {
+            median
+        };
+        let janky = v.iter().filter(|&&x| x > period * 1.5).count();
         let fps = v.len() as f32 * 1000.0 / v.iter().sum::<f32>().max(0.001);
-        // Refresh rate of the monitor the window is on: the mean of the on-time intervals (one
-        // vsync each), steadier than the median alone.
-        let on_time: Vec<f32> = v
-            .iter()
-            .copied()
-            .filter(|x| (x - median).abs() < median * 0.25)
-            .collect();
-        let refresh_hz = on_time.len() as f32 * 1000.0 / on_time.iter().sum::<f32>().max(0.001);
         self.write(&format!(
-            "fps={fps:.1}\nrefresh_hz={refresh_hz:.2}\np50_ms={median:.2}\np99_ms={:.2}\njanky={janky}\nscroll_done=1",
+            "fps={fps:.1}\ndisplay_hz={display_hz:.2}\np50_ms={median:.2}\np99_ms={:.2}\njanky={janky}\nscroll_done=1",
             pct(0.99)
         ));
         self.phase = Phase::Done;

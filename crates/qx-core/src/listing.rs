@@ -385,6 +385,33 @@ impl View {
             keys.push((u128::from(!dir) << 127) | (u128::from(primary) << 32) | pos as u128);
         }
         keys.sort_unstable();
+        if self.spec.column == SortColumn::Type {
+            // The packed key holds 4 units; files tied on it are ordered by the whole extension.
+            let ext_of = |k: u128| {
+                let idx = self.name_order[(k as u32) as usize];
+                listing
+                    .get(idx as usize)
+                    .map_or(&[][..], |e| extension(listing.name_utf16(e)))
+            };
+            let mut start = 0;
+            while start < keys.len() {
+                let group = keys[start] >> 32;
+                let end = start
+                    + keys[start..]
+                        .iter()
+                        .take_while(|&&k| k >> 32 == group)
+                        .count();
+                let files = keys[start] >> 127 == 1;
+                if files && end - start > 1 && keys[start..end].iter().any(|&k| ext_of(k).len() > 4)
+                {
+                    keys[start..end].sort_unstable_by(|&a, &b| {
+                        let o = cmp_extension(ext_of(a), ext_of(b));
+                        (if desc { o.reverse() } else { o }).then((a as u32).cmp(&(b as u32)))
+                    });
+                }
+                start = end;
+            }
+        }
         self.indices
             .extend(keys.iter().map(|&k| self.name_order[(k as u32) as usize]));
     }
@@ -468,11 +495,22 @@ fn cmp_name(listing: &Listing, a: u32, b: u32) -> std::cmp::Ordering {
     }
 }
 
+/// Ordinal comparison of two extensions with ASCII letters lowercased (the Type sort order).
+fn cmp_extension(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    let fold = |c: u16| {
+        if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+            c + 32
+        } else {
+            c
+        }
+    };
+    a.iter().map(|&c| fold(c)).cmp(b.iter().map(|&c| fold(c)))
+}
+
 /// Packs the first 4 UTF-16 units of the extension (ASCII lowercased) into a big-endian `u64`, so
 /// comparing the integers compares extensions ordinally. Names without a dot have extension "".
-///
-/// shortcut: extensions longer than 4 units tie on their first 4 and fall back to name order;
-/// widen to `u128` if such extensions ever need exact grouping.
+/// Longer extensions tie on their first 4 units; `View::derive` breaks those ties with
+/// `cmp_extension`.
 pub fn packed_extension(name: &[u16]) -> u64 {
     let Some(dot) = name.iter().rposition(|&c| c == u16::from(b'.')) else {
         return 0;
@@ -719,6 +757,81 @@ mod tests {
                 "readme"
             ]
         );
+    }
+
+    /// Type order compares the whole extension: `json` < `jsonl` < `jsonx`, even though the
+    /// packed key holds only 4 units; both directions, and with the tie split across batches.
+    #[test]
+    fn type_sort_compares_the_whole_extension() {
+        let names = [
+            "a.jsonl",
+            "z.json",
+            "m.JSONX",
+            "b.jsonl",
+            "c.txt",
+            "d.jso",
+            "dir.jsonl",
+        ];
+        let mut full = Listing::new();
+        for n in names {
+            full.push(
+                &u16s(n),
+                0,
+                0,
+                if n.starts_with("dir") { 0x10 } else { 0x20 },
+            );
+        }
+        let spec = |descending| SortSpec {
+            column: SortColumn::Type,
+            descending,
+        };
+        assert_eq!(
+            names_in_order(&full, &View::sorted(&full, spec(false))),
+            [
+                "dir.jsonl",
+                "d.jso",
+                "z.json",
+                "a.jsonl",
+                "b.jsonl",
+                "m.JSONX",
+                "c.txt"
+            ]
+        );
+        assert_eq!(
+            names_in_order(&full, &View::sorted(&full, spec(true))),
+            [
+                "dir.jsonl",
+                "c.txt",
+                "m.JSONX",
+                "a.jsonl",
+                "b.jsonl",
+                "z.json",
+                "d.jso"
+            ]
+        );
+
+        for descending in [false, true] {
+            let mut streamed = Listing::new();
+            let mut view = View::sorted(&streamed, spec(descending));
+            for batch in [&names[..2], &names[2..4], &names[4..]] {
+                let mut chunk = Listing::new();
+                for n in batch {
+                    chunk.push(
+                        &u16s(n),
+                        0,
+                        0,
+                        if n.starts_with("dir") { 0x10 } else { 0x20 },
+                    );
+                }
+                let old = streamed.len();
+                streamed.extend_from_chunk(&chunk);
+                view.append(&streamed, old);
+            }
+            assert_eq!(
+                names_in_order(&streamed, &view),
+                names_in_order(&full, &View::sorted(&full, spec(descending)))
+            );
+        }
     }
 
     #[test]

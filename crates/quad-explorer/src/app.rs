@@ -1390,10 +1390,11 @@ fn run_perf_action(action: usize) {
         }
         qx_win::user::dwm_flush(); // pace to the compositor, as the spike did
         let more = APP.with_borrow_mut(|slot| {
-            slot.as_mut()
-                .and_then(|a| a.perf.as_mut())
-                .is_some_and(crate::perf::Probe::scroll_frame_done)
-        });
+            let app = slot.as_mut()?;
+            let hwnd = app.main_hwnd;
+            let probe = app.perf.as_mut()?;
+            Some(probe.scroll_frame_done(|| qx_win::user::monitor_refresh_hz(hwnd)))
+        }) == Some(true);
         if more && let Some(m) = main {
             post_message(
                 m,
@@ -1830,7 +1831,11 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_TIMER if wp.0 == crate::perf::CHURN_TIMER_ID => {
-            let next = APP.with_borrow_mut(|slot| slot.as_mut()?.perf.as_mut()?.churn_settled());
+            let next = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let evictions = app.icons.evictions();
+                app.perf.as_mut()?.churn_settled(evictions)
+            });
             if let Some(a) = next {
                 post_message(hwnd, WM_APP_PERF, WPARAM(a as usize), LPARAM(0));
             }
@@ -1996,8 +2001,14 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let app = slot.as_mut()?;
                 let main_hwnd = app.main_hwnd;
                 let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                let row = wp.0;
-                (row < pane.view().len()).then_some(())?;
+                // Activate only the item the provider named, wherever it sits now, and only in
+                // the same load; a reload or a removed item cancels the request.
+                let item = pane.uia_invoke.take()?;
+                (item.generation == pane.generation).then_some(())?;
+                let entry = pane.listing().find_index_by_name(&item.name)?;
+                let e = pane.listing().get(entry)?;
+                (pane.listing().name_utf16(e) == item.name.as_slice()).then_some(())?;
+                let row = pane.view().row_of_entry(entry)?;
                 let sync = pane.select_row(Some(row), &app.theme);
                 Some((main_hwnd, pane.id, row, sync))
             });
@@ -2413,6 +2424,10 @@ impl qx_win::uia::UiaListSource for AppUia {
                 )
             });
             Some(qx_win::uia::UiaRow {
+                item: qx_win::uia::UiaItem {
+                    generation: pane.generation,
+                    name: file_name.clone(),
+                },
                 name,
                 cells: [file_name, size, modified, kind],
                 selected: tab.selected_row == Some(row),
@@ -2479,8 +2494,14 @@ impl qx_win::uia::UiaListSource for AppUia {
         invalidate_rect(pane_hwnd(hwnd), None);
     }
 
-    fn invoke(&self, hwnd: isize, row: usize) {
-        post_message(pane_hwnd(hwnd), WM_APP_UIA_INVOKE, WPARAM(row), LPARAM(0));
+    fn invoke(&self, hwnd: isize, _row: usize, item: qx_win::uia::UiaItem) {
+        let stored = with_pane(hwnd, |app, idx| {
+            app.panes[idx].uia_invoke = Some(item);
+            Some(())
+        });
+        if stored.is_some() {
+            post_message(pane_hwnd(hwnd), WM_APP_UIA_INVOKE, WPARAM(0), LPARAM(0));
+        }
     }
 
     fn scroll_into_view(&self, hwnd: isize, row: usize) {
@@ -3998,6 +4019,117 @@ mod tests {
             assert_eq!(p.sort_spec().column, SortColumn::Size);
             assert!(p.uia.is_some());
         });
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+    }
+
+    /// A row provider obtained before a re-sort must not open the item that moved into its row:
+    /// its Invoke fails with UIA_E_ELEMENTNOTAVAILABLE. A fresh provider opens its own item,
+    /// and a request whose generation or item no longer matches activates nothing.
+    #[test]
+    fn uia_invoke_after_reorder_opens_the_original_item_or_fails() {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::UI::Accessibility::*;
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let dir = TempDir::create("qx-uia-invoke", 0);
+        std::fs::create_dir(dir.0.join("b_dir")).unwrap();
+        std::fs::create_dir(dir.0.join("c_dir")).unwrap();
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![path],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            true,
+        )
+        .unwrap();
+        let ready = || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 2)
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), ready));
+        let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
+        let pane_path = || {
+            APP.with_borrow(|s| {
+                String::from_utf16_lossy(&s.as_ref().unwrap().panes[0].active_tab().path_display)
+            })
+        };
+
+        // Stale requests straight to the source: wrong generation, then an item that is gone.
+        let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
+        let b_dir: Vec<u16> = "b_dir".encode_utf16().collect();
+        for item in [
+            qx_win::uia::UiaItem {
+                generation: generation.wrapping_add(1),
+                name: b_dir.clone(),
+            },
+            qx_win::uia::UiaItem {
+                generation,
+                name: "gone_dir".encode_utf16().collect(),
+            },
+        ] {
+            qx_win::uia::UiaListSource::invoke(&UIA_SOURCE, pane_hwnd, 0, item);
+            pump_pending_messages();
+            assert!(
+                !pane_path().ends_with("_dir"),
+                "stale request must activate nothing"
+            );
+        }
+
+        let client = std::thread::spawn(move || -> windows::core::Result<(i32, String)> {
+            // SAFETY: test-only UIA client on its own MTA thread.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let uia: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                let list = uia.ElementFromHandle(HWND(pane_hwnd as *mut core::ffi::c_void))?;
+                let grid: IUIAutomationGridPattern = list.GetCurrentPatternAs(UIA_GridPatternId)?;
+                let walker = uia.ControlViewWalker()?;
+                let row_at = |r: i32| walker.GetParentElement(&grid.GetItem(r, 0)?);
+                // Grid row 0 holds b_dir now (name ascending: b_dir, c_dir).
+                let old_b: IUIAutomationInvokePattern =
+                    row_at(0)?.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                // Re-sort: Name header again = descending, so c_dir moves into row 0.
+                let table: IUIAutomationTablePattern =
+                    list.GetCurrentPatternAs(UIA_TablePatternId)?;
+                let name_head: IUIAutomationInvokePattern = table
+                    .GetCurrentColumnHeaders()?
+                    .GetElement(0)?
+                    .GetCurrentPatternAs(UIA_InvokePatternId)?;
+                name_head.Invoke()?;
+                let stale = old_b.Invoke().map_or_else(|e| e.code().0, |()| 0);
+                // A fresh provider for b_dir (now row 1) opens it.
+                let fresh = row_at(1)?;
+                let fresh_name = String::from_utf16_lossy(&fresh.CurrentName()?);
+                let inv: IUIAutomationInvokePattern =
+                    fresh.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                inv.Invoke()?;
+                Ok((stale, fresh_name))
+            }
+        });
+        while !client.is_finished() {
+            pump_pending_messages();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (stale, fresh_name) = client.join().unwrap().unwrap();
+        assert_eq!(
+            stale, UIA_E_ELEMENTNOTAVAILABLE as i32,
+            "stale provider must fail"
+        );
+        assert!(fresh_name.starts_with("b_dir"), "{fresh_name}");
+        assert!(
+            wait_until(Duration::from_secs(5), || pane_path().ends_with("b_dir")),
+            "the fresh provider must open b_dir, got {}",
+            pane_path()
+        );
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
     }

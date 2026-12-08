@@ -3,7 +3,8 @@
 //! Tree per list pane window:
 //! `List` (Selection, Grid, Table) -> `Header` -> 4 x `HeaderItem` (Invoke = sort), and
 //! `List` -> N x `ListItem` (SelectionItem, Invoke, ScrollItem) -> 4 x `Text` cell (GridItem,
-//! TableItem). Elements are created on demand and hold only the window handle and indices, so a
+//! TableItem). Elements are created on demand and hold only the window handle and indices (a row
+//! also remembers its item, see `UiaItem`), so a
 //! 100,000-row folder costs nothing until a client asks, and nothing runs while idle.
 //!
 //! The data comes from the app through the safe `UiaListSource` trait. Providers are
@@ -15,7 +16,7 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::SAFEARRAY;
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{BSTR, Error, IUnknown, IUnknownImpl, Interface, Result, implement};
@@ -36,10 +37,21 @@ pub struct UiaList {
 /// One row: its accessible name (name plus column values, so screen readers speak the columns
 /// on focus), the cell texts, and its screen rectangle (`None` when scrolled out of view).
 pub struct UiaRow {
+    /// Which item sits in this row now; actions on a row provider check it is still the same.
+    pub item: UiaItem,
     pub name: Vec<u16>,
     pub cells: [Vec<u16>; COLUMNS],
     pub selected: bool,
     pub rect: Option<RECT>,
+}
+
+/// Identity of a list item: the pane's load generation and the item's file name (unique within
+/// one folder listing). A row provider remembers the item it was created for, so a sort, a
+/// streamed batch or a watcher update that moves another item into its row cannot redirect it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaItem {
+    pub generation: u64,
+    pub name: Vec<u16>,
 }
 
 /// One column header: name, sort status text (empty if unsorted) and screen rectangle.
@@ -64,8 +76,9 @@ pub trait UiaListSource: Sync + 'static {
     fn hit_test(&self, hwnd: isize, screen_x: i32, screen_y: i32) -> Option<UiaHit>;
     /// Selects (and focuses) `row`, or clears the selection.
     fn select(&self, hwnd: isize, row: Option<usize>);
-    /// Opens `row` (asynchronously: the list may change).
-    fn invoke(&self, hwnd: isize, row: usize);
+    /// Opens `item`, last seen at `row` (asynchronously: the app must check `item` again before
+    /// it activates anything, and do nothing if it is gone).
+    fn invoke(&self, hwnd: isize, row: usize, item: UiaItem);
     fn scroll_into_view(&self, hwnd: isize, row: usize);
     /// Sorts by `column` (header item Invoke).
     fn sort(&self, hwnd: isize, column: usize);
@@ -119,23 +132,44 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// Fills the new array `sa` with `fill`. On success the caller owns it; on any failure it is
+/// destroyed here, which also releases every COM reference already stored in it.
+///
+/// # Safety
+/// `sa` must be null or a `SAFEARRAY` this function may own and destroy.
+unsafe fn filled(
+    sa: *mut SAFEARRAY,
+    fill: impl FnOnce(*mut SAFEARRAY) -> Result<()>,
+) -> Result<*mut SAFEARRAY> {
+    if sa.is_null() {
+        return Err(Error::from_hresult(
+            windows::Win32::Foundation::E_OUTOFMEMORY,
+        ));
+    }
+    if let Err(e) = fill(sa) {
+        // SAFETY: `sa` is ours and was never handed out.
+        let _ = unsafe { SafeArrayDestroy(sa) };
+        return Err(e);
+    }
+    Ok(sa)
+}
+
 /// `SAFEARRAY` of `VT_I4` runtime-id parts (`UiaAppendRuntimeId` first). Caller frees it.
 fn runtime_id(parts: &[i32]) -> Result<*mut SAFEARRAY> {
-    // SAFETY: creating a vector of `parts.len() + 1` i32 and filling every index in range.
+    // SAFETY: a vector of `parts.len() + 1` i32, every index written is in range.
     unsafe {
-        let sa = SafeArrayCreateVector(VT_I4, 0, parts.len() as u32 + 1);
-        if sa.is_null() {
-            return Err(Error::from_hresult(
-                windows::Win32::Foundation::E_OUTOFMEMORY,
-            ));
-        }
-        let append = UiaAppendRuntimeId as i32;
-        SafeArrayPutElement(sa, &0, (&append as *const i32).cast())?;
-        for (i, p) in parts.iter().enumerate() {
-            let idx = i as i32 + 1;
-            SafeArrayPutElement(sa, &idx, (p as *const i32).cast())?;
-        }
-        Ok(sa)
+        filled(
+            SafeArrayCreateVector(VT_I4, 0, parts.len() as u32 + 1),
+            |sa| {
+                let append = UiaAppendRuntimeId as i32;
+                SafeArrayPutElement(sa, &0, (&append as *const i32).cast())?;
+                for (i, p) in parts.iter().enumerate() {
+                    let idx = i as i32 + 1;
+                    SafeArrayPutElement(sa, &idx, (p as *const i32).cast())?;
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -143,18 +177,17 @@ fn runtime_id(parts: &[i32]) -> Result<*mut SAFEARRAY> {
 fn provider_array(items: &[IRawElementProviderSimple]) -> Result<*mut SAFEARRAY> {
     // SAFETY: vector of `items.len()` IUnknown slots, each filled with a live interface pointer.
     unsafe {
-        let sa = SafeArrayCreateVector(VT_UNKNOWN, 0, items.len() as u32);
-        if sa.is_null() {
-            return Err(Error::from_hresult(
-                windows::Win32::Foundation::E_OUTOFMEMORY,
-            ));
-        }
-        for (i, it) in items.iter().enumerate() {
-            let idx = i as i32;
-            let unk: IUnknown = it.cast()?;
-            SafeArrayPutElement(sa, &idx, unk.as_raw())?;
-        }
-        Ok(sa)
+        filled(
+            SafeArrayCreateVector(VT_UNKNOWN, 0, items.len() as u32),
+            |sa| {
+                for (i, it) in items.iter().enumerate() {
+                    let idx = i as i32;
+                    let unk: IUnknown = it.cast()?;
+                    SafeArrayPutElement(sa, &idx, unk.as_raw())?;
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -187,7 +220,8 @@ fn header_item_el(ctx: Ctx, col: usize) -> IRawElementProviderSimple {
     HeaderItemElement { ctx, col }.into()
 }
 fn row_el(ctx: Ctx, row: usize) -> IRawElementProviderSimple {
-    RowElement { ctx, row }.into()
+    let item = ctx.src.row(ctx.hwnd, row).map(|r| r.item);
+    RowElement { ctx, row, item }.into()
 }
 fn cell_el(ctx: Ctx, row: usize, col: usize) -> IRawElementProviderSimple {
     CellElement { ctx, row, col }.into()
@@ -491,6 +525,20 @@ impl IInvokeProvider_Impl for HeaderItemElement_Impl {
 struct RowElement {
     ctx: Ctx,
     row: usize,
+    /// The item this provider was created for (`None` if the row did not exist).
+    item: Option<UiaItem>,
+}
+
+impl RowElement {
+    /// The row's current data, or `UIA_E_ELEMENTNOTAVAILABLE` if another item (or none) now
+    /// sits in it.
+    fn current(&self) -> Result<UiaRow> {
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        if self.item.as_ref() != Some(&row.item) {
+            return Err(gone());
+        }
+        Ok(row)
+    }
 }
 
 impl IRawElementProviderSimple_Impl for RowElement_Impl {
@@ -557,6 +605,7 @@ impl IRawElementProviderFragment_Impl for RowElement_Impl {
         Ok(core::ptr::null_mut())
     }
     fn SetFocus(&self) -> Result<()> {
+        self.current()?;
         self.ctx.src.select(self.ctx.hwnd, Some(self.row));
         Ok(())
     }
@@ -567,10 +616,12 @@ impl IRawElementProviderFragment_Impl for RowElement_Impl {
 
 impl ISelectionItemProvider_Impl for RowElement_Impl {
     fn Select(&self) -> Result<()> {
+        self.current()?;
         self.ctx.src.select(self.ctx.hwnd, Some(self.row));
         Ok(())
     }
     fn AddToSelection(&self) -> Result<()> {
+        self.current()?;
         self.ctx.src.select(self.ctx.hwnd, Some(self.row));
         Ok(())
     }
@@ -592,13 +643,15 @@ impl ISelectionItemProvider_Impl for RowElement_Impl {
 
 impl IInvokeProvider_Impl for RowElement_Impl {
     fn Invoke(&self) -> Result<()> {
-        self.ctx.src.invoke(self.ctx.hwnd, self.row);
+        let row = self.current()?;
+        self.ctx.src.invoke(self.ctx.hwnd, self.row, row.item);
         Ok(())
     }
 }
 
 impl IScrollItemProvider_Impl for RowElement_Impl {
     fn ScrollIntoView(&self) -> Result<()> {
+        self.current()?;
         self.ctx.src.scroll_into_view(self.ctx.hwnd, self.row);
         Ok(())
     }
@@ -826,3 +879,38 @@ pub fn disconnect_all() {
 
 /// `lParam` value of `WM_GETOBJECT` that asks for a UIA provider.
 pub const ROOT_OBJECT_ID: i32 = UiaRootObjectId;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// If filling fails after a COM reference was stored, the array is destroyed and that
+    /// reference released (no leak); nothing is handed to the caller.
+    #[test]
+    fn failed_fill_destroys_the_array_and_releases_its_references() {
+        // COM init moves the debug live counters other tests compare: hold their lock.
+        let _guard = crate::tests::COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _com = crate::ComInit::sta().unwrap();
+        // SAFETY: test-only COM object and raw refcount probes on a live interface.
+        unsafe {
+            let obj: IUnknown = windows::Win32::System::Com::CreateBindCtx(0)
+                .unwrap()
+                .cast()
+                .unwrap();
+            let refs = |u: &IUnknown| {
+                (u.vtable().AddRef)(u.as_raw());
+                (u.vtable().Release)(u.as_raw())
+            };
+            let before = refs(&obj);
+            let res = filled(SafeArrayCreateVector(VT_UNKNOWN, 0, 2), |sa| {
+                SafeArrayPutElement(sa, &0, obj.as_raw())?;
+                assert_eq!(refs(&obj), before + 1, "the array holds a reference");
+                Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+            });
+            assert!(res.is_err());
+            assert_eq!(refs(&obj), before, "destroying the array released it");
+        }
+    }
+}

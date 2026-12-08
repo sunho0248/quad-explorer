@@ -83,6 +83,11 @@ fn default_fixtures_dir() -> PathBuf {
 /// (resident in the MFT, so 100k files stay small).
 fn make_fixture(dir: &Path, count: usize, entries: Entries) -> Res<()> {
     std::fs::create_dir(dir)?; // refuse to reuse an existing folder: never clobber user data
+    make_fixture_in(dir, count, entries)
+}
+
+/// Fills the empty folder `dir` that the caller just created.
+fn make_fixture_in(dir: &Path, count: usize, entries: Entries) -> Res<()> {
     for i in 0..count {
         let (name, is_dir) = entries(i);
         let path = dir.join(name);
@@ -108,24 +113,56 @@ fn cmd_fixtures(args: &[String]) -> Res<()> {
     ensure_fixtures(&root)
 }
 
-/// Creates the standard set under `root`, skipping folders that are already complete.
+/// Sibling file that marks `root/<name>` as a complete fixture this tool created.
+fn fixture_marker(root: &Path, name: &str) -> PathBuf {
+    root.join(format!("{name}.qx-fixture"))
+}
+
+/// Creates the standard set under `root`, reusing folders this tool completed before.
+///
+/// Never deletes anything it did not create in this run: if a fixture name already exists
+/// without our completion marker (or no longer has the expected entry count), it stops with an
+/// error before creating anything. Each folder is built in a fresh, exclusively created temp
+/// folder and renamed into place; only that temp folder is removed on failure.
 fn ensure_fixtures(root: &Path) -> Res<()> {
     std::fs::create_dir_all(root)?;
+    let mut conflicts = Vec::new();
+    for (name, count, _) in FIXTURES {
+        let dir = root.join(name);
+        let owned = fixture_marker(root, name).is_file()
+            && dir.is_dir()
+            && std::fs::read_dir(&dir)?.count() == count;
+        if dir.exists() && !owned {
+            conflicts.push(dir.display().to_string());
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "refusing to touch existing folders not made (or since changed) by `xtask fixtures`: {}.              Move them away or choose another root.",
+            conflicts.join(", ")
+        )
+        .into());
+    }
+    let unique = now_us();
     for (name, count, entries) in FIXTURES {
         let dir = root.join(name);
-        if dir.is_dir() && std::fs::read_dir(&dir)?.count() == count {
-            continue;
-        }
-        // Build under a temporary name so an interrupted run is never mistaken for complete.
-        let tmp = root.join(format!("{name}.partial"));
-        for stale in [&tmp, &dir] {
-            if stale.exists() {
-                std::fs::remove_dir_all(stale)?;
-            }
+        if dir.exists() {
+            continue; // owned and complete (checked above)
         }
         let t = Instant::now();
-        make_fixture(&tmp, count, entries)?;
-        std::fs::rename(&tmp, &dir)?;
+        let tmp = root.join(format!(".{name}.building-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&tmp)?; // fails if it exists: the folder is ours alone
+        let built =
+            make_fixture_in(&tmp, count, entries).and_then(|()| Ok(std::fs::rename(&tmp, &dir)?));
+        if let Err(e) = built {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        std::fs::write(
+            fixture_marker(root, name),
+            b"created by cargo xtask fixtures
+",
+        )?;
         println!(
             "Created {} ({count} entries) in {:.1} s",
             dir.display(),
@@ -345,6 +382,7 @@ fn cmd_perf(args: &[String]) -> Res<()> {
             other => return Err(format!("unknown perf argument `{other}`").into()),
         }
     }
+    ensure_fixtures(&fixtures)?; // before the build: a refusal costs nothing
     let root = workspace_root();
     let exe = match exe {
         Some(e) => e,
@@ -361,7 +399,6 @@ fn cmd_perf(args: &[String]) -> Res<()> {
                 .join("quad-explorer.exe")
         }
     };
-    ensure_fixtures(&fixtures)?;
     let work = root.join("target").join("qx-perf");
     std::fs::create_dir_all(&work)?;
     let cfg = PerfCfg {
@@ -664,6 +701,17 @@ fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
         &out,
     )?;
     let m = run.wait_for("churn_done", Duration::from_secs(120))?;
+    if let Err(why) = churn_measured(&m, FICONS_ROWS) {
+        r.row(
+            "B6",
+            "icon/folder churn measured",
+            why,
+            "valid run".into(),
+            false,
+            true,
+        );
+        return Ok(());
+    }
     for (key, what) in [
         ("churn_handles", "handles"),
         ("churn_gdi", "GDI objects"),
@@ -684,6 +732,48 @@ fn perf_churn(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     Ok(())
 }
 
+/// Entries in the `ficons` fixture.
+const FICONS_ROWS: f64 = 1_000.0;
+/// Churn cycles the app runs (`perf.rs` `CHURN_CYCLES`): warm-up + 5 measured.
+const CHURN_CYCLES: usize = 6;
+
+/// Zero growth means something only if the churn really ran: six positive samples per counter,
+/// the full fixture listed every cycle, and both icon caches evicting during the measured cycles.
+fn churn_measured(m: &HashMap<String, Vec<f64>>, rows: f64) -> Result<(), String> {
+    let get = |k: &str| m.get(k).cloned().unwrap_or_default();
+    for key in ["churn_handles", "churn_gdi", "churn_user"] {
+        let v = get(key);
+        if v.len() != CHURN_CYCLES || v.iter().any(|&x| x <= 0.0) {
+            return Err(format!(
+                "{key}: {v:?}, want {CHURN_CYCLES} positive samples"
+            ));
+        }
+    }
+    let listed = get("churn_rows");
+    if listed.len() != CHURN_CYCLES || listed.iter().any(|&x| x != rows) {
+        return Err(format!(
+            "churn folder rows {listed:?}, want {CHURN_CYCLES} x {rows}"
+        ));
+    }
+    for key in ["churn_type_evictions", "churn_file_evictions"] {
+        let v = get(key);
+        let (Some(first), Some(last)) = (v.first(), v.last()) else {
+            return Err(format!("{key}: no samples"));
+        };
+        if v.len() != CHURN_CYCLES || last <= first {
+            return Err(format!(
+                "{key}: {v:?}, no evictions during the measured cycles"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// B8 frame-rate gate: frames per second against the display's own refresh rate.
+fn b8_frame_rate_ok(fps: f64, display_hz: f64) -> bool {
+    display_hz > 0.0 && fps >= 0.99 * display_hz
+}
+
 /// B8: scroll 4 panes x 10k by 7 px per composed frame. Report-only in CI (no GPU, virtual display).
 fn perf_scroll(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let load = wait_until_quiet(cfg.ci)?;
@@ -701,14 +791,15 @@ fn perf_scroll(cfg: &PerfCfg, r: &mut Report) -> Res<()> {
     let cpu = qx_win::metrics::process_cpu_ms(&run.child)? - cpu0;
     let core_pct = 100.0 * cpu / (t0.elapsed().as_secs_f64() * 1000.0);
     let fps = mark(&m, "fps")?;
-    let refresh = mark(&m, "refresh_hz")?;
+    // Read by the app from the monitor's display settings (or DWM), not from its own frames.
+    let display_hz = mark(&m, "display_hz")?;
     let enforce = !cfg.ci;
     r.row(
         "B8",
-        "scroll 4 panes: frame rate vs refresh",
-        format!("{fps:.1} fps of {refresh:.1} Hz (load {load:.0}%)"),
+        "scroll 4 panes: frame rate vs display refresh",
+        format!("{fps:.1} fps on a {display_hz:.1} Hz display (load {load:.0}%)"),
         "≥ 99 %".into(),
-        fps >= 0.99 * refresh,
+        b8_frame_rate_ok(fps, display_hz),
         enforce,
     );
     r.count(
@@ -819,4 +910,139 @@ fn cmd_measure(args: &[String]) -> Res<()> {
     println!("  threads:        {}", snap.threads);
     println!("  system CPU bg:  {bg_before:.1}% before, {bg_after:.1}% after");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A steady 30 fps on a 60 Hz display fails; full rate passes; an unknown rate fails.
+    #[test]
+    fn b8_gate_uses_the_display_rate() {
+        assert!(!b8_frame_rate_ok(30.0, 60.0));
+        assert!(b8_frame_rate_ok(59.9, 60.0));
+        assert!(b8_frame_rate_ok(74.7, 75.0));
+        assert!(!b8_frame_rate_ok(30.0, 0.0));
+    }
+
+    /// The churn gate rejects a baseline without follow-ups, a short or empty listing and a run
+    /// without evictions, and accepts a complete run.
+    #[test]
+    fn churn_gate_requires_a_real_measurement() {
+        let full = |k: &str, v: Vec<f64>, m: &mut HashMap<String, Vec<f64>>| {
+            m.insert(k.to_string(), v);
+        };
+        let mut good = HashMap::new();
+        for k in ["churn_handles", "churn_gdi", "churn_user"] {
+            full(k, vec![300.0; 6], &mut good);
+        }
+        full("churn_rows", vec![1000.0; 6], &mut good);
+        full(
+            "churn_type_evictions",
+            (0..6).map(|i| f64::from(i) * 200.0).collect(),
+            &mut good,
+        );
+        full(
+            "churn_file_evictions",
+            (0..6).map(|i| f64::from(i) * 40.0).collect(),
+            &mut good,
+        );
+        assert_eq!(churn_measured(&good, 1000.0), Ok(()));
+
+        let mut baseline_only = good.clone();
+        full("churn_handles", vec![300.0], &mut baseline_only);
+        assert!(churn_measured(&baseline_only, 1000.0).is_err());
+
+        let mut empty = good.clone();
+        full("churn_rows", vec![0.0], &mut empty);
+        assert!(churn_measured(&empty, 1000.0).is_err());
+
+        let mut short = good.clone();
+        full(
+            "churn_rows",
+            vec![1000.0, 1000.0, 1000.0, 1000.0, 1000.0, 12.0],
+            &mut short,
+        );
+        assert!(churn_measured(&short, 1000.0).is_err());
+
+        let mut no_evict = good.clone();
+        full("churn_file_evictions", vec![5.0; 6], &mut no_evict);
+        assert!(churn_measured(&no_evict, 1000.0).is_err());
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "qx-xtask-{tag}-{}-{}",
+            std::process::id(),
+            now_us()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    /// A same-name folder holding a user file and a stale `.partial` folder are both kept by
+    /// `fixtures` and `perf --fixtures`, and nothing is created next to them.
+    #[test]
+    fn fixtures_and_perf_keep_existing_user_folders() {
+        let root = temp_root("keep");
+        let user = root.join("f10k");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::write(user.join("mine.txt"), b"user data").unwrap();
+        let partial = root.join("f1k.partial");
+        std::fs::create_dir(&partial).unwrap();
+        std::fs::write(partial.join("mine.txt"), b"user data").unwrap();
+        let root_s = root.to_str().unwrap().to_string();
+
+        let err = cmd_fixtures(std::slice::from_ref(&root_s))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing"), "{err}");
+        let err = cmd_perf(&[
+            "--exe".into(),
+            "unused.exe".into(),
+            "--fixtures".into(),
+            root_s,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("refusing"), "{err}");
+
+        assert_eq!(std::fs::read(user.join("mine.txt")).unwrap(), b"user data");
+        assert_eq!(
+            std::fs::read(partial.join("mine.txt")).unwrap(),
+            b"user data"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["f10k", "f1k.partial"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder this tool completed (marker + expected count) is reused; one that was changed
+    /// afterwards is refused, not rebuilt.
+    #[test]
+    fn completed_fixture_is_reused_but_a_changed_one_is_refused() {
+        let root = temp_root("owned");
+        // Pre-create every fixture as "ours" cheaply: marker + right entry count via the
+        // smallest set, then check the refusal path for a modified one.
+        for (name, count, entries) in FIXTURES {
+            if count > 1_000 {
+                continue;
+            }
+            make_fixture(&root.join(name), count, entries).unwrap();
+            std::fs::write(fixture_marker(&root, name), b"x").unwrap();
+        }
+        std::fs::write(root.join("f1k").join("extra.txt"), b"user").unwrap();
+        let err = ensure_fixtures(&root).unwrap_err().to_string();
+        assert!(err.contains("f1k"), "{err}");
+        assert!(
+            !err.contains("ficons"),
+            "complete owned fixture must not conflict: {err}"
+        );
+        assert!(root.join("f1k").join("extra.txt").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

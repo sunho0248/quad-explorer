@@ -29,8 +29,14 @@ const SHELL_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 /// Queued per-file requests beyond this drop the oldest (rows scrolled out of view).
 const MAX_QUEUED_FILE_JOBS: usize = 256;
 
-/// Extensions whose icon lives in the file itself.
-const PER_FILE_ICON_EXTS: [&str; 6] = ["exe", "lnk", "ico", "cur", "ani", "url"];
+/// Extensions whose icon is read from the file itself, with no handler that follows a location
+/// named inside the file. Shortcuts (`.lnk`, `.url`) are deliberately absent: their icon handler
+/// opens whatever icon path the shortcut names, which may be a remote share.
+const PER_FILE_ICON_EXTS: [&str; 2] = ["exe", "ico"];
+/// `FILE_ATTRIBUTE_DIRECTORY | REPARSE_POINT | OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS`:
+/// folders, links and cloud placeholders never get a per-file lookup (it could open or recall
+/// something that is not a plain local file).
+const NO_PER_FILE_ICON_ATTRS: u32 = 0x10 | 0x400 | 0x1000 | 0x4_0000 | 0x40_0000;
 
 enum Job {
     Type {
@@ -110,17 +116,21 @@ impl ShellThread {
         })
     }
 
-    /// Queues `job`, or hands it back if the thread already exited (caller respawns).
-    fn submit(&self, job: Job) -> Result<(), Job> {
+    /// Queues `job`, or hands it back if the thread already exited (caller respawns). Returns
+    /// the path of a per-file request the bounded queue dropped to make room, if any.
+    fn submit(&self, job: Job) -> Result<Option<Vec<u16>>, Job> {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.exited || q.stop {
             return Err(job);
         }
+        let mut evicted = None;
         if matches!(job, Job::File { .. }) {
             if q.file_jobs >= MAX_QUEUED_FILE_JOBS
                 && let Some(pos) = q.jobs.iter().position(|j| matches!(j, Job::File { .. }))
             {
-                q.jobs.remove(pos);
+                if let Some(Job::File { path, .. }) = q.jobs.remove(pos) {
+                    evicted = Some(path);
+                }
                 q.file_jobs -= 1;
             }
             q.file_jobs += 1;
@@ -132,7 +142,20 @@ impl ShellThread {
         if tid != 0 {
             let _ = qx_win::user::post_thread_wake(tid);
         }
-        Ok(())
+        Ok(evicted)
+    }
+
+    /// A shell thread that never runs, so tests control exactly what is queued.
+    #[cfg(test)]
+    fn idle_for_test() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                queue: Mutex::new(Queue::default()),
+                tid: AtomicU32::new(0),
+                done: (Mutex::new(true), Condvar::new()),
+            }),
+            thread: None,
+        }
     }
 }
 
@@ -221,6 +244,8 @@ struct Lru<V> {
     map: HashMap<Vec<u16>, (u64, V)>,
     cap: usize,
     tick: u64,
+    /// Entries dropped to stay within `cap` (read by the perf churn check).
+    evictions: u64,
 }
 
 impl<V> Lru<V> {
@@ -229,6 +254,7 @@ impl<V> Lru<V> {
             map: HashMap::new(),
             cap,
             tick: 0,
+            evictions: 0,
         }
     }
 
@@ -252,6 +278,7 @@ impl<V> Lru<V> {
                 .map(|(k, _)| k.clone())
         {
             self.map.remove(&oldest); // drops an `Icon` -> DestroyIcon
+            self.evictions += 1;
         }
         self.map.insert(key, (self.tick, value));
     }
@@ -292,7 +319,7 @@ impl IconCache {
     fn submit(&mut self, job: Job) {
         let job = match &self.shell {
             Some(s) => match s.submit(job) {
-                Ok(()) => return,
+                Ok(evicted) => return self.forget_evicted(evicted),
                 Err(job) => job,
             },
             None => job,
@@ -300,8 +327,15 @@ impl IconCache {
         // Not started yet, or exited after idling: (re)start it (joining the exited one).
         self.shell = None;
         self.shell = ShellThread::spawn(self.tx.clone(), Arc::clone(&self.wake));
-        if let Some(s) = &self.shell {
-            let _ = s.submit(job);
+        if let Some(Ok(evicted)) = self.shell.as_ref().map(|s| s.submit(job)) {
+            self.forget_evicted(evicted);
+        }
+    }
+
+    /// A request the queue dropped is no longer pending, so revisiting its row asks again.
+    fn forget_evicted(&mut self, evicted: Option<Vec<u16>>) {
+        if let Some(path) = evicted {
+            self.pending.remove(&path);
         }
     }
 
@@ -343,16 +377,12 @@ impl IconCache {
     }
 
     /// Icon for a visible row. `full_path` is given only for local folders; per-file icons are
-    /// never loaded for network paths (§3.1).
-    pub fn row_icon(
-        &mut self,
-        name: &[u16],
-        is_dir: bool,
-        full_path: Option<&[u16]>,
-    ) -> RowIcon<'_> {
-        if !is_dir
-            && let Some(path) = full_path
-            && has_per_file_icon(name)
+    /// never loaded for network paths (§3.1), and only for plain files `per_file_icon_allowed`
+    /// accepts; everything else uses the type icon (no file access).
+    pub fn row_icon(&mut self, name: &[u16], attrs: u32, full_path: Option<&[u16]>) -> RowIcon<'_> {
+        let is_dir = attrs & 0x10 != 0;
+        if let Some(path) = full_path
+            && per_file_icon_allowed(name, attrs)
         {
             match self.files.get(path).map(Option::is_some) {
                 None => {
@@ -403,6 +433,11 @@ impl IconCache {
         any
     }
 
+    /// Cumulative (type cache, per-file icon cache) evictions.
+    pub fn evictions(&self) -> (u64, u64) {
+        (self.types.evictions, self.files.evictions)
+    }
+
     /// Number of cached per-file icons (each one HICON).
     #[cfg(test)]
     pub fn file_icon_count(&self) -> usize {
@@ -410,14 +445,24 @@ impl IconCache {
     }
 }
 
-/// True for extensions whose icon lives in the file itself.
-pub fn has_per_file_icon(name: &[u16]) -> bool {
+/// True only for plain files (no folder, link or cloud placeholder) whose extension's icon is
+/// read from the file itself (`.exe`, `.ico`).
+pub fn per_file_icon_allowed(name: &[u16], attrs: u32) -> bool {
+    if attrs & NO_PER_FILE_ICON_ATTRS != 0 {
+        return false;
+    }
     let ext = qx_core::listing::extension(name);
     PER_FILE_ICON_EXTS.iter().any(|e| {
         e.len() == ext.len()
-            && e.bytes()
-                .zip(ext.iter())
-                .all(|(a, &b)| u16::from(a) == b || u16::from(a) == b + 32)
+            && e.bytes().zip(ext.iter()).all(|(a, &b)| {
+                // ASCII-only fold: adding 32 to an arbitrary UTF-16 unit could overflow.
+                let lower = if (u16::from(b'A')..=u16::from(b'Z')).contains(&b) {
+                    b + 32
+                } else {
+                    b
+                };
+                u16::from(a) == lower
+            })
     })
 }
 
@@ -435,15 +480,95 @@ mod tests {
         assert!(lru.get(&[2]).is_none());
         assert!(lru.get(&[1]).is_some() && lru.get(&[3]).is_some());
         assert_eq!(lru.map.len(), 2);
+        assert_eq!(lru.evictions, 1);
     }
 
     #[test]
-    fn per_file_icon_extensions_match_case_insensitively() {
+    fn only_plain_exe_and_ico_files_take_the_per_file_path() {
         let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-        assert!(has_per_file_icon(&w("Setup.EXE")));
-        assert!(has_per_file_icon(&w("a.lnk")));
-        assert!(!has_per_file_icon(&w("a.exe.txt")));
-        assert!(!has_per_file_icon(&w("exe")));
+        const FILE: u32 = 0x20;
+        assert!(per_file_icon_allowed(&w("Setup.EXE"), FILE));
+        assert!(per_file_icon_allowed(&w("app.ico"), FILE));
+        // Shortcuts: their icon handler follows a location named in the file.
+        for n in [
+            "a.lnk",
+            "a.url",
+            "a.LNK",
+            "a.cur",
+            "a.ani",
+            "a.exe.txt",
+            "exe",
+        ] {
+            assert!(!per_file_icon_allowed(&w(n), FILE), "{n}");
+        }
+        // Reparse points, offline / recall-on-access placeholders and folders use the type icon.
+        for attrs in [
+            0x400 | FILE,
+            0x1000 | FILE,
+            0x4_0000 | FILE,
+            0x40_0000 | FILE,
+            0x10,
+        ] {
+            assert!(!per_file_icon_allowed(&w("x.exe"), attrs), "{attrs:#x}");
+        }
+        // Non-ASCII extensions (units near u16::MAX) must not overflow the case fold.
+        assert!(!per_file_icon_allowed(&w("a.\u{FFFF}xe"), FILE));
+        assert!(!per_file_icon_allowed(&w("a.ｅｘｅ"), FILE));
+    }
+
+    /// A per-file request the bounded queue drops is no longer pending: once the queue has
+    /// drained, revisiting that row requests it again.
+    #[test]
+    fn evicted_icon_request_is_asked_again_when_the_row_is_revisited() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut cache = IconCache::new(Arc::new(|| {}));
+        cache.shell = Some(ShellThread::idle_for_test());
+        let path = |i: usize| w(&format!(r"C:\x\f{i}.exe"));
+        for i in 0..=MAX_QUEUED_FILE_JOBS {
+            let _ = cache.row_icon(&w("f.exe"), 0x20, Some(&path(i)));
+        }
+        assert!(
+            !cache.pending.contains(&path(0)),
+            "evicted request must leave `pending`"
+        );
+        assert!(cache.pending.contains(&path(1)));
+
+        // The queue drains (the shell thread took every job), then the first row is revisited.
+        let queued_first = |cache: &IconCache| {
+            let shared = &cache.shell.as_ref().unwrap().shared;
+            let q = shared.queue.lock().unwrap();
+            q.jobs
+                .iter()
+                .any(|j| matches!(j, Job::File { path: p, .. } if *p == path(0)))
+        };
+        {
+            let shared = &cache.shell.as_ref().unwrap().shared;
+            let mut q = shared.queue.lock().unwrap();
+            q.jobs.clear();
+            q.file_jobs = 0;
+        }
+        assert!(!queued_first(&cache));
+        let _ = cache.row_icon(&w("f.exe"), 0x20, Some(&path(0)));
+        assert!(
+            queued_first(&cache),
+            "revisited row must be requested again"
+        );
+    }
+
+    /// A `.lnk` or a reparse-point `.exe` with a full path never queues a per-file job.
+    #[test]
+    fn shortcut_and_reparse_point_use_the_type_icon_path() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let mut cache = IconCache::new(Arc::new(|| {}));
+        cache.shell = Some(ShellThread::idle_for_test()); // no real thread: counters stay put
+        let lnk = w(r"C:\Users\x\remote.lnk");
+        let _ = cache.row_icon(&w("remote.lnk"), 0x20, Some(&lnk));
+        let reparse = w(r"C:\Users\x\linked.exe");
+        let _ = cache.row_icon(&w("linked.exe"), 0x20 | 0x400, Some(&reparse));
+        assert!(
+            !cache.pending.contains(&lnk) && !cache.pending.contains(&reparse),
+            "no per-file request may be queued"
+        );
     }
 
     /// One cache lifetime: request a per-file icon and two type lookups, wait, then drop.
@@ -455,7 +580,7 @@ mod tests {
         let t0 = Instant::now();
         // First calls only queue work and return immediately.
         assert!(matches!(
-            cache.row_icon(&w("notepad.exe"), false, Some(&exe)),
+            cache.row_icon(&w("notepad.exe"), 0x20, Some(&exe)),
             RowIcon::None
         ));
         assert!(cache.type_name(&w("a.txt"), false).is_none());
@@ -477,7 +602,7 @@ mod tests {
         }
         assert_eq!(cache.file_icon_count(), 1, "notepad.exe icon not loaded");
         assert!(matches!(
-            cache.row_icon(&w("notepad.exe"), false, Some(&exe)),
+            cache.row_icon(&w("notepad.exe"), 0x20, Some(&exe)),
             RowIcon::File(_)
         ));
         assert!(

@@ -147,6 +147,8 @@ pub struct Pane {
     pub uia: Option<qx_win::uia::UiaRoot>,
     /// Selection changed since the last paint: announce it to UIA clients after painting.
     pub uia_selection_pending: bool,
+    /// UIA Invoke request waiting for `WM_APP_UIA_INVOKE`: the item, checked again on arrival.
+    pub uia_invoke: Option<qx_win::uia::UiaItem>,
     /// (tab id, generation, rows, sort) last announced to UIA clients.
     pub uia_shape: (u64, u64, usize, SortSpec),
     pub slow_timer: Option<TimerGuard>,
@@ -256,6 +258,7 @@ impl Pane {
             id,
             uia: None,
             uia_selection_pending: false,
+            uia_invoke: None,
             uia_shape: (0, 0, 0, SortSpec::default()),
             slow_timer: None,
             watch: None,
@@ -1356,7 +1359,7 @@ impl Pane {
             let is_dir = entry.is_dir();
             let name = tab.listing.name_utf16(entry);
 
-            let path_arg = if local && !is_dir && crate::icons::has_per_file_icon(name) {
+            let path_arg = if local && crate::icons::per_file_icon_allowed(name, entry.attrs) {
                 full_path.clear();
                 full_path.extend_from_slice(&tab.path_display);
                 if full_path.last() != Some(&u16::from(b'\\')) {
@@ -1368,7 +1371,7 @@ impl Pane {
                 None
             };
             let icon_y = y + (row_h - theme.icon_size) / 2;
-            match icons.row_icon(name, is_dir, path_arg) {
+            match icons.row_icon(name, entry.attrs, path_arg) {
                 RowIcon::System(list, index) => list.draw(dc, index, name_col.left, icon_y),
                 RowIcon::File(icon) => icon.draw(dc, name_col.left, icon_y, theme.icon_size),
                 RowIcon::None => {}
