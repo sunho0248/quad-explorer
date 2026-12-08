@@ -221,9 +221,10 @@ At 10,000 entries the two Win32 calls are within noise of each other (an earlier
   job leaves its blocking call so a cancel that lands right before a kernel call is never lost.
   At most one outstanding worker is admitted per network server (UNC server name or
   `DRIVE_REMOTE` mapped drive), capped at 4 distinct servers total; additional requests to a
-  server whose worker is already active or stalled reuse its single pending slot rather than
-  spawning another worker, so one unresponsive server can occupy at most 1 of the 4 network
-  slots while healthy servers proceed. When all 4 slots are occupied by distinct slow servers,
+  server whose worker is already active or stalled are queued per pane on that server's worker
+  (replacing only the same pane's superseded pending request, while serving distinct panes in
+  order), so one unresponsive server can occupy at most 1 of the 4 network slots while healthy
+  servers proceed. When all 4 slots are occupied by distinct slow servers,
   new requests to a 5th server fail fast with "server not responding". If a call still does not
   return within 2 s the pane shows "connecting to \\server…" with a cancel button, and on
   shutdown workers still stuck past a bounded grace period are detached rather than hanging exit.

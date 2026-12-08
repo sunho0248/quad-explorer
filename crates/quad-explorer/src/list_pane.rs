@@ -210,6 +210,23 @@ impl Pane {
         Some(self.scroll_sync(theme))
     }
 
+    /// Handles a `Cancelled` event for this pane: ignores superseded generations, and clears
+    /// the loading state for the current generation so a pane can never get stuck on "Loading...".
+    pub fn apply_cancelled(&mut self, generation: u64, theme: &Theme) -> Option<ScrollSync> {
+        if generation != self.generation {
+            return None;
+        }
+        self.loading = false;
+        self.cancel = None;
+        self.error_text = Some(
+            "Load cancelled (press F5 to retry)"
+                .encode_utf16()
+                .collect(),
+        );
+        self.full_repaint = true;
+        Some(self.scroll_sync(theme))
+    }
+
     pub fn set_active(&mut self, active: bool) -> bool {
         if self.active != active {
             self.active = active;

@@ -324,9 +324,10 @@ struct NetWorkerEntry {
     slot: Arc<NetWorkerSlot>,
     server_key: Vec<u16>,
     current_cancel: CancelToken,
-    /// Single pending replacement job for this same server; repeated refreshes replace this slot
-    /// instead of spawning additional workers for an unresponsive server.
-    pending: Option<LoadJob>,
+    /// FIFO queue of pending requests for this server with at most ONE pending job per `pane_id`.
+    /// A new request from the same pane replaces only that pane's superseded pending job; requests
+    /// from distinct panes are all served in order by this server's single worker.
+    pending: VecDeque<LoadJob>,
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -499,15 +500,23 @@ impl IoPool {
     ) {
         let mut entries = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Per-server admission (§2.2): if this server already has an outstanding worker, reuse its
-        // single pending slot instead of spawning another worker thread for the same slow server.
+        // Per-server admission (§2.2): if this server already has an outstanding worker, queue at
+        // most one pending request per pane on that worker (replacing only the same pane's
+        // superseded pending job so other panes' requests are never dropped).
         if let Some(existing) = entries.iter_mut().find(|e| e.server_key == server_key) {
-            let replaced = existing.pending.replace(LoadJob {
+            let new_job = LoadJob {
                 pane_id,
                 generation,
                 path,
                 cancel,
-            });
+            };
+            let replaced =
+                if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
+                    Some(std::mem::replace(slot, new_job))
+                } else {
+                    existing.pending.push_back(new_job);
+                    None
+                };
             drop(entries);
             if let Some(old_pending) = replaced {
                 old_pending.cancel.cancel();
@@ -595,12 +604,12 @@ impl IoPool {
                     &hooks,
                 );
 
-                // Under the `net_workers` lock, either pick up the single pending replacement job
-                // for this same server or atomically remove our slot and exit.
+                // Under the `net_workers` lock, either pop the next queued per-pane job for this
+                // same server or atomically remove our slot and exit.
                 let next_job = {
                     let mut list = net_workers_ref.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(pos) = list.iter().position(|e| e.slot.id == slot_worker.id) {
-                        if let Some(next) = list[pos].pending.take() {
+                        if let Some(next) = list[pos].pending.pop_front() {
                             list[pos].current_cancel = next.cancel.clone();
                             Some(next)
                         } else {
@@ -635,7 +644,7 @@ impl IoPool {
                     slot,
                     server_key,
                     current_cancel: cancel,
-                    pending: None,
+                    pending: VecDeque::new(),
                 });
             }
             Err(e) => {
@@ -694,7 +703,7 @@ impl Drop for IoPool {
         };
         for entry in &mut net_entries {
             entry.current_cancel.cancel();
-            if let Some(pending) = entry.pending.take() {
+            for pending in entry.pending.drain(..) {
                 pending.cancel.cancel();
             }
         }
@@ -1459,6 +1468,127 @@ mod tests {
         *lock.lock().unwrap() = true;
         cvar.notify_all();
         drop(pool);
+    }
+
+    /// Regression test: holding pane A on a server while panes B and C submit folders on that same
+    /// server must keep a single worker for the server, serve A, B, and C in order without C
+    /// dropping B's request, and only replace a pending request when superseded by the SAME pane.
+    #[test]
+    fn multiple_panes_on_same_server_all_receive_their_own_listings() {
+        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        let dir_a = TempDir::create("qx-same-srv-a");
+        for i in 0..3usize {
+            let _ = std::fs::File::create_new(dir_a.0.join(format!("a_{i}.txt"))).unwrap();
+        }
+        let dir_b = TempDir::create("qx-same-srv-b");
+        for i in 0..5usize {
+            let _ = std::fs::File::create_new(dir_b.0.join(format!("b_{i}.txt"))).unwrap();
+        }
+        let dir_c = TempDir::create("qx-same-srv-c");
+        for i in 0..7usize {
+            let _ = std::fs::File::create_new(dir_c.0.join(format!("c_{i}.txt"))).unwrap();
+        }
+
+        let real_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let real_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let real_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+
+        let unc_a = WidePath::from_str_path("\\\\shared-server\\a").unwrap();
+        let unc_b_old = WidePath::from_str_path("\\\\shared-server\\b_old").unwrap();
+        let unc_b = WidePath::from_str_path("\\\\shared-server\\b").unwrap();
+        let unc_c = WidePath::from_str_path("\\\\shared-server\\c").unwrap();
+
+        let a_entered = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let a_entered_hook = Arc::clone(&a_entered);
+        let release_a_hook = Arc::clone(&release_a);
+        let unc_a_m = unc_a.clone();
+        let unc_b_m = unc_b.clone();
+        let unc_c_m = unc_c.clone();
+
+        let open_hook: OpenHook = Arc::new(move |path, _cancel| {
+            if *path == unc_a_m {
+                a_entered_hook.wait();
+                release_a_hook.wait();
+                let cstr = real_a.extended_cstr().unwrap();
+                return Some(open_directory_for_listing(&cstr));
+            }
+            if *path == unc_b_m {
+                let cstr = real_b.extended_cstr().unwrap();
+                return Some(open_directory_for_listing(&cstr));
+            }
+            if *path == unc_c_m {
+                let cstr = real_c.extended_cstr().unwrap();
+                return Some(open_directory_for_listing(&cstr));
+            }
+            panic!("unexpected path opened: {}", path.to_lossy_utf8());
+        });
+
+        {
+            let pool = pool_with_hooks(
+                1,
+                TestHooks {
+                    batch_hook: None,
+                    open_hook: Some(open_hook),
+                    ..TestHooks::default()
+                },
+            );
+
+            // Start pane A (pane_id=1) on `shared-server` and hold it inside open_hook.
+            let _tok_a = pool.submit(1, 10, unc_a);
+            a_entered.wait();
+
+            // While A is running, submit pane B (gen 20), supersede pane B with gen 21, and
+            // submit pane C (gen 30) on the exact same server.
+            let _tok_b_old = pool.submit(2, 20, unc_b_old);
+            let _tok_b = pool.submit(2, 21, unc_b);
+            let _tok_c = pool.submit(3, 30, unc_c);
+
+            // Still at most ONE worker for `shared-server`, holding B(21) and C(30) pending.
+            {
+                let list = pool.net_workers.lock().unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].pending.len(), 2);
+            }
+
+            // Release A so the single server worker serves A, B(21), and C(30) in order.
+            release_a.wait();
+
+            let mut results = Vec::new();
+            let mut b_old_cancelled = false;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while results.len() < 3 && Instant::now() < deadline {
+                if let Some(ev) = pool.recv_timeout(Duration::from_millis(200)) {
+                    match ev {
+                        LoadEvent::Cancelled {
+                            pane_id: 2,
+                            generation: 20,
+                        } => b_old_cancelled = true,
+                        LoadEvent::Complete {
+                            pane_id,
+                            generation,
+                            chunk,
+                            ..
+                        } => results.push((pane_id, generation, chunk.len())),
+                        other => panic!("unexpected event: {other:?}"),
+                    }
+                }
+            }
+
+            assert!(
+                b_old_cancelled,
+                "superseded same-pane request B(20) must be cancelled"
+            );
+            assert_eq!(
+                results,
+                vec![(1, 10, 3), (2, 21, 5), (3, 30, 7)],
+                "all three panes must receive listings for their own current requests in order"
+            );
+        }
+
+        wait_counters_return_to(before, Duration::from_secs(2));
     }
 
     /// Verifies finished UNC worker threads are reaped immediately on completion: after several

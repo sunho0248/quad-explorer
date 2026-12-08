@@ -456,7 +456,16 @@ fn drain_io_events() {
                         syncs.push(s);
                     }
                 }
-                LoadEvent::Cancelled { .. } => {}
+                LoadEvent::Cancelled {
+                    pane_id,
+                    generation,
+                } => {
+                    if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
+                        && let Some(s) = p.apply_cancelled(generation, &app.theme)
+                    {
+                        syncs.push(s);
+                    }
+                }
             }
         }
     });
@@ -1211,6 +1220,27 @@ mod tests {
                     pump_pending_messages();
                 }
             }
+
+            // Verify `apply_cancelled` ignores superseded generations and clears loading state for
+            // the current generation so a pane never stays stuck on "Loading...".
+            APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut().unwrap();
+                let p = app.panes.first_mut().unwrap();
+                let cur_gen = p.begin_navigate(path_a.clone());
+                assert!(p.loading);
+                assert!(
+                    p.apply_cancelled(cur_gen.wrapping_sub(1), &app.theme)
+                        .is_none(),
+                    "superseded Cancelled must be ignored"
+                );
+                assert!(p.loading);
+                assert!(
+                    p.apply_cancelled(cur_gen, &app.theme).is_some(),
+                    "current-generation Cancelled must clear Loading state"
+                );
+                assert!(!p.loading);
+                assert!(p.error_text.is_some());
+            });
 
             // Explicitly destroy the main window and drain WM_DESTROY / WM_QUIT.
             drop(main_win);
