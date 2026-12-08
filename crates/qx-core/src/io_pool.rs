@@ -18,8 +18,12 @@ use qx_win::{OwnedThread, WinError, WinHandle};
 use crate::watcher::WatchOpenHook;
 use crate::{DeltaUpdate, Error, Listing, Watch, WatchRegistrar, WidePath};
 
-/// Default fixed local worker count per docs/architecture.md §2.2.
+/// Default maximum concurrent local I/O workers (1 permanent + 1 elastic on-demand worker that
+/// self-reaps when idle so idle process thread count stays within budget B6 <= 6).
 pub const DEFAULT_IO_WORKERS: usize = 2;
+
+/// Idle duration after which an elastic burst local worker self-reaps cleanly.
+const ELASTIC_LOCAL_IDLE_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// Maximum concurrent network/remote-drive workers across distinct servers (at most 1 per server,
 /// capped at 4 total per docs/architecture.md §2.2).
@@ -326,12 +330,20 @@ struct SharedQueue {
 struct QueueInner {
     pending: VecDeque<LoadJob>,
     active_tokens: Vec<CancelToken>,
+    idle_local_workers: usize,
+    live_local_workers: usize,
     shutdown: bool,
 }
 
 struct LocalWorkerSlot {
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<OwnedThread<()>>,
+}
+
+struct ElasticWorkerSlot {
+    id: u64,
+    done: (Mutex<bool>, Condvar),
+    handle: Mutex<Option<OwnedThread<()>>>,
 }
 
 struct NetWorkerSlot {
@@ -406,6 +418,10 @@ impl Default for TestHooks {
 pub struct IoPool {
     queue: Arc<SharedQueue>,
     workers: Vec<LocalWorkerSlot>,
+    max_local_workers: usize,
+    elastic_idle_timeout: Duration,
+    elastic_workers: Arc<Mutex<Vec<Arc<ElasticWorkerSlot>>>>,
+    next_elastic_id: AtomicU64,
     net_workers: Arc<Mutex<Vec<NetWorkerEntry>>>,
     next_net_id: AtomicU64,
     tx: mpsc::Sender<LoadEvent>,
@@ -415,14 +431,17 @@ pub struct IoPool {
 }
 
 impl IoPool {
-    /// Creates an I/O pool with `worker_count` fixed local threads and a `notify_ui` callback
-    /// invoked after each `LoadEvent` is enqueued (e.g. `PostMessageW(hwnd, WM_APP_LOADED, 0, 0)`).
+    /// Creates an I/O pool with 1 permanent local thread and up to `worker_count - 1` elastic
+    /// on-demand local workers (self-reaping after 1 s idle so idle thread count stays within B6).
     pub fn new(
         worker_count: usize,
         notify_ui: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        let max_w = worker_count.max(1);
         Self::build(
-            worker_count,
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
             Arc::new(notify_ui),
             TestHooks::default(),
             OwnedThread::spawn,
@@ -436,8 +455,11 @@ impl IoPool {
         notify_ui: impl Fn() + Send + Sync + 'static,
         hooks: IoTestHooks,
     ) -> Result<Self, Error> {
+        let max_w = worker_count.max(1);
         Self::build(
-            worker_count,
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
             Arc::new(notify_ui),
             TestHooks {
                 batch_hook: hooks.batch_hook,
@@ -469,7 +491,9 @@ impl IoPool {
     }
 
     fn build<S>(
-        worker_count: usize,
+        fixed_workers: usize,
+        max_local_workers: usize,
+        elastic_idle_timeout: Duration,
         notify_ui: WakeCallback,
         hooks: TestHooks,
         mut spawner: S,
@@ -477,11 +501,14 @@ impl IoPool {
     where
         S: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> io::Result<OwnedThread<()>>,
     {
-        let count = worker_count.max(1);
+        let count = fixed_workers.max(1);
+        let max_local = max_local_workers.max(count);
         let queue = Arc::new(SharedQueue {
             jobs: Mutex::new(QueueInner {
                 pending: VecDeque::new(),
                 active_tokens: Vec::new(),
+                idle_local_workers: 0,
+                live_local_workers: count,
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -533,6 +560,10 @@ impl IoPool {
         Ok(Self {
             queue,
             workers,
+            max_local_workers: max_local,
+            elastic_idle_timeout,
+            elastic_workers: Arc::new(Mutex::new(Vec::new())),
+            next_elastic_id: AtomicU64::new(1),
             net_workers: Arc::new(Mutex::new(Vec::new())),
             next_net_id: AtomicU64::new(1),
             tx,
@@ -599,10 +630,87 @@ impl IoPool {
             kind,
             cancel: cancel.clone(),
         };
-        let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending.push_back(job);
-        self.queue.wake.notify_one();
+        let should_spawn_elastic = {
+            let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending.push_back(job);
+            let need_more = !guard.shutdown
+                && guard.idle_local_workers == 0
+                && guard.live_local_workers < self.max_local_workers;
+            if need_more {
+                guard.live_local_workers += 1;
+            }
+            self.queue.wake.notify_one();
+            need_more
+        };
+        if should_spawn_elastic {
+            self.spawn_elastic_local_worker();
+        }
         cancel
+    }
+
+    fn spawn_elastic_local_worker(&self) {
+        let id = self.next_elastic_id.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(ElasticWorkerSlot {
+            id,
+            done: (Mutex::new(false), Condvar::new()),
+            handle: Mutex::new(None),
+        });
+        let slot_w = Arc::clone(&slot);
+        let elastic_ref = Arc::clone(&self.elastic_workers);
+        let queue = Arc::clone(&self.queue);
+        let tx = self.tx.clone();
+        let notify = Arc::clone(&self.notify_ui);
+        let hooks = self.hooks.clone();
+        let idle_timeout = self.elastic_idle_timeout;
+
+        let mut list_guard = self
+            .elastic_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut handle_guard = slot.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let name = format!("qx-io-burst-{id}");
+        match OwnedThread::spawn(name, move || {
+            struct ElasticDoneGuard(Arc<ElasticWorkerSlot>);
+            impl Drop for ElasticDoneGuard {
+                fn drop(&mut self) {
+                    let (lock, cvar) = &self.0.done;
+                    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *finished = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_guard = ElasticDoneGuard(Arc::clone(&slot_w));
+
+            elastic_worker_loop(&queue, &tx, &notify, &hooks, idle_timeout);
+
+            {
+                let mut list = elastic_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = list.iter().position(|s| s.id == slot_w.id) {
+                    list.swap_remove(pos);
+                }
+            }
+            if let Some(self_t) = slot_w
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                self_t.finish_self();
+            }
+        }) {
+            Ok(thread) => {
+                *handle_guard = Some(thread);
+                drop(handle_guard);
+                list_guard.push(slot);
+            }
+            Err(err) => {
+                drop(handle_guard);
+                drop(list_guard);
+                let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
+                log::warn!("failed to spawn elastic local I/O worker: {err}");
+            }
+        }
     }
 
     /// Removes and cancels any queued pending requests belonging to `pane_id` (and prunes any
@@ -880,6 +988,14 @@ impl Drop for IoPool {
         }
         self.queue.wake.notify_all();
 
+        let elastic_slots = {
+            let mut guard = self
+                .elastic_workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+
         // 2. Drain and cancel all active and pending network jobs as well.
         let mut net_entries = {
             let mut guard = self.net_workers.lock().unwrap_or_else(|e| e.into_inner());
@@ -923,6 +1039,39 @@ impl Drop for IoPool {
                 } else {
                     log::warn!(
                         "detaching local I/O worker still blocked in kernel call during shutdown"
+                    );
+                    thread.detach_stuck();
+                }
+            }
+        }
+
+        for slot in &elastic_slots {
+            let (lock, cvar) = &slot.done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(Duration::from_millis(25));
+                let (next, _) = cvar
+                    .wait_timeout(finished, step)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+                if !*finished {
+                    for tok in &active_local {
+                        let _ = tok.retry_cancel_io();
+                    }
+                }
+            }
+            let is_done = *finished;
+            drop(finished);
+            if let Some(thread) = slot.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if is_done {
+                    let _ = thread.join();
+                } else {
+                    log::warn!(
+                        "detaching elastic local I/O worker still blocked in kernel call during shutdown"
                     );
                     thread.detach_stuck();
                 }
@@ -994,9 +1143,72 @@ fn worker_loop(
                     break Some(j);
                 }
                 if guard.shutdown {
+                    guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
                     break None;
                 }
+                guard.idle_local_workers += 1;
                 guard = queue.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard.idle_local_workers = guard.idle_local_workers.saturating_sub(1);
+            }
+        };
+
+        let Some(job) = job else {
+            return;
+        };
+
+        let tok_ref = job.cancel.clone();
+        execute_job(job, self_thread.as_ref(), &mut buf, tx, notify_ui, hooks);
+
+        let mut guard = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .active_tokens
+            .iter()
+            .position(|t| Arc::ptr_eq(&t.state, &tok_ref.state))
+        {
+            guard.active_tokens.swap_remove(pos);
+        }
+    }
+}
+
+fn elastic_worker_loop(
+    queue: &SharedQueue,
+    tx: &mpsc::Sender<LoadEvent>,
+    notify_ui: &WakeCallback,
+    hooks: &TestHooks,
+    idle_timeout: Duration,
+) {
+    let self_thread = match WinHandle::open_current_thread() {
+        Ok(h) => Some(Arc::new(h)),
+        Err(e) => {
+            log::warn!("OpenThread for elastic I/O worker failed: {e}");
+            None
+        }
+    };
+    let mut buf = vec![0u64; DIR_BUFFER_U64_LEN];
+
+    loop {
+        let job = {
+            let mut guard = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waited_idle = false;
+            loop {
+                if let Some(j) = guard.pending.pop_front() {
+                    guard.active_tokens.push(j.cancel.clone());
+                    break Some(j);
+                }
+                if guard.shutdown || waited_idle {
+                    guard.live_local_workers = guard.live_local_workers.saturating_sub(1);
+                    break None;
+                }
+                guard.idle_local_workers += 1;
+                let (next, res) = queue
+                    .wake
+                    .wait_timeout(guard, idle_timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                guard.idle_local_workers = guard.idle_local_workers.saturating_sub(1);
+                if res.timed_out() {
+                    waited_idle = true;
+                }
             }
         };
 
@@ -1330,6 +1542,7 @@ fn execute_job(
                     },
                 );
             } else {
+                chunk.shrink_to_fit();
                 send_event(
                     tx,
                     notify_ui,
@@ -1404,7 +1617,16 @@ mod tests {
     }
 
     fn pool_with_hooks(workers: usize, hooks: TestHooks) -> IoPool {
-        IoPool::build(workers, Arc::new(|| {}), hooks, OwnedThread::spawn).unwrap()
+        let max_w = workers.max(1);
+        IoPool::build(
+            1,
+            max_w,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
+            Arc::new(|| {}),
+            hooks,
+            OwnedThread::spawn,
+        )
+        .unwrap()
     }
 
     fn wait_counters_return_to(expected: qx_win::LiveCounters, timeout: Duration) {
@@ -2192,20 +2414,115 @@ mod tests {
 
         let spawned = AtomicUsize::new(0);
         let t0 = Instant::now();
-        let res = IoPool::build(2, Arc::new(|| {}), TestHooks::default(), |name, f| {
-            let idx = spawned.fetch_add(1, Ordering::AcqRel);
-            if idx == 1 {
-                Err(io::Error::from_raw_os_error(8)) // ERROR_NOT_ENOUGH_MEMORY
-            } else {
-                OwnedThread::spawn(name, f)
-            }
-        });
+        let res = IoPool::build(
+            2,
+            2,
+            ELASTIC_LOCAL_IDLE_TIMEOUT,
+            Arc::new(|| {}),
+            TestHooks::default(),
+            |name, f| {
+                let idx = spawned.fetch_add(1, Ordering::AcqRel);
+                if idx == 1 {
+                    Err(io::Error::from_raw_os_error(8)) // ERROR_NOT_ENOUGH_MEMORY
+                } else {
+                    OwnedThread::spawn(name, f)
+                }
+            },
+        );
 
         assert!(res.is_err(), "second worker spawn failure must return Err");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "constructor hung instead of waking started worker on spawn failure"
         );
+
+        wait_counters_return_to(before, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn elastic_local_worker_runs_concurrent_jobs_and_reaps_to_one_idle_worker() {
+        let _lock = lock_counters();
+        let before = qx_win::LiveCounters::snapshot();
+        let dir_a = TempDir::create("qx-elastic-a");
+        let dir_b = TempDir::create("qx-elastic-b");
+        for i in 0..4usize {
+            let _ = std::fs::File::create_new(dir_a.0.join(format!("a_{i}.txt"))).unwrap();
+            let _ = std::fs::File::create_new(dir_b.0.join(format!("b_{i}.txt"))).unwrap();
+        }
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+
+        let a_entered = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let a_entered_h = Arc::clone(&a_entered);
+        let release_a_h = Arc::clone(&release_a);
+        let path_a_m = path_a.clone();
+
+        let open_hook: OpenHook = Arc::new(move |p, _| {
+            if *p == path_a_m {
+                a_entered_h.wait();
+                release_a_h.wait();
+            }
+            None
+        });
+
+        {
+            let pool = IoPool::build(
+                1,
+                2,
+                Duration::from_millis(80),
+                Arc::new(|| {}),
+                TestHooks {
+                    open_hook: Some(open_hook),
+                    ..TestHooks::default()
+                },
+                OwnedThread::spawn,
+            )
+            .unwrap();
+
+            // At rest, only 1 permanent local worker exists.
+            assert_eq!(qx_win::LiveCounters::snapshot().threads, before.threads + 1);
+
+            // Hold permanent worker on dir_a; submitting dir_b spawns the elastic 2nd local worker
+            // so dir_b completes immediately without waiting for dir_a!
+            let _tok_a = pool.submit(0, 1, path_a);
+            a_entered.wait();
+            let _tok_b = pool.submit(1, 2, path_b);
+            let ev_b = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                ev_b,
+                LoadEvent::Complete {
+                    pane_id: 1,
+                    generation: 2,
+                    ..
+                }
+            ));
+
+            release_a.wait();
+            let ev_a = pool.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                ev_a,
+                LoadEvent::Complete {
+                    pane_id: 0,
+                    generation: 1,
+                    ..
+                }
+            ));
+
+            // After the 80 ms elastic idle timeout, the burst worker self-reaps back to 1 thread.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if qx_win::LiveCounters::snapshot().threads == before.threads + 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                qx_win::LiveCounters::snapshot().threads,
+                before.threads + 1,
+                "elastic burst worker must self-reap back to 1 idle worker"
+            );
+        }
 
         wait_counters_return_to(before, Duration::from_secs(2));
     }

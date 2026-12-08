@@ -99,6 +99,13 @@ impl Listing {
         self.keys.clear();
     }
 
+    /// Trims excess vector capacity after batch enumeration completes to minimize idle private bytes.
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.keys.shrink_to_fit();
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()

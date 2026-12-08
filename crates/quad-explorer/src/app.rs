@@ -42,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::list_pane::{
-    PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile, SLOW_NET_TIMER_ID,
-    compute_nav_rects,
+    NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
+    SLOW_NET_TIMER_ID,
 };
 use crate::notify::{
     NmGoUp, NmPaneActivated, NmRowActivated, PaneNotifyAction, QXN_GO_UP, QXN_PANE_ACTIVATED,
@@ -379,7 +379,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         let first_tab = Tab::new(next_tab_id, path.clone(), tab_use_seq);
         next_tab_id += 1;
         let win_rc = to_win_rect(r);
-        let nav = compute_nav_rects((win_rc.right - win_rc.left).max(0), &theme);
+        let nav_metrics = NavBarMetrics::from_theme(&theme);
         // SAFETY: `address_edit_wndproc` and `theme.font` stay valid for the lifetime of the pane.
         let mut pane = unsafe {
             Pane::create(
@@ -388,7 +388,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
                 win_rc,
                 first_tab,
                 idx == 0,
-                nav.address_edit,
+                nav_metrics,
                 theme.font.as_raw(),
                 address_edit_wndproc,
             )?
@@ -455,10 +455,11 @@ pub fn run(config: StartupConfig) -> Result<(), WinError> {
 fn switch_layout(new_mode: LayoutMode) {
     struct LayoutPlan {
         main_hwnd: HWND,
+        nav_metrics: NavBarMetrics,
         edit_font: windows::Win32::Graphics::Gdi::HFONT,
         to_hide: Vec<HWND>,
         to_show: Vec<HWND>,
-        to_create: Vec<(usize, Tab, RECT, RECT)>,
+        to_create: Vec<(usize, Tab, RECT)>,
     }
 
     let plan = APP.with_borrow_mut(|slot| {
@@ -509,8 +510,7 @@ fn switch_layout(new_mode: LayoutMode) {
                 .unwrap_or_else(WidePath::default_start_dir);
             let tab = app.next_tab(path);
             let rc = to_win_rect(geom.panes.get(idx).copied().unwrap_or_default());
-            let edit_rc = compute_nav_rects((rc.right - rc.left).max(0), &app.theme).address_edit;
-            to_create.push((id, tab, rc, edit_rc));
+            to_create.push((id, tab, rc));
         }
 
         if app.active_pane >= target_count {
@@ -522,6 +522,7 @@ fn switch_layout(new_mode: LayoutMode) {
 
         Some(LayoutPlan {
             main_hwnd: app.main_hwnd,
+            nav_metrics: NavBarMetrics::from_theme(&app.theme),
             edit_font: app.theme.font.as_raw(),
             to_hide,
             to_show,
@@ -554,7 +555,7 @@ fn switch_layout(new_mode: LayoutMode) {
     // Lazily create any never-created pane slots OUTSIDE `APP` borrow, reusing `app.theme.font`
     // directly (zero temporary GDI allocation, zero `SendMessageW` inside `APP` borrow).
     let mut created = Vec::with_capacity(plan.to_create.len());
-    for (id, tab, rc, edit_rc) in plan.to_create {
+    for (id, tab, rc) in plan.to_create {
         // SAFETY: `address_edit_wndproc` and `plan.edit_font` stay valid for the app's lifetime.
         match unsafe {
             Pane::create(
@@ -563,7 +564,7 @@ fn switch_layout(new_mode: LayoutMode) {
                 rc,
                 tab,
                 false,
-                edit_rc,
+                plan.nav_metrics,
                 plan.edit_font,
                 address_edit_wndproc,
             )
@@ -2105,6 +2106,34 @@ mod tests {
                         .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
                 })
             }));
+
+            // Verify first-show address bar EDIT never overlaps the right-aligned item-count text
+            // (must account for the `WS_VSCROLL` width before any manual resize).
+            APP.with_borrow(|slot| {
+                let app = slot.as_ref().unwrap();
+                for pane in &app.panes {
+                    let nav = crate::list_pane::compute_nav_rects(pane.client_w, &app.theme);
+                    let mut edit_win_rc = RECT::default();
+                    let mut pane_top_left = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                    // SAFETY: Valid owned HWNDs.
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                            pane.edit_hwnd(),
+                            &mut edit_win_rc,
+                        );
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(
+                            pane.hwnd(),
+                            &mut pane_top_left,
+                        );
+                    }
+                    let edit_right_in_client = edit_win_rc.right - pane_top_left.x;
+                    assert!(
+                        edit_right_in_client <= nav.status.left,
+                        "address bar overlaps status text on first show: edit_right={edit_right_in_client}, status_left={}",
+                        nav.status.left
+                    );
+                }
+            });
 
             let modes = [
                 LayoutMode::Single,

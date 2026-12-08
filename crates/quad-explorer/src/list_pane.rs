@@ -90,6 +90,26 @@ pub struct NavBarRects {
     pub status: RECT,
 }
 
+/// Plain-value DPI metrics used to lay out the pane navigation bar without borrowing `Theme`.
+#[derive(Debug, Clone, Copy)]
+pub struct NavBarMetrics {
+    pub dpi: u32,
+    pub tab_bar_height: i32,
+    pub header_height: i32,
+    pub nav_btn_w: i32,
+}
+
+impl NavBarMetrics {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            dpi: theme.dpi,
+            tab_bar_height: theme.tab_bar_height,
+            header_height: theme.header_height,
+            nav_btn_w: theme.nav_btn_w,
+        }
+    }
+}
+
 /// Semantic click target inside a pane's client area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneHit {
@@ -161,7 +181,7 @@ impl Pane {
         rect: RECT,
         first_tab: Tab,
         active: bool,
-        edit_rect: RECT,
+        nav_metrics: NavBarMetrics,
         edit_font: windows::Win32::Graphics::Gdi::HFONT,
         edit_wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     ) -> Result<Self, WinError> {
@@ -182,6 +202,11 @@ impl Pane {
         let client = get_client_rect(window.hwnd());
         let client_w = (client.right - client.left).max(0);
         let client_h = (client.bottom - client.top).max(0);
+
+        // Compute `address_edit` from the actual client width (excluding `WS_VSCROLL`), so it
+        // never overlaps the right-aligned item-count text on first show.
+        let nav = compute_nav_rects_from_metrics(client_w, nav_metrics);
+        let edit_rect = nav.address_edit;
 
         let edit_class = WideCString::new("EDIT")?;
         let init_text = WideCString::from_utf16(&first_tab.path_display)
@@ -1258,9 +1283,13 @@ impl Drop for Pane {
 }
 
 pub fn compute_nav_rects(client_w: i32, theme: &Theme) -> NavBarRects {
-    let top = theme.tab_bar_height + 3;
-    let bottom = (theme.header_height - 4).max(top + 1);
-    let bw = theme.nav_btn_w;
+    compute_nav_rects_from_metrics(client_w, NavBarMetrics::from_theme(theme))
+}
+
+pub fn compute_nav_rects_from_metrics(client_w: i32, metrics: NavBarMetrics) -> NavBarRects {
+    let top = metrics.tab_bar_height + 3;
+    let bottom = (metrics.header_height - 4).max(top + 1);
+    let bw = metrics.nav_btn_w;
     let gap = 2;
 
     let back = RECT {
@@ -1282,7 +1311,7 @@ pub fn compute_nav_rects(client_w: i32, theme: &Theme) -> NavBarRects {
         bottom,
     };
 
-    let status_w = qx_win::user::scale_for_dpi(76, theme.dpi).min((client_w / 4).max(0));
+    let status_w = qx_win::user::scale_for_dpi(88, metrics.dpi).min((client_w / 4).max(0));
     let status = RECT {
         left: (client_w - status_w - 4).max(up.right + 4),
         top,
