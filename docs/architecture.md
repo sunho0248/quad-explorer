@@ -3,20 +3,21 @@
 Status: design for the MVP, step 1 of the project. Numbers come from the spike in
 [`spikes/ui-bench`](../spikes/ui-bench) on one test PC: Intel Core i5-12400
 (6 cores / 12 threads), 16 GB RAM, NVMe SSD, Windows 11 Home build 26300, 75 Hz
-display at 100 % scaling. Release builds, warm file cache, medians of repeated runs.
+display at 100 % scaling. Release builds, warm file cache, medians of repeated runs, whole-machine
+CPU load below 25 % before every timed run. Each table states its own conditions.
 
 ## 요약 (owner summary)
 
 - **UI는 Win32(`windows` crate) + 직접 그리는 가상화 리스트(GDI 백버퍼, 스크롤 시 블릿 후 새로 드러난 줄만 그림)로 결정했습니다.**
-  이 PC에서 4개 창 x 1만 행 기준으로 첫 화면까지 73 ms, 메모리(private) 10 MB, 스레드 4개, 핸들 130개, 유휴 CPU 0, 스크롤 75 fps(끊김 0, CPU 16 %)였습니다.
-  egui는 180–390 MB에 255–376 ms, Slint는 198 MB에 349 ms, Direct2D(GPU)는 43 MB에 핸들 758개였습니다. GPU를 쓰는 방식은 그래픽 드라이버가 프로세스에 올라오기 때문에 무겁고, 우리가 통제할 수 없는 핸들과 스레드가 많아집니다.
-  시스템 ListView 컨트롤도 GDI만큼 가볍지만 시작이 2배 느리고(152 ms) 한 줄 단위로만 스크롤되어 대안으로만 남겨둡니다.
+  이 PC에서 4개 창 x 1만 행 기준으로 첫 화면까지 81 ms(첫 프레임 표시 후 화면 합성까지, 모든 후보를 같은 시점으로 측정, 7회 중앙값, 백그라운드 CPU 부하 25 % 미만에서 측정), 메모리(private) 10 MB, 스레드 4개, 핸들 131개, 유휴 CPU 0, 스크롤 75 fps(끊김 0, CPU 17 %)였습니다.
+  egui는 172–388 MB에 277–414 ms, Slint는 198 MB에 417 ms, Direct2D(GPU)는 43 MB에 142 ms, 핸들 759개였습니다. 시간 수치는 PC 부하에 민감합니다(부하 84–100 %인 QA 측정에서는 약 2배). 그래서 벤치마크는 부하가 높으면 측정을 거부합니다. GPU를 쓰는 방식은 그래픽 드라이버가 프로세스에 올라오기 때문에 무겁고, 우리가 통제할 수 없는 핸들과 스레드가 많아집니다.
+  시스템 ListView 컨트롤도 GDI만큼 가볍지만 시작이 약 2배 느리고(166 ms) 한 줄 단위로만 스크롤되어 대안으로만 남겨둡니다.
 - 대신 화면 낭독기 지원(UI Automation), 선택/키보드 처리를 직접 만들어야 하며, 이 작업은 구현 계획(PR 3)에 넣었습니다.
-- **파일 목록 읽기**는 `GetFileInformationByHandleEx`(10만 개 46 ms, `std::fs`는 77 ms)로 하고, 항상 UI 스레드 밖에서 읽습니다. 다른 폴더로 이동하면 바로 취소되며, 큰 폴더는 읽는 도중에도 정렬된 상태로 보여 줍니다.
-- **이름 정렬**은 Windows 탐색기와 같은 순서(`file2` < `file10`, 한글 포함)를 미리 만든 정렬 키로 처리합니다. 10만 개 기준 35 ms로, 일반 비교 방식(158 ms)보다 4.5배 빠르고 결과 순서는 100 % 같습니다.
+- **파일 목록 읽기**는 `GetFileInformationByHandleEx`(10만 개 47 ms, `std::fs`는 78 ms)로 하고, 항상 UI 스레드 밖에서 읽습니다. 다른 폴더로 이동하면 바로 취소되며, 큰 폴더는 읽는 도중에도 정렬된 상태로 보여 줍니다.
+- **이름 정렬**은 Windows 탐색기와 같은 순서(`file2` < `file10`, 한글 포함)를 미리 만든 정렬 키로 처리합니다. 10만 개 기준 37 ms로, 일반 비교 방식(161 ms)보다 4배 이상 빠르고, 테스트한 두 이름 세트에서는 결과 순서가 100 % 같았습니다.
 - **Windows 셸은 세 곳에서만, 필요할 때만** 씁니다. 파일 아이콘(크기 제한이 있는 캐시), 휴지통 삭제, 선택 메뉴인 "Windows 메뉴"입니다. 복사/이동/이름 바꾸기/새 폴더/영구 삭제는 모두 직접 구현합니다.
 - **누수 방지:** 모든 핸들과 COM 객체를 해제를 보장하는 래퍼 타입으로만 다루고, 직접 해제 호출은 clippy로 금지합니다. 캐시는 모두 상한이 있습니다. 탭과 폴더를 수천 번 열고 닫으면서 메모리, 핸들, GDI/USER 객체, 스레드 수가 늘지 않는지 확인하는 soak 테스트를 CI(짧게)와 로컬(24시간)에서 돌립니다.
-- **성능 목표(§5):** 시작 ≤ 120 ms, 1만 개 폴더 표시 ≤ 30 ms, 10만 개 폴더 첫 화면 ≤ 50 ms / 정렬 완료 ≤ 200 ms, 4개 창 유휴 메모리 ≤ 25 MB, 유휴 CPU 0입니다. 모두 자동으로 측정합니다.
+- **성능 목표(§5)는 실제 앱이 지켜야 할 목표치이고, 스파이크 결과가 아닙니다.** 시작 ≤ 120 ms, 1만 개 폴더 표시 ≤ 30 ms, 10만 개 폴더 첫 화면 ≤ 50 ms / 정렬 완료 ≤ 200 ms, 4개 창 유휴 메모리 ≤ 25 MB, 유휴 CPU 0입니다. 시간 목표에는 허용 오차가 있고, 모두 자동으로 측정합니다.
 - **MVP는 PR 5개로 나눕니다:** ① 뼈대·창 배치 ② 탭·주소창·키보드·변경 감지 ③ 열·정렬·큰 폴더·아이콘·접근성 ④ 파일 작업 ⑤ 설정·폴더 세트·세션 복원.
   외부 앱과의 드래그 앤 드롭, 미리보기, 검색, 압축 파일, 다크 모드 등은 MVP 범위에서 뺐습니다.
 - 측정 코드는 `spikes/ui-bench`에 있고, 같은 명령으로 다시 측정할 수 있습니다.
@@ -35,26 +36,43 @@ splitters and the list are drawn by us.
 
 Every candidate draws the same window: 1600x1000, 2x2 panes, each a 10,000-row list with three
 columns (name, size, modified). One row in three has a Korean name, and every tenth row is
-highlighted. Each app reports when its first frame is presented. The `bench` harness launches it
+highlighted. Startup is measured at the same point for every candidate: the first frame has been
+presented (EndDraw / EndPaint / buffer swap returned; for egui and Slint, whose callbacks run before
+the swap, that is the start of the second frame), and then `DwmFlush` has returned, meaning the
+compositor has run once with that frame. The `bench` harness launches it
 7 times for startup, then once for 10 s idle, then once with automatic scrolling (7 px per frame
 in all four panes at once, 750 measured frames). It reads the process counters from outside
 (`GetProcessMemoryInfo`, `GetProcessHandleCount`, `GetGuiResources`, a toolhelp thread count).
 
-| candidate | startup ms median (min) | idle CPU (ms per 10 s) | private MB | working set MB | handles | GDI | USER | threads | scroll fps (75 Hz) | p99 frame ms | janky frames /750 | CPU while scrolling (% of 1 core) |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Win32 + Direct2D (hardware) | 141 (122) | 0 | 42.5 | 47.0 | 758 | 9 | 12 | 16 | 75.0 | 15.2 | 0 | 34 |
-| Win32 + Direct2D (software target) | 82 (81) | 0 | 27.7 | 40.0 | 178 | 9 | 11 | 15 | 73.9 | 23.5 | 11 | 69 |
-| Win32 + GDI, full repaint per frame | 90 (72) | 0 | 10.4 | 19.2 | 130 | 14 | 10 | 4 | 73.9 | 24.4 | 11 | 55 |
-| **Win32 + GDI, blit scroll** | **73 (68)** | **0** | **10.3** | **19.2** | **130** | **14** | **10** | **4** | **75.0** | **15.7** | **0** | **16** |
-| Win32 + system virtual ListView (`LVS_OWNERDATA`)¹ | 152 (150) | 0 | 10.4 | 20.2 | 144 | 32 | 22 | 4 | 74.8 | 15.2 | 2 | 39 |
-| egui 0.38 + glow (OpenGL) | 255 (245) | 0 | 181.5 | 93.6 | 316 | 22 | 20 | 16 | 75.0 | 15.6 | 0 | 16 |
-| egui 0.38 + wgpu | 376 (367) | 0 | 387.7 | 138.3 | 406 | 18 | 23 | 19 | 59.9 | 27.3 | 189 | 12 |
-| Slint 1.19 (winit + femtovg/OpenGL) | 349 (337) | 0 | 197.8 | 100.3 | 318 | 16 | 18 | 22 | 61.3 | 18.1 | 0 | 23 |
+Conditions for the table below:
+- One run of the whole harness. Startup is the median (and minimum) of 7 launches; idle is one
+  10 s window after 3 s of settling; scrolling is one run of 750 frames. All runs used a warm
+  disk cache, because the executables had just been built and launched.
+- Before every launch the harness waits until whole-machine CPU load is below 25 % and refuses
+  to measure otherwise. The last column shows the highest load it saw. The test PC's own
+  resident apps (a network-drive service, a file indexer and the IDE) keep it at about 17–25 %,
+  which is 2–3 of the 12 logical cores.
+- A QA run made while the PC was at 84–100 % load got about twice the startup times (for example
+  169 ms instead of 73 ms for GDI at the earlier measuring point), late scroll frames, and an 85.6 ms enumeration instead of
+  46.7 ms. That is why the guard exists. Memory, handle, GDI/USER and idle-CPU counts matched.
+
+| candidate | startup ms, median of 7 (min) | idle CPU (ms per 10 s) | private MB | working set MB | handles | GDI | USER | threads | scroll fps (75 Hz) | p99 frame ms | janky frames /750 | CPU while scrolling (% of 1 core) | background CPU % (max, before launches) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Win32 + Direct2D (hardware) | 142 (131) | 16² | 42.5 | 47.0 | 759 | 9 | 12 | 16 | 74.9 | 16.6 | 1 | 38 | 23 |
+| Win32 + Direct2D (software target) | 100 (87) | 47² | 28.1 | 40.4 | 180 | 9 | 11 | 14 | 65.2 | 28.2 | 113 | 68 | 23 |
+| Win32 + GDI, full repaint per frame | 90 (79) | 0 | 10.4 | 19.2 | 131 | 14 | 10 | 4 | 72.2 | 26.0 | 29 | 54 | 24 |
+| **Win32 + GDI, blit scroll** | **81 (76)** | **0** | **10.4** | **19.2** | **131** | **14** | **10** | **4** | **75.0** | **16.6** | **0** | **17** | **20** |
+| Win32 + system virtual ListView (`LVS_OWNERDATA`)¹ | 166 (144) | 0 | 10.4 | 20.2 | 144 | 32 | 22 | 4 | 65.9 | 38.6 | 91 | 38 | 21 |
+| egui 0.38 + glow (OpenGL) | 277 (261) | 594² | 172.0 | 103.1 | 319 | 22 | 22 | 16 | 75.0 | 16.3 | 1 | 15 | 24 |
+| egui 0.38 + wgpu | 414 (400) | 0 | 387.6 | 138.2 | 407 | 18 | 23 | 19 | 59.9 | 27.6 | 191 | 13 | 25 |
+| Slint 1.19 (winit + femtovg/OpenGL) | 417 (401) | 0 | 197.7 | 100.4 | 320 | 16 | 18 | 22 | 61.3 | 18.3 | 0 | 25 | 23 |
 
 "Janky" means a frame interval above 1.5x the median. ¹ The ListView can only scroll in whole
-rows, so it scrolled one row (about 20 px) per frame instead of 7 px.
-Private bytes after the scroll test stayed within 3 MB of the idle value for every candidate
-(egui + glow dropped by 8 MB). The `bench` output, including that column, is reproducible with
+rows, so it scrolled one row (about 20 px) per frame instead of 7 px. ² In two earlier runs at the
+same commit, every candidate used 0 ms while idle. In this run, hardware Direct2D, software
+Direct2D and egui + glow did use CPU while idle. The cause was not investigated; the real app is
+held to 0 by budget B7. Private bytes after the scroll test stayed within 3 MB of the idle value
+for every candidate. The `bench` output, including that column, is reproducible with
 `spikes/ui-bench`.
 
 Korean names rendered correctly in every toolkit; this was checked on screenshots. egui needs its
@@ -63,18 +81,21 @@ Korean names rendered correctly in every toolkit; this was checked on screenshot
 ### 1.2 Why this choice
 
 - **Lighter.** The GPU-based stacks (egui, Slint, hardware Direct2D) load the graphics driver
-  into the process: 42–388 MB private bytes, 16–22 threads, 300–760 handles before showing a
-  single file. GDI uses 10 MB, 4 threads and 130 handles for the same window. For an app that
+  into the process: 42–388 MB private bytes, 16–22 threads, 319–759 handles before showing a
+  single file. GDI uses 10 MB, 4 threads and 131 handles for the same window. For an app that
   stays open for days next to everything else, that difference is the whole point.
-- **Faster startup.** 73 ms to the first frame, against 255–376 ms for egui and Slint. Graphics
-  device creation is a large part of that: the same Direct2D code starts 60 ms sooner on the
-  software target than on the hardware one, and app code cannot remove that cost.
+- **Faster startup.** 81 ms to the first composed frame, against 142 ms for hardware Direct2D,
+  166 ms for the ListView and 277–417 ms for egui and Slint. Graphics device creation is a large
+  part of the gap: the same Direct2D code starts 42 ms sooner on the software target than on the
+  hardware one, and app code cannot remove that cost. GDI with and without blit scrolling start
+  within run-to-run noise of each other (81 vs 90 ms); blitting only matters for scrolling. The
+  ranking was the same in all three runs made for this document.
 - **Smooth enough, and cheap.** Blit scrolling keeps up with the display (0 janky frames, p99
-  15.7 ms at 75 Hz) at 16 % of one core while four lists scroll at once. Full repaints are
+  16.6 ms at 75 Hz) at 17 % of one core while four lists scroll at once. Full repaints are
   heavier (55 %), so the list must repaint only what changed. That is a rule of the list widget,
   not a limit of GDI.
-- **Idle is 0 for everyone.** None of the candidates used CPU while idle, so idle CPU does not
-  decide anything. The budget in §5 still checks it.
+- **Idle CPU does not decide anything.** GDI, the ListView, egui + wgpu and Slint were at 0 in
+  every run, and the others were at 0 in two of three runs (note ²). Budget B7 checks the real app.
 - **Fewer things that can leak.** With GDI, the resources are a handful of fonts, brushes, a back-buffer
   bitmap and DCs that we create and wrap (§4). The GPU stacks hold hundreds of handles owned by the
   driver and the toolkit, outside our control and invisible to our soak checks.
@@ -82,18 +103,18 @@ Korean names rendered correctly in every toolkit; this was checked on screenshot
 Rejected:
 - **Direct2D (hardware):** fine visually, but 4x the memory, 6x the handles and 4x the threads of
   GDI for no gain a file list needs. The **software target** removes the driver but stays at
-  28 MB / 15 threads and is slower to scroll than GDI.
+  28 MB / 14 threads, starts later than GDI (100 ms) and scrolls worse.
 - **egui:** immediate mode rebuilds the whole UI on every input and keeps its own glyph atlas.
-  glow scrolls well, but it costs 180 MB and 255 ms startup, and its text input is egui's own
+  glow scrolls well, but it costs 172 MB and 277 ms startup, and its text input is egui's own
   widget rather than the system EDIT control (IME, clipboard and undo behave differently).
-- **egui + wgpu:** heaviest (388 MB) and missed vsync on this PC (60 fps on a 75 Hz display, 189
+- **egui + wgpu:** heaviest (388 MB) and missed vsync on this PC (60 fps on a 75 Hz display, 191
   janky frames).
-- **Slint:** a nice retained toolkit, but the same GPU cost (198 MB, 349 ms, 22 threads) and it
+- **Slint:** a nice retained toolkit, but the same GPU cost (198 MB, 417 ms, 22 threads) and it
   dropped to 61 fps here. Its software renderer was not measured because it cannot report frames,
   which this benchmark needs.
 - **System ListView:** as light as GDI, and it brings accessibility, keyboard handling and
-  rubber-band selection with it. But it started 2x slower (152 ms; not profiled), scrolls
-  only by whole rows, has no supported dark mode and limits how rows look. It
+  rubber-band selection with it. But it started about 2x slower (166 ms; not profiled), scrolls
+  only by whole rows (and in this run under load, unevenly: 91 janky frames), has no supported dark mode and limits how rows look. It
   stays the fallback if the custom list turns out too costly to build.
 
 What the choice costs us, and the plan for it:
@@ -108,33 +129,56 @@ What the choice costs us, and the plan for it:
   GDI back buffer (`IDWriteBitmapRenderTarget`) without a GPU device, behind the same five drawing
   calls (fill, line, text, icon, blit) that the list uses.
 
+### 1.3 Rules for window messages
+
+The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app follows:
+- Read only `NMHDR` from `lParam` first, after checking `lParam` is not null.
+- Check that `hwndFrom` is one of our own child windows. Match the window handle; the control
+  id alone is not enough.
+- Check that `code` is a known notification, and only then cast to the structure that belongs to
+  that code (for example `NMLVDISPINFOW` for `LVN_GETDISPINFOW`).
+- Validate everything taken from the message before use: output pointers non-null, buffer
+  capacity > 0 (and always leave room for the terminator), row and column indices within the
+  current model. An out-of-range index means "draw nothing", never a panic or an out-of-bounds
+  write.
+- Never hold a `RefCell` borrow of app state across a call that can re-enter the window procedure
+  (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`).
+
 ## 2. File system core
 
 **Decision: enumerate with `GetFileInformationByHandleEx(FileFullDirectoryInfo)` and a 64 KiB
 buffer, on worker threads, cancellable, shown incrementally. Sort by name with precomputed
-`LCMapStringEx` sort keys.** Measured with `spikes/ui-bench/fsbench` on a local NVMe folder,
-warm cache, names mixed Korean/English, each step the median of 5 runs:
+`LCMapStringEx` sort keys.** Measured with `spikes/ui-bench/fsbench` on a local NVMe folder that
+the run had just created (warm cache), names mixed Korean/English. Each step is the median of 5
+runs, and every run waited for background CPU load below 25 % (the highest seen was 25 %):
 
 | step | 10,000 entries (ms) | 100,000 entries (ms) |
 |---|---|---|
-| `std::fs::read_dir` + `metadata()` | 8.3 | 77.2 |
-| `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` | 4.0 | 51.6 |
-| **`GetFileInformationByHandleEx(FileFullDirectoryInfo)`, 64 KiB** | **3.6** | **45.7** |
-| sort with `StrCmpLogicalW` as comparator | 13.1 | 158.3 |
-| **build sort keys `LCMapStringEx(LCMAP_SORTKEY \| NORM_IGNORECASE \| SORT_DIGITSASNUMBERS)`** | **2.7** | **28.1** |
-| **sort indices by key (`memcmp`)** | **0.7** | **6.9** |
-| sort indices by size | 0.2 | 2.8 |
+| `std::fs::read_dir` + `metadata()` | 7.9 | 78.4 |
+| `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)` | 4.6 | 52.6 |
+| **`GetFileInformationByHandleEx(FileFullDirectoryInfo)`, 64 KiB** | **5.0** | **46.7** |
+| sort with `StrCmpLogicalW` as comparator | 12.5 | 161.1 |
+| **build sort keys `LCMapStringEx(LCMAP_SORTKEY \| NORM_IGNORECASE \| SORT_DIGITSASNUMBERS)`** | **3.2** | **28.7** |
+| **sort indices by key (`memcmp`)** | **0.7** | **8.1** |
+| sort indices by size | 0.2 | 3.2 |
+
+At 10,000 entries the two Win32 calls are within noise of each other (an earlier run gave
+4.0 / 3.6 ms). The handle-based call is ahead at 100,000 in every run.
 
 - `std::fs` was 1.7x slower here, and it also gives each name to us as an `OsString` (WTF-8),
   which would have to be converted back to UTF-16 for display. The handle-based call returns name,
   size, times and attributes for many entries per call into one buffer, with no per-entry
   allocation. `FindFirstFileExW` with large fetch is close behind and stays an acceptable fallback.
-- Key-based sorting gives **exactly** the `StrCmpLogicalW` order (verified: 100,000/100,000
-  positions match), which is the order Windows users know, at 35 ms total instead of 158 ms.
-  A re-sort after the keys exist takes 7 ms. Keys are built on the worker during enumeration,
+- On the two generated sets tested here (10,000 and 100,000 names of the forms
+  `보고서 N 최종.xlsx` and `photo_N.jpg`), key-based sorting gave exactly the `StrCmpLogicalW`
+  order (every position matched), at 37 ms total instead of 161 ms for 100,000 names. That proves
+  the speed, not general equivalence. Punctuation, mixed scripts, leading zeros and very long digit
+  runs were not tested. PR 3 adds a test that compares the two orders on a broader name corpus,
+  and any differences are documented.
+  A re-sort after the keys exist takes 8 ms. Keys are built on the worker during enumeration,
   so the UI thread only sorts indices.
-- A complete 100,000-entry folder is therefore enumerated, keyed and sorted in about 81 ms
-  off the UI thread, and a 10,000-entry folder in about 7 ms.
+- A complete 100,000-entry folder is therefore enumerated, keyed and sorted in about 84 ms
+  off the UI thread, and a 10,000-entry folder in about 9 ms.
 - Not measured here: cold cache (needs a reboot or admin rights to flush) and SMB shares (no NAS
   on the test PC). `xtask perf` takes a `--path` argument so both can be measured on real setups
   later.
@@ -147,7 +191,8 @@ warm cache, names mixed Korean/English, each step the median of 5 runs:
   No per-entry heap allocation.
 - Names stay **UTF-16 from the OS to the screen**. Windows returns UTF-16, GDI and DirectWrite take
   UTF-16; converting to `String` and back would cost time and break unpaired surrogates, which
-  NTFS allows. Conversion to UTF-8 happens only for logs and the settings file.
+  NTFS allows. Conversion to UTF-8 happens only for logs (lossy, with `U+FFFD`) and for the
+  settings and session files (lossless, see §7 "Config").
 - A pane shows a **view**: a `Vec<u32>` of indices into the listing, sorted and filtered.
   Re-sorting or filtering never touches the entries. Selection is a set of entry indices
   remapped by name on refresh.
@@ -196,10 +241,29 @@ warm cache, names mixed Korean/English, each step the median of 5 runs:
   as a delta (stat the changed names on the I/O pool, add/remove/update entries). If the buffer
   overflowed (`ERROR_NOTIFY_ENUM_DIR`, or a completion with 0 bytes) or more than 500 names
   changed, the folder is re-enumerated instead.
-- Guaranteed cleanup: the `Watch` type owns the handle, the `OVERLAPPED` and the buffer
-  together. Its `Drop` calls `CancelIoEx`, then waits for that I/O to complete
-  (`GetOverlappedResult(.., TRUE)`), then closes the handle, and only then frees the buffer.
-  Freeing the buffer while the kernel can still write into it is the classic watcher bug.
+- Guaranteed cleanup. The kernel owns the `OVERLAPPED` and the buffer until the completion
+  packet for that I/O has been **dequeued from the port**. Waiting with `GetOverlappedResult` is
+  not enough, because the packet stays queued and would later point at freed memory. So:
+  - Each watch is a `WatchSlot` (directory handle, `OVERLAPPED`, 64 KiB buffer, state) in a
+    `Box`, owned only by the watcher thread, so its address never moves. The completion key is
+    the slot id.
+  - What a pane holds is a `Watch` handle: just the id plus a sender. Dropping it sends
+    `Close(id)` to the watcher thread. Nothing is freed on the UI thread.
+  - On `Close(id)` the watcher marks the slot `Closing` (a completion for a closing slot is
+    never re-armed with another `ReadDirectoryChangesW`) and calls `CancelIoEx(handle, &ov)`.
+    If no read is pending (the slot is between a completion and its re-arm), the slot is freed
+    at once.
+  - Otherwise the slot stays pinned until `GetQueuedCompletionStatusEx` returns the packet for
+    that `OVERLAPPED`, whether it carries `ERROR_OPERATION_ABORTED` or real data. Only then does
+    the watcher close the directory handle and drop the slot (buffer included).
+  - Shutdown: `Close` for every slot, then keep dequeuing until no slot is left, then close the
+    port and join the thread.
+  - A debug live counter counts slots and pending reads.
+- Acceptance test (PR 2): a helper thread keeps creating, renaming and deleting files in a
+  folder. Meanwhile the test opens and closes 1,000 tabs on that folder and navigates panes in
+  and out of it, including closes that land while a notification is in flight. It passes when
+  nothing crashes under the debug heap (Application Verifier heap checks locally), the slot and
+  pending-read counters return to 0, and the process handle count is back to its starting value.
 - Network shares often stop delivering events silently. For UNC paths the pane also
   re-enumerates when it is activated; there is no background polling.
 
@@ -234,9 +298,24 @@ a channel. The thread exits after 60 s idle, which unloads what the shell pulled
    (owned by the shell, never destroyed by us). Per-file icons (`.exe`, `.lnk`, `.ico`) are
    loaded only for visible rows on local drives, into an `HICON` LRU capped at 256; eviction
    drops an `Icon` wrapper that calls `DestroyIcon`. Network paths always use the type icon.
-2. **Recycle Bin delete.** `IFileOperation` with `FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION`
-   (we ask for confirmation ourselves), on the shell thread. Shift+Delete deletes permanently
-   with native calls and no shell.
+2. **Recycle Bin delete.** Rule: **a Recycle Bin delete never turns into a permanent delete
+   without the user choosing it.**
+   - Before calling the shell we check each item's volume. Network shares, and drives whose
+     Recycle Bin is turned off (`SHQueryRecycleBinW` fails for the root), cannot recycle. Those
+     items are taken out of the request and listed in our dialog: "These 3 items cannot go to the
+     Recycle Bin. Delete them permanently / Skip them". Skip is the default.
+   - The rest goes to `IFileOperation::DeleteItems` on the shell thread with
+     `FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING`.
+     `FOF_NOCONFIRMATION` only skips the "move to Recycle Bin?" question we already asked.
+     `FOF_WANTNUKEWARNING` overrides it whenever the shell decides on its own that an item
+     cannot be recycled, for example when it is larger than the bin. In that case the shell
+     still asks, and its "No" keeps the file.
+   - Results are reported as they really happened. An `IFileOperationProgressSink` records
+     `PostDeleteItem` for each item: recycled, failed with its HRESULT, or not reached.
+     `GetAnyOperationsAborted` tells us the user cancelled. The pane then reports, for example,
+     "Cancelled: 12 of 40 moved to the Recycle Bin, 28 not touched"; nothing is reported as deleted
+     that was not.
+   - Shift+Delete is the explicit permanent delete. It is native and uses no shell (below).
 3. **"Windows menu" (optional).** Our own right-click menu is native. It has an entry, also
    reachable with Shift+right-click, that shows the shell context menu:
    `SHParseDisplayName` → `SHBindToParent` → `IShellFolder::GetUIObjectOf(IContextMenu)` →
@@ -253,11 +332,50 @@ type that calls `CoTaskMemFree` in `Drop`, and the `HMENU` in a `Menu` type that
 `DestroyMenu` in `Drop`.
 
 **Native (no shell):** copy `CopyFileExW` (progress callback, cancel flag,
-`COPY_FILE_NO_BUFFERING` above 256 MB); move `MoveFileWithProgressW`, which on the same volume
-is a rename; rename `MoveFileExW`; new folder `CreateDirectoryW`; permanent delete with
-`DeleteFileW` / `RemoveDirectoryW` walking bottom-up, clearing the read-only attribute when the
-user agrees. Name conflicts, retry, skip and cancel are our own dialogs. Operations run on a
-dedicated file-operation thread, one queue, with a progress strip in the window.
+`COPY_FILE_NO_BUFFERING` above 256 MB); rename `MoveFileExW`; new folder `CreateDirectoryW`;
+permanent delete (below). Name conflicts, retry, skip and cancel are our own dialogs. Operations
+run on a dedicated file-operation thread, one queue, with a progress strip in the window.
+
+**Links and reparse points.** Recursive delete and copy **never follow a link**:
+- A link is a reparse point with tag `IO_REPARSE_TAG_SYMLINK` or `IO_REPARSE_TAG_MOUNT_POINT`
+  (junction). Other reparse tags, such as cloud placeholders, dedup and WOF-compressed files,
+  are ordinary files and folders to us.
+- Traversal opens every directory with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`
+  and reads `FileAttributeTagInfo` from **that handle** before descending. If an entry that was
+  listed as a plain folder is now a link, or its file ID changed, the subtree was swapped while
+  we worked: the operation stops there and reports it. It never descends.
+- Delete removes the link itself. Each item is deleted through the handle that was checked
+  (`SetFileInformationByHandle(FileDispositionInfoEx, DELETE | POSIX_SEMANTICS)`, opened with
+  `FILE_FLAG_OPEN_REPARSE_POINT`), so what was checked is what gets deleted. Read-only items are
+  cleared only after the user agrees.
+- Copy reproduces the link, not its target. File symlinks use `COPY_FILE_COPY_SYMLINK`.
+  Directory symlinks are recreated with `CreateSymbolicLinkW`, and junctions with
+  `FSCTL_SET_REPARSE_POINT` and the same target. If that is not allowed (no symlink privilege
+  and no developer mode), the item is skipped and listed.
+- Acceptance tests (PR 4) run on a temp folder that contains a junction (`mklink /J`, no admin
+  needed) to a mock folder **outside** it:
+  - Permanent delete of the folder leaves the outside folder and its files byte-identical.
+  - Copy of the folder creates a junction, not a second copy of the files.
+  - A test hook swaps a subfolder for a junction in the middle of a delete. The operation
+    stops and the outside folder is untouched.
+
+**Move.** Same volume, decided by volume serial and file ID of both parents: `MoveFileExW`, a
+rename, which is atomic and instant. Across volumes, `MoveFileWithProgressW` cannot move folders,
+so a move is **copy, verify, then remove the source**:
+1. Copy the whole tree with the copy engine above, recording every item this operation creates.
+2. Verify each copied file: size and last-write time equal to the source, re-read through the
+   destination handle.
+3. Only after the whole tree is copied and verified, delete the source items bottom-up, with the
+   same link rules as delete.
+
+On cancel or any failure before step 3, the source is left complete. The user sees exactly what
+happened, for example "Cancelled: 120 of 300 items copied to D:\Work, the source is unchanged",
+with a choice to remove the partial copy. That removes only the items this operation recorded as
+created, never anything that was already in the destination. A failure during step 3 lists the
+source items that are still there. Acceptance test (PR 4): cancel in the middle of a cross-volume
+move of a tree. Expected: the source is byte-identical, and the destination holds only
+fully-verified items or nothing. CI has one volume, so the test forces the cross-volume code path
+with a test switch; it also runs by hand against a real second drive before each release.
 Drag between our own panes is internal (no OLE). Drag to or from other applications needs OLE
 `IDropTarget` / `DoDragDrop` and is out of MVP scope.
 
@@ -274,7 +392,7 @@ Drag between our own panes is internal (no OLE). Drag to or from other applicati
    | `MemDc` / `WindowDc` | `DeleteDC` / `ReleaseDC` | different release functions, so two types |
    | `Selected<'dc>` | re-selects the previous object | a GDI object deleted while still selected into a DC leaks |
    | `Icon`, `Menu`, `Pidl`, `ComInit` | `DestroyIcon`, `DestroyMenu`, `CoTaskMemFree`, `CoUninitialize` | |
-   | `Watch` | `CancelIoEx` + wait + `CloseHandle` + free buffer | see §2.4 |
+   | `Watch` / `WatchSlot` | `Close(id)` to the watcher; it cancels and frees the slot only after dequeuing the final completion packet | see §2.4 |
    | COM interfaces | `Release` | already done by the `windows` crate |
 
    `clippy.toml` `disallowed-methods` bans calling `CloseHandle`, `DeleteObject`,
@@ -310,28 +428,37 @@ Drag between our own panes is internal (no OLE). Drag to or from other applicati
 
 ## 5. Performance budgets
 
-Budgets for the test PC above (release build, warm cache, local NVMe). The `xtask perf`
-command, grown from `spikes/ui-bench/bench`, measures each one from outside the process,
-on fixture folders made by `xtask fixtures` (1k, 10k and 100k files with mixed Korean/English
-names).
+These are **targets for the real app**, not spike results. The spike numbers next to them only
+show that each target is reachable on this hardware; the real app does more work per frame and
+per folder than the spike.
 
-| # | budget | spike evidence | measured by |
+How a target is checked:
+- Reference machine: the test PC above, release build, local NVMe fixture folders made by
+  `xtask fixtures` (1k, 10k and 100k files, mixed Korean/English names), warm cache (one
+  untimed warm-up run first).
+- Times: the median of at least 7 runs must be at or below the target, and every run must start
+  with whole-machine CPU load below 25 % (the same guard as `spikes/ui-bench`; `xtask perf`
+  refuses otherwise and prints the load). The tolerance is in the target itself: each one is
+  roughly 1.5–3x the spike's reference number, so normal variance passes and a real regression
+  fails. The report always prints median, minimum, run count and background load.
+- Counts (memory, handles, GDI/USER objects, threads, idle CPU): checked exactly, with no
+  tolerance, because they do not depend on machine load.
+- CI runners are slower virtual machines without a GPU, with noisy timing. In CI the counts are
+  enforced as written; times get 3x the target and are uploaded as an artifact so trends stay
+  visible. The exact time targets are enforced locally with `xtask perf` before each release.
+
+| # | target for the real app | reference (spike, this PC) | measured by |
 |---|---|---|---|
-| B1 | cold start, process start → first frame with the last session (1 pane, ≤ 1,000 entries): **≤ 120 ms** | GDI window with 4 x 10,000 rows: 73 ms | `--bench-out` first-frame timestamp vs launch time (as in `bench`) |
-| B2 | navigate to a 10,000-entry folder → complete, sorted, painted: **≤ 30 ms** | enumerate + key + sort: 7 ms | app logs `navigate→painted` per navigation; xtask reads it |
-| B3 | 100,000-entry folder: first rows painted **≤ 50 ms**, complete and sorted **≤ 200 ms** | 46 + 28 + 7 = 81 ms off the UI thread | same log, `first-batch` and `complete` marks |
-| B4 | re-sort 100,000 entries by name **≤ 15 ms**, by size/date/type **≤ 5 ms** | 6.9 ms / 2.8 ms | unit benchmark in `qx-core` (`cargo test --release -- --ignored perf`) |
-| B5 | tab switch with the listing in memory: **≤ 16 ms** (one frame) | n/a | `navigate→painted` mark |
-| B6 | idle, 4 panes x 10,000 entries: private **≤ 25 MB**, working set **≤ 35 MB**, threads **≤ 6**, handles **≤ 250**, GDI **≤ 100**, USER **≤ 60** | GDI spike: 10.3 / 19.2 MB, 4 threads, 130 handles, 14 GDI, 10 USER | process counters from outside, after 3 s settle |
-| B7 | idle CPU: **0 ms** of CPU time over 10 s with 4 panes open and nothing changing | all candidates: 0 | `GetProcessTimes` delta |
-| B8 | scrolling 4 panes: frame rate ≥ 99 % of display refresh, **≤ 1 % janky frames**, **≤ 25 %** of one core | 75.0 fps, 0 janky, 16 % | `--scroll` mode, as in `bench` |
-| B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design in §2.1 | debug counter of listing bytes, checked in a unit test |
-| B10 | soak: flat private bytes / handles / GDI / USER / threads (§4.6) | n/a | `xtask soak` |
-
-CI runners are virtual machines without a GPU and with noisy timing. So in CI the count
-budgets (memory, handles, GDI/USER, threads, idle CPU) are enforced as written. Time budgets get
-a 3x allowance and are uploaded as an artifact so trends are visible. Locally, `xtask perf`
-enforces the budgets exactly.
+| B1 | start, process start → first composed frame with the last session (1 pane, ≤ 1,000 entries): **≤ 120 ms** | 81 ms for a 4 x 10,000-row GDI window | first-frame timestamp vs launch time, same point as §1.1 |
+| B2 | navigate to a 10,000-entry folder → complete, sorted, painted: **≤ 30 ms** | enumerate + key + sort: 9 ms | the app's `navigate→painted` mark per navigation, read by xtask |
+| B3 | 100,000-entry folder: first rows painted **≤ 50 ms**, complete and sorted **≤ 200 ms** | 47 + 29 + 8 = 84 ms off the UI thread | `first-batch` and `complete` marks |
+| B4 | re-sort 100,000 entries by name **≤ 15 ms**, by size/date/type **≤ 5 ms** | 8.1 ms / 3.2 ms | ignored-by-default perf test in `qx-core` (`cargo test --release -- --ignored perf`) |
+| B5 | tab switch with the listing in memory: **≤ 16 ms** (one frame at 60 Hz) | not measured | `navigate→painted` mark |
+| B6 | idle, 4 panes x 10,000 entries: private **≤ 25 MB**, working set **≤ 35 MB**, threads **≤ 6**, handles **≤ 250**, GDI **≤ 100**, USER **≤ 60** | 10.4 / 19.2 MB, 4 threads, 131 handles, 14 GDI, 10 USER | process counters read from outside after 3 s settle |
+| B7 | idle CPU: **0 ms** of CPU time over 10 s with 4 panes open and nothing changing | GDI: 0 in every run | `GetProcessTimes` delta |
+| B8 | scrolling 4 panes: ≥ 99 % of display refresh, **≤ 1 % janky frames** (≤ 7 of 750), **≤ 25 %** of one core | 75.0 fps, 0 janky, 17 % at 20 % background load; a QA run at 84–100 % load got 71.7 fps and 33 late frames | `--scroll` mode, as in `bench`, under the load guard |
+| B9 | memory per listing: **≤ 150 bytes per entry** including the sort key, plus the name | design estimate in §2.1 | debug counter of listing bytes, checked in a unit test |
+| B10 | soak: flat private bytes, handles, GDI, USER and threads (§4.6) | not measured | `xtask soak` |
 
 ## 6. MVP scope and implementation PRs
 
@@ -396,6 +523,16 @@ Portable mode: if `settings.toml` exists next to the exe, everything lives there
 atomic (write `settings.toml.tmp`, then `MoveFileExW(.., MOVEFILE_REPLACE_EXISTING)`). An unknown
 or broken setting falls back to its default with a warning in the log; the file is never
 rewritten while it has errors.
+
+Paths in settings, folder sets and the session are written losslessly. A path that is valid
+UTF-16 is stored as a normal TOML string. TOML cannot hold an unpaired surrogate, so such a path is
+stored as the raw UTF-16 code units in hex instead:
+`{ utf16 = "0043003A005C00D800…" }`. On load either form gives back exactly the original `u16`
+sequence; the hex form is never shown to the user. Tests:
+- `qx-core` unit test (PR 5): round-trip paths with a lone high surrogate, a lone low surrogate, a
+  reversed pair and normal Korean text. Each must load back identical code unit for code unit.
+- Integration test (PR 5): create a folder whose name contains `U+D800` with `CreateDirectoryW`,
+  open it in a tab, save and restore the session, and check that the tab opens that same folder.
 
 **CI** (GitHub Actions, `windows-latest`), on every PR and push to `main`:
 
