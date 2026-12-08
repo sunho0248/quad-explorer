@@ -50,9 +50,6 @@ pub struct Theme {
     pub splitter_px: i32,
     pub pad_x: i32,
     pub text_top_pad: i32,
-    pub col_size_w: i32,
-    pub col_date_w: i32,
-    pub col_type_w: i32,
     pub icon_size: i32,
 }
 
@@ -103,9 +100,6 @@ impl Theme {
             splitter_px: scale_for_dpi(5, dpi).max(4),
             pad_x: scale_for_dpi(8, dpi),
             text_top_pad: scale_for_dpi(3, dpi),
-            col_size_w: scale_for_dpi(96, dpi),
-            col_date_w: scale_for_dpi(132, dpi),
-            col_type_w: scale_for_dpi(128, dpi),
             icon_size: scale_for_dpi(16, dpi),
         })
     }

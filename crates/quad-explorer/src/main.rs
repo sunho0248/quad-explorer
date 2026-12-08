@@ -23,15 +23,17 @@ mod icons;
 mod list_pane;
 mod notify;
 mod perf;
+#[cfg(feature = "soak")]
+mod soak;
 mod theme;
 
 use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use qx_core::{LayoutMode, WidePath};
+use qx_core::{ConfigPaths, LayoutMode, LoadOutcome, Settings, WidePath};
 
 /// Writes a crash report exclusively (`create_new(true)`) with a unique name so concurrent or
 /// same-second crashes never overwrite earlier reports.
@@ -64,22 +66,43 @@ fn write_unique_crash_report(log_dir: &Path, report: &[u8]) {
     }
 }
 
-fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
+fn install_panic_hook(log_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
         let bt = Backtrace::force_capture();
         let report = format!("quad-explorer panic: {info}\n\nBacktrace:\n{bt}\n");
         log::error!("{report}");
-        write_unique_crash_report(&qx_core::logging::default_log_dir(), report.as_bytes());
+        write_unique_crash_report(&log_dir, report.as_bytes());
     }));
 }
 
-fn parse_args() -> app::StartupConfig {
+fn parse_args(
+    config_paths: ConfigPaths,
+    settings_outcome: LoadOutcome<Settings>,
+) -> app::StartupConfig {
     let mut layout_override: Option<LayoutMode> = None;
     let mut paths: Vec<WidePath> = Vec::new();
     #[cfg(feature = "test-hooks")]
     let mut stall_unc_server: Option<String> = None;
     #[cfg(feature = "test-hooks")]
     let mut stall_uninterruptible = false;
+    #[cfg(feature = "soak")]
+    let mut soak_iters: Option<u64> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_seconds: Option<u64> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_sample_every: u64 = 100;
+    #[cfg(feature = "soak")]
+    let mut soak_out: Option<PathBuf> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_ack: Option<PathBuf> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_f10k: Option<WidePath> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_src: Option<WidePath> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_dst: Option<WidePath> = None;
+    #[cfg(feature = "soak")]
+    let mut soak_windows_menu = false;
 
     let mut args = std::env::args_os().skip(1);
 
@@ -96,6 +119,69 @@ fn parse_args() -> app::StartupConfig {
                 layout_override = Some(mode);
             }
         } else {
+            #[cfg(feature = "soak")]
+            {
+                if lossy == "--soak" {
+                    if let Some(val) = args.next()
+                        && let Ok(n) = val.to_string_lossy().parse::<u64>()
+                    {
+                        soak_iters = Some(n);
+                    }
+                    continue;
+                }
+                if let Some(val) = lossy.strip_prefix("--soak=") {
+                    if let Ok(n) = val.parse::<u64>() {
+                        soak_iters = Some(n);
+                    }
+                    continue;
+                }
+                if lossy == "--soak-seconds" {
+                    if let Some(val) = args.next()
+                        && let Ok(s) = val.to_string_lossy().parse::<u64>()
+                    {
+                        soak_seconds = Some(s);
+                    }
+                    continue;
+                }
+                if lossy == "--soak-sample-every" {
+                    if let Some(val) = args.next()
+                        && let Ok(m) = val.to_string_lossy().parse::<u64>()
+                    {
+                        soak_sample_every = m.max(1);
+                    }
+                    continue;
+                }
+                if lossy == "--soak-out" {
+                    soak_out = args.next().map(PathBuf::from);
+                    continue;
+                }
+                if lossy == "--soak-ack" {
+                    soak_ack = args.next().map(PathBuf::from);
+                    continue;
+                }
+                if lossy == "--soak-f10k" {
+                    if let Some(val) = args.next() {
+                        soak_f10k = WidePath::from_os_str(&val).ok();
+                    }
+                    continue;
+                }
+                if lossy == "--soak-src" {
+                    if let Some(val) = args.next() {
+                        soak_src = WidePath::from_os_str(&val).ok();
+                    }
+                    continue;
+                }
+                if lossy == "--soak-dst" {
+                    if let Some(val) = args.next() {
+                        soak_dst = WidePath::from_os_str(&val).ok();
+                    }
+                    continue;
+                }
+                if lossy == "--soak-windows-menu" {
+                    soak_windows_menu = true;
+                    continue;
+                }
+            }
             #[cfg(feature = "test-hooks")]
             {
                 if lossy == "--stall-unc" {
@@ -122,6 +208,33 @@ fn parse_args() -> app::StartupConfig {
         }
     }
 
+    #[cfg(feature = "soak")]
+    let soak_cfg = if let (Some(iters), Some(f10k_dir), Some(src_dir), Some(dst_dir)) =
+        (soak_iters, soak_f10k, soak_src, soak_dst)
+    {
+        Some(soak::SoakConfig {
+            iterations: iters,
+            max_seconds: soak_seconds,
+            sample_every: soak_sample_every,
+            out_path: soak_out,
+            ack_path: soak_ack,
+            f10k_dir,
+            src_dir,
+            dst_dir,
+            seed_name: "soak-seed.txt".encode_utf16().collect(),
+            windows_menu: soak_windows_menu,
+        })
+    } else {
+        None
+    };
+
+    #[cfg(feature = "soak")]
+    let has_soak = soak_cfg.is_some();
+    #[cfg(not(feature = "soak"))]
+    let has_soak = false;
+
+    let cli_override = layout_override.is_some() || !paths.is_empty() || has_soak;
+
     let layout = layout_override.unwrap_or_else(|| {
         if paths.is_empty() {
             LayoutMode::Four
@@ -133,7 +246,12 @@ fn parse_args() -> app::StartupConfig {
     app::StartupConfig {
         layout,
         paths,
+        cli_override,
+        config_paths: Some(config_paths),
+        settings: Some(settings_outcome),
         slow_net_ms: list_pane::DEFAULT_SLOW_NET_MS,
+        #[cfg(feature = "soak")]
+        soak: soak_cfg,
         #[cfg(any(test, feature = "test-hooks"))]
         io_hooks: {
             #[cfg(feature = "test-hooks")]
@@ -154,11 +272,17 @@ fn parse_args() -> app::StartupConfig {
 }
 
 fn main() {
-    let _log_path = qx_core::logging::init_default();
-    install_panic_hook();
+    let config_paths = ConfigPaths::resolve();
+    let settings_outcome = Settings::load(&config_paths.settings_path);
+    let _log_path =
+        qx_core::logging::init_with_dir(&config_paths.log_dir, settings_outcome.value.log_level);
+    for w in &settings_outcome.warnings {
+        log::warn!("{w}");
+    }
+    install_panic_hook(config_paths.log_dir.clone());
     qx_win::user::set_process_dpi_aware_v2();
 
-    let config = parse_args();
+    let config = parse_args(config_paths, settings_outcome);
     if let Err(e) = app::run(config) {
         log::error!("fatal startup error: {e}");
         std::process::exit(1);

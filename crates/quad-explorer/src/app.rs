@@ -12,21 +12,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use qx_core::config::MAX_FOLDER_SETS;
 use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
 use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity};
 use qx_core::{
-    CancelToken, ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey,
-    PaneLayout, PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
-    evict_excess_hidden_listings, move_selection,
+    CancelToken, ClosedTabHistory, ColumnWidths, ConfigPaths, FolderSet, FolderSetPane, IoPool,
+    LayoutMode, LoadEvent, LoadOutcome, NavKey, PaneLayout, PaneTabs, Rect, SessionPane,
+    SessionState, SessionTab, Settings, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher,
+    WidePath, WindowBounds, evict_excess_hidden_listings, move_selection,
 };
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
-    client_to_screen, confirm_yes_no_default_no, defer_window_positions, drag_threshold,
-    get_client_rect, get_dpi_for_window, get_vscroll_track_pos, get_window_text_utf16,
-    get_window_user_data, invalidate_rect, is_key_down, lparam_point, post_message,
-    post_quit_message, register_window_class, release_capture, run_message_loop, screen_to_client,
-    send_notify, set_capture, set_control_font, set_edit_selection, set_focus, set_window_bounds,
-    subclass_window, wparam_wheel_delta,
+    clamp_window_rect_to_monitor, client_to_screen, confirm_yes_no_default_no,
+    defer_window_positions, drag_threshold, get_client_rect, get_dpi_for_window,
+    get_vscroll_track_pos, get_window_placement_info, get_window_text_utf16, get_window_user_data,
+    invalidate_rect, is_key_down, lparam_point, post_message, post_quit_message,
+    register_window_class, release_capture, replace_window_menu, run_message_loop,
+    screen_to_client, send_notify, set_capture, set_control_font, set_edit_selection, set_focus,
+    set_window_bounds, subclass_window, wparam_wheel_delta,
 };
 use qx_win::{ComInit, Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -49,7 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::file_ops_ui::{
     BannerHit, FileOpBanner, banner_from_report, hit_test_banner, paint_banner,
     rename_stem_selection_end, show_conflict_dialog, show_new_folder_dialog,
-    show_non_recyclable_dialog, show_readonly_dialog, unique_new_folder_name,
+    show_non_recyclable_dialog, show_readonly_dialog, show_save_folder_set_dialog,
+    unique_new_folder_name,
 };
 use crate::icons::IconCache;
 use crate::list_pane::{
@@ -74,6 +78,9 @@ const WM_APP_PERF: u32 = WM_APP + 5;
 const WM_APP_FILEOP: u32 = WM_APP + 6;
 /// An identity capture was refused because `MAX_PENDING_CAPTURES` were already in flight.
 const WM_APP_CAPTURE_REFUSED: u32 = WM_APP + 7;
+/// Self-driving soak step (compiled only with `--features soak`, §4.6).
+#[cfg(feature = "soak")]
+const WM_APP_SOAK: u32 = WM_APP + 8;
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -109,6 +116,9 @@ const CMD_FILE_DELETE_PERM: usize = 5009;
 const CMD_SELECT_ALL: usize = 5010;
 const CMD_OPEN_ITEM: usize = 5011;
 const CMD_WINDOWS_MENU: usize = 5012;
+const CMD_FOLDER_SET_SAVE: usize = 6001;
+const CMD_FOLDER_SET_LOAD_BASE: usize = 6100;
+const CMD_FOLDER_SET_DELETE_BASE: usize = 6200;
 
 /// Internal copy/cut selection stored in `App` (no OLE clipboard bloat).
 #[derive(Debug, Clone)]
@@ -216,13 +226,35 @@ impl IssuedOps {
     }
 }
 
-/// Startup configuration parsed from command-line arguments.
+/// Startup configuration parsed from command-line arguments and persisted settings.
 pub struct StartupConfig {
     pub layout: LayoutMode,
     pub paths: Vec<WidePath>,
+    pub cli_override: bool,
+    pub config_paths: Option<ConfigPaths>,
+    pub settings: Option<LoadOutcome<Settings>>,
     pub slow_net_ms: u32,
+    #[cfg(feature = "soak")]
+    pub soak: Option<crate::soak::SoakConfig>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub io_hooks: qx_core::io_pool::IoTestHooks,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            layout: LayoutMode::Four,
+            paths: Vec::new(),
+            cli_override: true,
+            config_paths: None,
+            settings: None,
+            slow_net_ms: crate::list_pane::DEFAULT_SLOW_NET_MS,
+            #[cfg(feature = "soak")]
+            soak: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            io_hooks: qx_core::io_pool::IoTestHooks::default(),
+        }
+    }
 }
 
 /// Application state owned on the UI thread.
@@ -235,8 +267,17 @@ pub struct StartupConfig {
 /// 4. `io_pool` drops (cancels remaining work, bounded shutdown).
 struct App {
     panes: Vec<Pane>,
+    menu_bar: Option<Menu>,
     icons: IconCache,
     perf: Option<crate::perf::Probe>,
+    #[cfg(feature = "soak")]
+    soak: Option<crate::soak::SoakRunner>,
+    config_paths: Option<ConfigPaths>,
+    settings: Settings,
+    settings_write_protected: bool,
+    session_write_protected: bool,
+    save_session_on_exit: bool,
+    deferred_session_panes: Vec<Option<SessionPane>>,
     visible_panes: usize,
     closed_tabs: ClosedTabHistory,
     next_tab_id: u64,
@@ -252,6 +293,7 @@ struct App {
     watcher: Watcher,
     io_pool: IoPool,
     file_ops: FileOpQueue,
+    file_op_completions: u64,
     file_op_banner: FileOpBanner,
     clipboard: Option<ClipboardItems>,
     drag: Option<InternalDrag>,
@@ -263,6 +305,7 @@ struct App {
     confirm_open: bool,
     dragging_splitter: Option<SplitterAxis>,
     hover_splitter: Option<SplitterAxis>,
+    dragging_col: Option<(usize, SortColumn)>,
     client_w: i32,
     client_h: i32,
     cursor_we: SharedCursor,
@@ -347,8 +390,9 @@ impl App {
 
     fn evict_hidden_tabs(&mut self) {
         let visible = self.visible_panes;
+        let max_hidden = self.settings.max_cached_hidden_tabs;
         let mut refs: Vec<&mut PaneTabs> = self.panes.iter_mut().map(|p| &mut p.tabs).collect();
-        let _ = evict_excess_hidden_listings(&mut refs, visible, MAX_CACHED_HIDDEN_TABS);
+        let _ = evict_excess_hidden_listings(&mut refs, visible, max_hidden);
     }
 
     /// Starts a foreground load (arming the watch on `IoPool` BEFORE baseline enumeration) +
@@ -422,6 +466,12 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+fn set_focus_if_foreground(main_hwnd: HWND, target: HWND) {
+    if qx_win::user::get_foreground_window() == Some(main_hwnd) {
+        set_focus(target);
+    }
+}
+
 fn to_win_rect(r: Rect) -> RECT {
     RECT {
         left: r.left,
@@ -445,7 +495,11 @@ fn layout_to_cmd(mode: LayoutMode) -> u32 {
     }
 }
 
-fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
+fn escape_menu_text(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
+fn build_menu_bar(initial_mode: LayoutMode, folder_sets: &[FolderSet]) -> Result<Menu, WinError> {
     let mut bar = Menu::new_bar()?;
 
     let mut file_menu = Menu::new_popup()?;
@@ -506,6 +560,27 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     );
     bar.append_popup(layout_menu, &to_wide_cstr("&Layout")?)?;
 
+    let mut sets_menu = Menu::new_popup()?;
+    sets_menu.append_string(
+        CMD_FOLDER_SET_SAVE,
+        &to_wide_cstr("&Save Current Folder Set...")?,
+    )?;
+    if !folder_sets.is_empty() {
+        sets_menu.append_separator()?;
+        for (i, fs_item) in folder_sets.iter().take(MAX_FOLDER_SETS).enumerate() {
+            let label = escape_menu_text(&fs_item.name);
+            sets_menu.append_string(CMD_FOLDER_SET_LOAD_BASE + i, &to_wide_cstr(&label)?)?;
+        }
+        sets_menu.append_separator()?;
+        let mut del_menu = Menu::new_popup()?;
+        for (i, fs_item) in folder_sets.iter().take(MAX_FOLDER_SETS).enumerate() {
+            let label = escape_menu_text(&fs_item.name);
+            del_menu.append_string(CMD_FOLDER_SET_DELETE_BASE + i, &to_wide_cstr(&label)?)?;
+        }
+        sets_menu.append_popup(del_menu, &to_wide_cstr("&Delete Folder Set")?)?;
+    }
+    bar.append_popup(sets_menu, &to_wide_cstr("Folder &Sets")?)?;
+
     // Same shortcut again flips the direction, like clicking the column header.
     let mut sort_menu = Menu::new_popup()?;
     sort_menu.append_string(CMD_SORT_NAME, &to_wide_cstr("by &Name	Ctrl+F3")?)?;
@@ -538,19 +613,69 @@ fn register_classes() -> Result<(), WinError> {
 fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, WinError> {
     register_classes()?;
 
+    let config_paths = config.config_paths;
+    let settings_outcome = match config.settings {
+        Some(outcome) => outcome,
+        None => match config_paths.as_ref() {
+            Some(paths) => {
+                let out = Settings::load(&paths.settings_path);
+                for w in &out.warnings {
+                    log::warn!("{w}");
+                }
+                out
+            }
+            None => LoadOutcome {
+                value: Settings::default(),
+                existed: false,
+                write_protected: false,
+                moved_aside: None,
+                warnings: Vec::new(),
+            },
+        },
+    };
+    let settings = settings_outcome.value;
+    let settings_write_protected = settings_outcome.write_protected;
+
+    #[cfg(feature = "soak")]
+    let is_soak = config.soak.is_some();
+    #[cfg(not(feature = "soak"))]
+    let is_soak = false;
+
+    let mut session_write_protected = false;
+    let restored_session: Option<SessionState> =
+        if !config.cli_override && !is_soak && settings.restore_session {
+            config_paths.as_ref().and_then(|paths| {
+                let out = SessionState::load(&paths.session_path);
+                for w in &out.warnings {
+                    log::warn!("{w}");
+                }
+                session_write_protected = out.write_protected;
+                (out.existed && !out.value.panes.is_empty()).then_some(out.value)
+            })
+        } else {
+            None
+        };
+
     let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     let ex_style = WINDOW_EX_STYLE::default();
-    let (win_w, win_h) = adjust_window_rect_for_dpi(1280, 800, style, true, ex_style, 96);
+    let (win_x, win_y, win_w, win_h, start_maximized) =
+        if let Some(wb) = restored_session.as_ref().and_then(|s| s.window) {
+            let (l, t, w, h) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+            (l, t, w, h, wb.maximized)
+        } else {
+            let (w, h) = adjust_window_rect_for_dpi(1280, 800, style, true, ex_style, 96);
+            (CW_USEDEFAULT, CW_USEDEFAULT, w, h, false)
+        };
 
     let main_class = to_wide_cstr(MAIN_CLASS_NAME)?;
     let main_title = to_wide_cstr("quad-explorer")?;
-    let mut main_window = OwnedWindow::create(&WindowSpec {
+    let main_window = OwnedWindow::create(&WindowSpec {
         ex_style,
         class_name: &main_class,
         title: &main_title,
         style,
-        x: CW_USEDEFAULT,
-        y: CW_USEDEFAULT,
+        x: win_x,
+        y: win_y,
         width: win_w,
         height: win_h,
         parent: None,
@@ -558,10 +683,22 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         create_param: None,
     })?;
 
-    let menu_bar = build_menu_bar(config.layout)?;
-    main_window.set_menu(menu_bar)?;
+    let mut layout = match restored_session.as_ref() {
+        Some(sess) => PaneLayout {
+            mode: sess.layout,
+            split_x: sess.split_x,
+            split_y: sess.split_y,
+        },
+        None => PaneLayout::new(config.layout),
+    };
+    layout.split_x = layout.split_x.clamp(0.15, 0.85);
+    layout.split_y = layout.split_y.clamp(0.15, 0.85);
 
     let main_hwnd = main_window.hwnd();
+    let mut menu_bar: Option<Menu> = None;
+    let initial_menu = build_menu_bar(layout.mode, &settings.folder_sets)?;
+    replace_window_menu(main_hwnd, &mut menu_bar, initial_menu)?;
+
     let dpi = get_dpi_for_window(main_hwnd);
     let theme = Theme::for_dpi(dpi)?;
     let client = get_client_rect(main_hwnd);
@@ -630,15 +767,25 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         }
     });
 
-    let mut saved_paths = config.paths;
     let default_dir = WidePath::default_start_dir();
+    let mut saved_paths = config.paths;
+    if let Some(ref sess) = restored_session {
+        saved_paths.clear();
+        for sp in &sess.panes {
+            if let Some(t) = sp.tabs.get(sp.active_tab).or_else(|| sp.tabs.first()) {
+                saved_paths.push(t.path.clone());
+            }
+        }
+    }
     while saved_paths.len() < 4 {
         saved_paths.push(default_dir.clone());
     }
 
-    let layout = PaneLayout::new(config.layout);
     let geom = layout.compute(client_w, client_h, theme.splitter_px);
     let visible_panes = geom.panes.len();
+    let active_pane = restored_session
+        .as_ref()
+        .map_or(0, |s| s.active_pane.min(visible_panes.saturating_sub(1)));
 
     let mut perf = crate::perf::Probe::from_env();
 
@@ -648,51 +795,112 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let mut next_tab_id = 1u64;
     let mut tab_use_seq = 0u64;
 
+    let mut deferred_session_panes: Vec<Option<SessionPane>> = vec![None; 4];
+    let mut session_panes_iter: Vec<Option<SessionPane>> = vec![None; 4];
+    if let Some(sess) = restored_session {
+        for (i, sp) in sess.panes.into_iter().take(4).enumerate() {
+            if i < visible_panes {
+                session_panes_iter[i] = Some(sp);
+            } else {
+                deferred_session_panes[i] = Some(sp);
+            }
+        }
+    }
+
     for (idx, &r) in geom.panes.iter().enumerate() {
-        let path = saved_paths
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| default_dir.clone());
-        tab_use_seq += 1;
-        let first_tab = Tab::new(next_tab_id, path.clone(), tab_use_seq);
-        next_tab_id += 1;
         let win_rc = to_win_rect(r);
         let nav_metrics = NavBarMetrics::from_theme(&theme);
+        let restored_pane = session_panes_iter[idx].take();
+        let is_restored = restored_pane.is_some();
+
+        let (pane_tabs, col_widths) = if let Some(sp) = restored_pane {
+            let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+            for st in sp.tabs {
+                tab_use_seq += 1;
+                let mut tab = Tab::new(next_tab_id, st.path, tab_use_seq);
+                tab.view = View::with_spec(st.sort);
+                next_tab_id += 1;
+                tabs_vec.push(tab);
+            }
+            let pt = PaneTabs::from_tabs(tabs_vec, sp.active_tab).unwrap_or_else(|| {
+                tab_use_seq += 1;
+                let t = Tab::new(next_tab_id, default_dir.clone(), tab_use_seq);
+                next_tab_id += 1;
+                PaneTabs::new(t)
+            });
+            (pt, sp.columns.clamped())
+        } else {
+            let path = saved_paths
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| default_dir.clone());
+            tab_use_seq += 1;
+            let first_tab = Tab::new(next_tab_id, path, tab_use_seq);
+            next_tab_id += 1;
+            (PaneTabs::new(first_tab), ColumnWidths::default())
+        };
+
+        let active_tab_clone = pane_tabs.active_tab().clone();
         // SAFETY: `address_edit_wndproc` and `theme.font` stay valid for the lifetime of the pane.
         let mut pane = unsafe {
             Pane::create(
                 next_pane_id,
                 main_hwnd,
                 win_rc,
-                first_tab,
-                idx == 0,
+                active_tab_clone,
+                idx == active_pane,
                 nav_metrics,
                 theme.font.as_raw(),
                 address_edit_wndproc,
             )?
         };
-        if idx == 0
-            && let Some(p) = perf.as_mut()
-        {
-            p.on_nav_start();
-        }
-        let gen_id = pane.begin_navigate(path.clone(), false);
-        pane.arm_slow_timer(&path, config.slow_net_ms);
-        let watch_reg = if !path.is_network() {
-            Some(watcher.registrar())
+        pane.tabs = pane_tabs;
+        pane.column_widths = col_widths;
+
+        let active_path = pane.path().clone();
+        if is_restored && active_path.is_network() {
+            // §2.5: never touch the network at startup; restored network paths load lazily.
+            pane.deferred_network = true;
+            pane.loading = false;
         } else {
-            None
-        };
-        pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, path, watch_reg));
+            if idx == 0
+                && let Some(p) = perf.as_mut()
+            {
+                p.on_nav_start();
+            }
+            let gen_id = pane.begin_navigate(active_path.clone(), false);
+            pane.arm_slow_timer(&active_path, config.slow_net_ms);
+            let watch_reg = if !active_path.is_network() {
+                Some(watcher.registrar())
+            } else {
+                None
+            };
+            pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, active_path, watch_reg));
+        }
         panes.push(pane);
         next_pane_id += 1;
     }
 
-    let first_pane_hwnd = panes.first().map(Pane::hwnd);
+    let save_session_on_exit = config_paths.is_some() && !is_soak;
+    let active_pane_hwnd = panes.get(active_pane).map(Pane::hwnd);
+    #[cfg(feature = "soak")]
+    let soak_runner = config.soak.map(crate::soak::SoakRunner::new);
+    #[cfg(feature = "soak")]
+    let has_soak = soak_runner.is_some();
+
     let app = App {
         panes,
+        menu_bar,
         icons,
         perf,
+        #[cfg(feature = "soak")]
+        soak: soak_runner,
+        config_paths,
+        settings,
+        settings_write_protected,
+        session_write_protected,
+        save_session_on_exit,
+        deferred_session_panes,
         visible_panes,
         closed_tabs: ClosedTabHistory::new(),
         next_tab_id,
@@ -703,11 +911,12 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         theme,
         layout,
         saved_paths,
-        active_pane: 0,
+        active_pane,
         next_pane_id,
         watcher,
         io_pool,
         file_ops,
+        file_op_completions: 0,
         file_op_banner: FileOpBanner::Hidden,
         clipboard: None,
         drag: None,
@@ -717,6 +926,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         confirm_open: false,
         dragging_splitter: None,
         hover_splitter: None,
+        dragging_col: None,
         client_w,
         client_h,
         cursor_we: SharedCursor::size_we()?,
@@ -726,10 +936,18 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
 
     APP.with_borrow_mut(|slot| *slot = Some(app));
     if show {
-        main_window.show();
-        if let Some(h) = first_pane_hwnd {
-            set_focus(h);
+        if start_maximized {
+            main_window.show_maximized();
+        } else {
+            main_window.show();
         }
+        if let Some(h) = active_pane_hwnd {
+            set_focus_if_foreground(main_hwnd, h);
+        }
+    }
+    #[cfg(feature = "soak")]
+    if has_soak {
+        post_message(main_hwnd, WM_APP_SOAK, WPARAM(0), LPARAM(0));
     }
     Ok(main_window)
 }
@@ -756,7 +974,7 @@ fn switch_layout(new_mode: LayoutMode) {
         edit_font: windows::Win32::Graphics::Gdi::HFONT,
         to_hide: Vec<HWND>,
         to_show: Vec<HWND>,
-        to_create: Vec<(usize, Tab, RECT)>,
+        to_create: Vec<(usize, PaneTabs, ColumnWidths, bool, RECT)>,
     }
 
     let plan = APP.with_borrow_mut(|slot| {
@@ -800,14 +1018,34 @@ fn switch_layout(new_mode: LayoutMode) {
         for idx in app.panes.len()..target_count {
             let id = app.next_pane_id;
             app.next_pane_id += 1;
-            let path = app
-                .saved_paths
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(WidePath::default_start_dir);
-            let tab = app.next_tab(path);
+            let restored = app
+                .deferred_session_panes
+                .get_mut(idx)
+                .and_then(Option::take);
+            let (pane_tabs, col_widths, is_restored) = if let Some(sp) = restored {
+                let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+                for st in sp.tabs {
+                    let mut t = app.next_tab(st.path);
+                    t.view = View::with_spec(st.sort);
+                    tabs_vec.push(t);
+                }
+                let pt = PaneTabs::from_tabs(tabs_vec, sp.active_tab)
+                    .unwrap_or_else(|| PaneTabs::new(app.next_tab(WidePath::default_start_dir())));
+                (pt, sp.columns.clamped(), true)
+            } else {
+                let path = app
+                    .saved_paths
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(WidePath::default_start_dir);
+                (
+                    PaneTabs::new(app.next_tab(path)),
+                    ColumnWidths::default(),
+                    false,
+                )
+            };
             let rc = to_win_rect(geom.panes.get(idx).copied().unwrap_or_default());
-            to_create.push((id, tab, rc));
+            to_create.push((id, pane_tabs, col_widths, is_restored, rc));
         }
 
         if app.active_pane >= target_count {
@@ -852,21 +1090,29 @@ fn switch_layout(new_mode: LayoutMode) {
     // Lazily create any never-created pane slots OUTSIDE `APP` borrow, reusing `app.theme.font`
     // directly (zero temporary GDI allocation, zero `SendMessageW` inside `APP` borrow).
     let mut created = Vec::with_capacity(plan.to_create.len());
-    for (id, tab, rc) in plan.to_create {
+    for (id, pane_tabs, col_widths, is_restored, rc) in plan.to_create {
+        let active_tab_clone = pane_tabs.active_tab().clone();
         // SAFETY: `address_edit_wndproc` and `plan.edit_font` stay valid for the app's lifetime.
         match unsafe {
             Pane::create(
                 id,
                 plan.main_hwnd,
                 rc,
-                tab,
+                active_tab_clone,
                 false,
                 plan.nav_metrics,
                 plan.edit_font,
                 address_edit_wndproc,
             )
         } {
-            Ok(p) => created.push(p),
+            Ok(mut p) => {
+                p.tabs = pane_tabs;
+                p.column_widths = col_widths;
+                if is_restored && p.path().is_network() {
+                    p.deferred_network = true;
+                }
+                created.push(p);
+            }
             Err(e) => log::error!("failed to create pane window: {e}"),
         }
     }
@@ -879,8 +1125,11 @@ fn switch_layout(new_mode: LayoutMode) {
         let mut syncs = Vec::new();
         let first_new = app.panes.len();
         app.panes.extend(created);
-        // Start load + watch for newly created panes.
+        // Start load + watch for newly created panes (skipping deferred network paths).
         for idx in first_new..app.panes.len() {
+            if app.panes[idx].deferred_network {
+                continue;
+            }
             let path = app.panes[idx].path().clone();
             if let Some(s) = app.start_pane_navigate(idx, path, false) {
                 syncs.push(s);
@@ -889,6 +1138,9 @@ fn switch_layout(new_mode: LayoutMode) {
         // Re-arm watch & refresh for revealed panes that were previously hidden.
         for &shown_h in &plan.to_show {
             if let Some(idx) = app.panes.iter().position(|p| p.hwnd() == shown_h) {
+                if app.panes[idx].deferred_network {
+                    continue;
+                }
                 if app.panes[idx].active_tab().listing_loaded {
                     if let Some(s) = app.start_pane_background_refresh(idx) {
                         syncs.push(s);
@@ -937,7 +1189,7 @@ fn switch_layout(new_mode: LayoutMode) {
         invalidate_rect(h, None);
     }
     if let Some(h) = active_hwnd {
-        set_focus(h);
+        set_focus_if_foreground(plan.main_hwnd, h);
     }
 }
 
@@ -1273,6 +1525,7 @@ fn activate_pane(pane_index: usize, focus_list: bool) {
         let net_refresh = if switched
             && app.panes[pane_index].path().is_network()
             && !app.panes[pane_index].loading
+            && !app.panes[pane_index].deferred_network
         {
             app.start_pane_background_refresh(pane_index)
         } else {
@@ -1456,8 +1709,9 @@ fn drain_io_events() {
                     generation,
                     error,
                 } => {
+                    let msg = error.format_lang(app.settings.lang);
                     if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
-                        && let Some(s) = p.apply_error(generation, &error.to_string(), &app.theme)
+                        && let Some(s) = p.apply_error(generation, &msg, &app.theme)
                     {
                         syncs.push(s);
                     }
@@ -1483,6 +1737,8 @@ fn drain_io_events() {
         u.apply();
     }
     pump_issued_ops();
+    #[cfg(feature = "soak")]
+    wake_soak_if_active();
 }
 
 fn drain_watch_events() {
@@ -2185,16 +2441,17 @@ fn start_inline_rename(pane_index: usize) {
         expected_identity: None,
     };
 
-    let installed = APP.with_borrow_mut(|slot| {
+    let (installed, main_hwnd) = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return Some(inline);
+            return (Some(inline), HWND::default());
         };
+        let main_h = app.main_hwnd;
         if let Some(pane) = app.panes.iter_mut().find(|p| p.id == pane_id) {
             pane.rename_edit = Some(inline);
-            None
+            (None, main_h)
         } else {
             app.cancel_pending_capture(capture_id);
-            Some(inline)
+            (Some(inline), main_h)
         }
     });
     if let Some(uninstalled) = installed {
@@ -2202,7 +2459,7 @@ fn start_inline_rename(pane_index: usize) {
         return;
     }
 
-    set_focus(edit_hwnd);
+    set_focus_if_foreground(main_hwnd, edit_hwnd);
     set_edit_selection(edit_hwnd, 0, rename_stem_selection_end(&old_name, is_dir));
 }
 
@@ -2549,6 +2806,7 @@ fn drain_file_op_events() {
                         };
                     }
                     FileOpEvent::Completed(report) => {
+                        app.file_op_completions = app.file_op_completions.saturating_add(1);
                         app.file_op_banner = banner_from_report(*report);
                         // Local panes update automatically via `Watcher`; refresh visible network
                         // panes because network folders skip watching (§2.4).
@@ -2556,6 +2814,7 @@ fn drain_file_op_events() {
                         for idx in 0..visible {
                             if app.panes[idx].path().is_network()
                                 && !app.panes[idx].loading
+                                && !app.panes[idx].deferred_network
                                 && let Some(s) = app.start_pane_background_refresh(idx)
                             {
                                 net_refreshes.push(s);
@@ -2623,6 +2882,8 @@ fn drain_file_op_events() {
                 for s in net_refreshes {
                     s.apply();
                 }
+                #[cfg(feature = "soak")]
+                wake_soak_if_active();
                 break;
             }
         }
@@ -2899,6 +3160,233 @@ fn finish_internal_drag() {
     }
 }
 
+fn snapshot_session(app: &App, hwnd: HWND) -> SessionState {
+    let window = get_window_placement_info(hwnd).map(|wp| WindowBounds {
+        left: wp.left,
+        top: wp.top,
+        width: wp.width,
+        height: wp.height,
+        maximized: wp.maximized,
+    });
+    let mut panes = Vec::with_capacity(4);
+    for pane in &app.panes {
+        let tabs: Vec<SessionTab> = pane
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| SessionTab {
+                path: t.path.clone(),
+                sort: t.view.spec(),
+            })
+            .collect();
+        panes.push(SessionPane {
+            tabs,
+            active_tab: pane.tabs.active_index(),
+            columns: pane.column_widths.clamped(),
+        });
+    }
+    for p in app
+        .deferred_session_panes
+        .iter()
+        .skip(panes.len())
+        .flatten()
+    {
+        panes.push(p.clone());
+    }
+    SessionState {
+        layout: app.layout.mode,
+        split_x: app.layout.split_x,
+        split_y: app.layout.split_y,
+        active_pane: app.active_pane.min(panes.len().saturating_sub(1)),
+        window,
+        panes,
+    }
+}
+
+fn rebuild_menu_bar() {
+    let plan = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        Some((
+            app.main_hwnd,
+            app.layout.mode,
+            app.settings.folder_sets.clone(),
+        ))
+    });
+    let Some((main_hwnd, mode, folder_sets)) = plan else {
+        return;
+    };
+    let Ok(new_menu) = build_menu_bar(mode, &folder_sets) else {
+        return;
+    };
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut()
+            && let Err(e) = replace_window_menu(main_hwnd, &mut app.menu_bar, new_menu)
+        {
+            log::warn!("failed to refresh menu bar: {e}");
+        }
+    });
+}
+
+fn save_current_folder_set_dialog() {
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let suggested = format!("Set {}", app.settings.folder_sets.len() + 1);
+        Some((app.main_hwnd, app.theme.dpi, suggested))
+    });
+    let Some((owner, dpi, suggested)) = info else {
+        return;
+    };
+    if let Some(name) = show_save_folder_set_dialog(owner, dpi, &suggested) {
+        let _ = save_current_folder_set(&name);
+    }
+}
+
+fn save_current_folder_set(name: &str) -> bool {
+    let write_plan = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.settings_write_protected {
+            return Some(Err(
+                "settings.toml has errors and is write-protected; fix or remove it before saving folder sets."
+                    .to_string(),
+            ));
+        }
+        let visible = app.visible_panes.min(app.panes.len());
+        let panes: Vec<FolderSetPane> = app.panes[..visible]
+            .iter()
+            .map(|p| FolderSetPane {
+                tabs: p.tabs.tabs().iter().map(|t| t.path.clone()).collect(),
+                active_tab: p.tabs.active_index(),
+            })
+            .collect();
+        let set = FolderSet {
+            name: name.to_string(),
+            layout: app.layout.mode,
+            split_x: app.layout.split_x,
+            split_y: app.layout.split_y,
+            panes,
+        };
+        if !app.settings.upsert_folder_set(set) {
+            return Some(Err("Could not save folder set (invalid name or limit reached).".to_string()));
+        }
+        let save_target = app.config_paths.as_ref().map(|p| p.settings_path.clone());
+        let snapshot = app.settings.clone();
+        Some(Ok((save_target, snapshot)))
+    });
+    match write_plan {
+        Some(Ok((Some(path), settings))) => {
+            if let Err(e) = settings.save(&path) {
+                log::warn!("failed to save settings.toml: {e}");
+                show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                return false;
+            }
+            rebuild_menu_bar();
+            true
+        }
+        Some(Ok((None, _))) => {
+            rebuild_menu_bar();
+            true
+        }
+        Some(Err(msg)) => {
+            show_warning_banner(&msg);
+            false
+        }
+        None => false,
+    }
+}
+
+fn load_folder_set_by_index(idx: usize) -> bool {
+    let Some(set) = APP.with_borrow(|slot| slot.as_ref()?.settings.folder_sets.get(idx).cloned())
+    else {
+        return false;
+    };
+    close_all_inline_renames();
+    cancel_internal_drag();
+    switch_layout(set.layout);
+
+    let (syncs, main_hwnd) = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return (Vec::new(), None);
+        };
+        app.layout.split_x = set.split_x.clamp(0.15, 0.85);
+        app.layout.split_y = set.split_y.clamp(0.15, 0.85);
+
+        let visible = app.visible_panes.min(app.panes.len());
+        let mut syncs = Vec::new();
+        for pane_idx in 0..visible {
+            let Some(fp) = set.panes.get(pane_idx) else {
+                continue;
+            };
+            if fp.tabs.is_empty() {
+                continue;
+            }
+            let tabs_vec: Vec<Tab> = fp.tabs.iter().map(|p| app.next_tab(p.clone())).collect();
+            let Some(pane_tabs) = PaneTabs::from_tabs(tabs_vec, fp.active_tab) else {
+                continue;
+            };
+            let active_path = pane_tabs.active_tab().path.clone();
+            let pane_id = app.panes[pane_idx].id;
+            app.panes[pane_idx].cancel_load();
+            app.panes[pane_idx].watch = None;
+            app.panes[pane_idx].deferred_network = false;
+            app.io_pool.cancel_pane(pane_id);
+            app.panes[pane_idx].tabs = pane_tabs;
+            if let Some(s) = app.start_pane_navigate(pane_idx, active_path, false) {
+                syncs.push(s);
+            }
+        }
+        app.evict_hidden_tabs();
+        (syncs, Some(app.main_hwnd))
+    });
+
+    reposition_panes();
+    for s in syncs {
+        s.apply();
+    }
+    if let Some(h) = main_hwnd {
+        invalidate_rect(h, None);
+    }
+    true
+}
+
+fn delete_folder_set_by_index(idx: usize) -> bool {
+    let write_plan = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.settings_write_protected {
+            return Some(Err(
+                "settings.toml has errors and is write-protected; fix or remove it before editing folder sets."
+                    .to_string(),
+            ));
+        }
+        if idx >= app.settings.folder_sets.len() {
+            return None;
+        }
+        app.settings.folder_sets.remove(idx);
+        let save_target = app.config_paths.as_ref().map(|p| p.settings_path.clone());
+        let snapshot = app.settings.clone();
+        Some(Ok((save_target, snapshot)))
+    });
+    match write_plan {
+        Some(Ok((Some(path), settings))) => {
+            if let Err(e) = settings.save(&path) {
+                log::warn!("failed to save settings.toml: {e}");
+                show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                return false;
+            }
+            rebuild_menu_bar();
+            true
+        }
+        Some(Ok((None, _))) => {
+            rebuild_menu_bar();
+            true
+        }
+        Some(Err(msg)) => {
+            show_warning_banner(&msg);
+            false
+        }
+        None => false,
+    }
+}
+
 fn dispatch_command(cmd: usize) {
     let active = APP.with_borrow(|slot| slot.as_ref().map(|a| a.active_pane));
     let Some(active_idx) = active else {
@@ -2949,6 +3437,17 @@ fn dispatch_command(cmd: usize) {
         CMD_FILE_DELETE_PERM => delete_selected(active_idx, true),
         CMD_SELECT_ALL => select_all_in_pane(active_idx),
         CMD_OPEN_ITEM => open_selected_item(active_idx),
+        CMD_FOLDER_SET_SAVE => save_current_folder_set_dialog(),
+        c if (CMD_FOLDER_SET_LOAD_BASE..CMD_FOLDER_SET_LOAD_BASE + MAX_FOLDER_SETS)
+            .contains(&c) =>
+        {
+            let _ = load_folder_set_by_index(c - CMD_FOLDER_SET_LOAD_BASE);
+        }
+        c if (CMD_FOLDER_SET_DELETE_BASE..CMD_FOLDER_SET_DELETE_BASE + MAX_FOLDER_SETS)
+            .contains(&c) =>
+        {
+            let _ = delete_folder_set_by_index(c - CMD_FOLDER_SET_DELETE_BASE);
+        }
         _ => {}
     }
 }
@@ -3047,7 +3546,11 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let app = slot.as_mut()?;
                     let idx = app.active_pane;
                     let pane = app.panes.get(idx)?;
-                    if pane.visible && pane.path().is_network() && !pane.loading {
+                    if pane.visible
+                        && pane.path().is_network()
+                        && !pane.loading
+                        && !pane.deferred_network
+                    {
                         app.start_pane_background_refresh(idx)
                     } else {
                         None
@@ -3356,6 +3859,16 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             run_perf_action(wp.0);
             LRESULT(0)
         }
+        #[cfg(feature = "soak")]
+        WM_APP_SOAK => {
+            step_soak();
+            LRESULT(0)
+        }
+        #[cfg(feature = "soak")]
+        WM_TIMER if wp.0 == crate::soak::SOAK_ACK_TIMER_ID => {
+            step_soak();
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == crate::perf::CHURN_TIMER_ID => {
             let next = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
@@ -3380,6 +3893,8 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             for h in visible.into_iter().flatten() {
                 invalidate_rect(h, None);
             }
+            #[cfg(feature = "soak")]
+            wake_soak_if_active();
             LRESULT(0)
         }
         WM_NOTIFY => {
@@ -3430,15 +3945,28 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Take `App` out of `APP` BEFORE dropping so child `DestroyWindow`, `Watcher` drain,
-            // and `IoPool` shutdown never run while `APP` is borrowed.
-            let taken = APP.with_borrow_mut(|slot| {
+            // Snapshot session BEFORE tearing down panes while child state and window placement
+            // are still intact, then write atomically AFTER taking/dropping `App`.
+            let (session_save, taken) = APP.with_borrow_mut(|slot| {
+                let save = slot.as_ref().and_then(|app| {
+                    if app.save_session_on_exit && !app.session_write_protected {
+                        let path = app.config_paths.as_ref()?.session_path.clone();
+                        Some((path, snapshot_session(app, hwnd)))
+                    } else {
+                        None
+                    }
+                });
                 if let Some(app) = slot.as_ref() {
                     app.alive.store(false, Ordering::Release);
                 }
-                slot.take()
+                (save, slot.take())
             });
             drop(taken);
+            if let Some((session_path, session)) = session_save
+                && let Err(e) = session.save(&session_path)
+            {
+                log::warn!("failed to save session.toml: {e}");
+            }
             post_quit_message(0);
             LRESULT(0)
         }
@@ -3674,6 +4202,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         }
                         s
                     }
+                    PaneHit::ColumnDivider(col) => {
+                        app.dragging_col = Some((pane_idx, col));
+                        start_drag = true;
+                        None
+                    }
                     PaneHit::Empty => pane.select_row(None, &app.theme),
                     _ => None,
                 };
@@ -3706,26 +4239,89 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     PaneHit::Forward => go_forward(pane_idx),
                     PaneHit::Up => go_up(pane_idx),
                     PaneHit::CancelSlow => cancel_pane_load(pane_idx),
+                    PaneHit::LoadDeferred => refresh_pane(pane_idx),
+                    PaneHit::ColumnDivider(_) => {}
                     PaneHit::Column(c) => sort_pane(pane_idx, c),
                     PaneHit::Row(_) | PaneHit::Empty => invalidate_rect(hwnd, None),
                 }
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let hit_code = (lp.0 & 0xFFFF) as u32;
+            if hit_code == HTCLIENT {
+                let cursor = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    if app.dragging_col.is_some() {
+                        return Some(app.cursor_we);
+                    }
+                    let mut pt = POINT::default();
+                    // SAFETY: Standard Win32 cursor query.
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    let client_pt = screen_to_client(hwnd, pt);
+                    let pane = app.panes.iter().find(|p| p.hwnd() == hwnd)?;
+                    matches!(
+                        pane.hit_test(client_pt.x, client_pt.y, &app.theme),
+                        PaneHit::ColumnDivider(_)
+                    )
+                    .then_some(app.cursor_we)
+                });
+                if let Some(c) = cursor {
+                    c.activate();
+                    return LRESULT(1);
+                }
+            }
+            // SAFETY: Standard fallback to default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_MOUSEMOVE => {
+            let pt = lparam_point(lp);
+            let col_dragged = APP.with_borrow_mut(|slot| {
+                let Some(app) = slot.as_mut() else {
+                    return false;
+                };
+                if let Some((pane_idx, col)) = app.dragging_col {
+                    if let Some(pane) = app.panes.get_mut(pane_idx)
+                        && pane.drag_column_divider(col, pt.x, &app.theme)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                false
+            });
+            if col_dragged {
+                invalidate_rect(hwnd, None);
+                return LRESULT(0);
+            }
             let has_drag = APP.with_borrow(|slot| slot.as_ref().is_some_and(|a| a.drag.is_some()));
             if has_drag {
-                let pt = lparam_point(lp);
                 let screen_pt = client_to_screen(hwnd, pt);
                 update_internal_drag(screen_pt);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let was_col_drag = APP.with_borrow_mut(|slot| {
+                slot.as_mut().and_then(|a| a.dragging_col.take()).is_some()
+            });
+            if was_col_drag {
+                release_capture();
+                return LRESULT(0);
+            }
             finish_internal_drag();
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            APP.with_borrow_mut(|slot| {
+                if let Some(a) = slot.as_mut() {
+                    a.dragging_col = None;
+                }
+            });
             cancel_internal_drag();
             LRESULT(0)
         }
@@ -3826,6 +4422,21 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONDBLCLK => {
             let pt = lparam_point(lp);
+            let reset_col = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                if let PaneHit::ColumnDivider(col) = pane.hit_test(pt.x, pt.y, &app.theme) {
+                    Some(pane.reset_column_width(col))
+                } else {
+                    None
+                }
+            });
+            if let Some(changed) = reset_col {
+                if changed {
+                    invalidate_rect(hwnd, None);
+                }
+                return LRESULT(0);
+            }
             let notify_target = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
                 let main_hwnd = app.main_hwnd;
@@ -4121,7 +4732,7 @@ impl qx_win::uia::UiaListSource for AppUia {
         with_pane(hwnd, |app, idx| {
             let pane = &app.panes[idx];
             let spec = pane.sort_spec();
-            let cols = crate::list_pane::column_layout(pane.client_w, &app.theme);
+            let cols = pane.column_layout(&app.theme);
             Some(cols.map(|c| {
                 qx_win::uia::UiaColumn {
                     name: crate::list_pane::column_label(c.column)
@@ -4224,6 +4835,421 @@ impl qx_win::uia::UiaListSource for AppUia {
     }
 }
 
+#[cfg(feature = "soak")]
+fn wake_soak_if_active() {
+    let main = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        app.soak.as_ref()?;
+        Some(app.main_hwnd)
+    });
+    if let Some(h) = main {
+        post_message(h, WM_APP_SOAK, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(feature = "soak")]
+fn submit_soak_copy(src_dir: WidePath, seed_name: Vec<u16>, dst_dir: WidePath) -> Option<u64> {
+    let target_done = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane_id = app.panes.first()?.id;
+        let local_dir = app.panes.first()?.listing().local_dir.clone();
+        let req_id = app.enqueue_identity_capture(
+            pane_id,
+            src_dir.clone(),
+            local_dir,
+            vec![seed_name.clone()],
+            CaptureStore::None,
+        )?;
+        let target = app.file_op_completions.saturating_add(1);
+        app.issue(
+            IssuedAction::Submit {
+                request: FileOpRequest::Copy {
+                    items: vec![(src_dir, seed_name)],
+                    dst_dir,
+                },
+                require_identities: true,
+            },
+            Need::Capture(req_id),
+        );
+        Some(target)
+    });
+    pump_issued_ops();
+    target_done
+}
+
+#[cfg(feature = "soak")]
+fn submit_soak_delete(dst_dir: WidePath, seed_name: Vec<u16>) -> Option<u64> {
+    let target_done = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane_id = app.panes.first()?.id;
+        let req_id = app.enqueue_identity_capture(
+            pane_id,
+            dst_dir.clone(),
+            None,
+            vec![seed_name.clone()],
+            CaptureStore::None,
+        )?;
+        let target = app.file_op_completions.saturating_add(1);
+        app.issue(
+            IssuedAction::Submit {
+                request: FileOpRequest::PermanentDelete {
+                    items: vec![(dst_dir, seed_name)],
+                },
+                require_identities: true,
+            },
+            Need::Capture(req_id),
+        );
+        Some(target)
+    });
+    pump_issued_ops();
+    target_done
+}
+
+#[cfg(feature = "soak")]
+fn step_soak() {
+    use crate::soak::{SOAK_ACK_TIMER_ID, SoakPhase};
+    use qx_win::user::TimerGuard;
+
+    enum SoakAction {
+        None,
+        Repost,
+        PaintAndRepost(HWND),
+        EmitSample {
+            pane0: HWND,
+            main_hwnd: HWND,
+            iter: u64,
+            wait_ack: bool,
+            finished: bool,
+        },
+        OpenTabAndNav(WidePath),
+        SortAll,
+        SwitchTo2And4,
+        Layout1AndBack,
+        CloseTabAndOpenRename,
+        CloseRenameAndCopy {
+            src: WidePath,
+            dst: WidePath,
+            seed: Vec<u16>,
+        },
+        DeleteCopied {
+            dst: WidePath,
+            seed: Vec<u16>,
+        },
+        StartWindowsMenu(WidePath),
+        Exit(HWND),
+    }
+
+    let action = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return SoakAction::None;
+        };
+        let Some(soak) = app.soak.as_mut() else {
+            return SoakAction::None;
+        };
+
+        match soak.phase {
+            SoakPhase::WaitInit => {
+                if app
+                    .panes
+                    .first()
+                    .is_some_and(|p| !p.loading && p.active_tab().listing_loaded)
+                {
+                    soak.phase = SoakPhase::OpenTabAndNav10k;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::OpenTabAndNav10k => {
+                let f10k = soak.cfg.f10k_dir.clone();
+                soak.phase = SoakPhase::Wait10kLoad;
+                SoakAction::OpenTabAndNav(f10k)
+            }
+            SoakPhase::Wait10kLoad => {
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
+                    && p0.active_tab().listing_loaded
+                {
+                    let h = p0.hwnd();
+                    soak.phase = SoakPhase::SortColumns;
+                    return SoakAction::PaintAndRepost(h);
+                }
+                SoakAction::None
+            }
+            SoakPhase::SortColumns => {
+                soak.phase = SoakPhase::SwitchLayouts;
+                SoakAction::SortAll
+            }
+            SoakPhase::SwitchLayouts => {
+                soak.phase = SoakPhase::WaitLayout4;
+                SoakAction::SwitchTo2And4
+            }
+            SoakPhase::WaitLayout4 => {
+                let vis = app.visible_panes.min(app.panes.len());
+                if vis == 4 && app.panes[..vis].iter().all(|p| !p.loading) {
+                    soak.phase = SoakPhase::BackAndCloseTab;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::BackAndCloseTab => {
+                soak.phase = SoakPhase::WaitBackLoad;
+                SoakAction::Layout1AndBack
+            }
+            SoakPhase::WaitBackLoad => {
+                if app
+                    .panes
+                    .first()
+                    .is_some_and(|p| !p.loading && p.active_tab().listing_loaded)
+                {
+                    soak.phase = SoakPhase::CloseTabAndOpenRename;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::CloseTabAndOpenRename => {
+                soak.phase = SoakPhase::CloseRenameAndCopy;
+                SoakAction::CloseTabAndOpenRename
+            }
+            SoakPhase::CloseRenameAndCopy => {
+                let src = soak.cfg.src_dir.clone();
+                let dst = soak.cfg.dst_dir.clone();
+                let seed = soak.cfg.seed_name.clone();
+                SoakAction::CloseRenameAndCopy { src, dst, seed }
+            }
+            SoakPhase::WaitCopy { target_completions } => {
+                if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
+                {
+                    soak.phase = SoakPhase::DeleteCopied;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::DeleteCopied => {
+                let dst = soak.cfg.dst_dir.clone();
+                let seed = soak.cfg.seed_name.clone();
+                SoakAction::DeleteCopied { dst, seed }
+            }
+            SoakPhase::WaitDelete { target_completions } => {
+                if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
+                {
+                    if soak.cfg.windows_menu {
+                        let file_path = soak.cfg.src_dir.join_child(&soak.cfg.seed_name);
+                        soak.phase = SoakPhase::WaitWindowsMenu;
+                        return SoakAction::StartWindowsMenu(file_path);
+                    }
+                    soak.completed_iters += 1;
+                    if soak.should_sample() {
+                        let iter = soak.completed_iters;
+                        let wait_ack = soak.cfg.ack_path.is_some();
+                        let finished = soak.is_finished();
+                        let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                        soak.phase = if wait_ack {
+                            SoakPhase::WaitAck { iter }
+                        } else if finished {
+                            SoakPhase::Done
+                        } else {
+                            SoakPhase::OpenTabAndNav10k
+                        };
+                        return SoakAction::EmitSample {
+                            pane0,
+                            main_hwnd: app.main_hwnd,
+                            iter,
+                            wait_ack,
+                            finished,
+                        };
+                    }
+                    if soak.is_finished() {
+                        soak.write_mark(&format!("done={}", soak.completed_iters));
+                        soak.phase = SoakPhase::Done;
+                        return SoakAction::Exit(app.main_hwnd);
+                    }
+                    soak.phase = SoakPhase::OpenTabAndNav10k;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::WaitWindowsMenu => {
+                if soak.windows_menu_finished() {
+                    soak.windows_menu_done = None;
+                    soak.completed_iters += 1;
+                    if soak.should_sample() {
+                        let iter = soak.completed_iters;
+                        let wait_ack = soak.cfg.ack_path.is_some();
+                        let finished = soak.is_finished();
+                        let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                        soak.phase = if wait_ack {
+                            SoakPhase::WaitAck { iter }
+                        } else if finished {
+                            SoakPhase::Done
+                        } else {
+                            SoakPhase::OpenTabAndNav10k
+                        };
+                        return SoakAction::EmitSample {
+                            pane0,
+                            main_hwnd: app.main_hwnd,
+                            iter,
+                            wait_ack,
+                            finished,
+                        };
+                    }
+                    if soak.is_finished() {
+                        soak.write_mark(&format!("done={}", soak.completed_iters));
+                        soak.phase = SoakPhase::Done;
+                        return SoakAction::Exit(app.main_hwnd);
+                    }
+                    soak.phase = SoakPhase::OpenTabAndNav10k;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::WaitAck { iter } => {
+                if soak.ack_received(iter) {
+                    soak.ack_timer = None;
+                    if soak.is_finished() {
+                        soak.write_mark(&format!("done={}", soak.completed_iters));
+                        soak.phase = SoakPhase::Done;
+                        return SoakAction::Exit(app.main_hwnd);
+                    }
+                    soak.phase = SoakPhase::OpenTabAndNav10k;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::Done => SoakAction::None,
+        }
+    });
+
+    match action {
+        SoakAction::None => {}
+        SoakAction::Repost => wake_soak_if_active(),
+        SoakAction::PaintAndRepost(h) => {
+            if !h.is_invalid() {
+                invalidate_rect(h, None);
+                qx_win::user::update_window(h);
+            }
+            wake_soak_if_active();
+        }
+        SoakAction::EmitSample {
+            pane0,
+            main_hwnd,
+            iter,
+            wait_ack,
+            finished,
+        } => {
+            // Paint Pane 0 synchronously at full 1-pane size BEFORE writing `sample=` so the
+            // back buffer is always in the exact same state at every checkpoint (no low-priority
+            // WM_PAINT race).
+            if !pane0.is_invalid() {
+                invalidate_rect(pane0, None);
+                qx_win::user::update_window(pane0);
+            }
+            qx_win::metrics::compact_process_heap();
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut()
+                    && let Some(soak) = app.soak.as_mut()
+                {
+                    soak.write_mark(&format!("sample={iter}"));
+                    if wait_ack {
+                        if soak.ack_timer.is_none() {
+                            soak.ack_timer =
+                                TimerGuard::start(main_hwnd, SOAK_ACK_TIMER_ID, 15).ok();
+                        }
+                    } else if finished {
+                        soak.write_mark(&format!("done={iter}"));
+                    }
+                }
+            });
+            if !wait_ack {
+                if finished {
+                    post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                } else {
+                    wake_soak_if_active();
+                }
+            }
+        }
+        SoakAction::OpenTabAndNav(f10k) => {
+            dispatch_command(CMD_LAYOUT_1);
+            dispatch_command(CMD_TAB_NEW);
+            navigate_pane(0, f10k, true);
+        }
+        SoakAction::SortAll => {
+            dispatch_command(CMD_SORT_SIZE);
+            dispatch_command(CMD_SORT_MODIFIED);
+            dispatch_command(CMD_SORT_TYPE);
+            dispatch_command(CMD_SORT_NAME);
+            wake_soak_if_active();
+        }
+        SoakAction::SwitchTo2And4 => {
+            dispatch_command(CMD_LAYOUT_2H);
+            dispatch_command(CMD_LAYOUT_4);
+            wake_soak_if_active();
+        }
+        SoakAction::Layout1AndBack => {
+            dispatch_command(CMD_LAYOUT_1);
+            dispatch_command(CMD_NAV_BACK);
+        }
+        SoakAction::CloseTabAndOpenRename => {
+            dispatch_command(CMD_TAB_CLOSE);
+            // Select row 0 (`soak-seed.txt`) in pane 0 and open inline rename box.
+            let sync = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane = app.panes.first_mut()?;
+                let s = pane.select_row(Some(0), &app.theme);
+                Some((pane.hwnd(), s))
+            });
+            if let Some((h, s)) = sync {
+                if let Some(sc) = s {
+                    sc.apply();
+                }
+                invalidate_rect(h, None);
+            }
+            dispatch_command(CMD_FILE_RENAME);
+            wake_soak_if_active();
+        }
+        SoakAction::CloseRenameAndCopy { src, dst, seed } => {
+            close_all_inline_renames();
+            if let Some(target) = submit_soak_copy(src, seed, dst) {
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut()
+                        && let Some(soak) = app.soak.as_mut()
+                    {
+                        soak.phase = SoakPhase::WaitCopy {
+                            target_completions: target,
+                        };
+                    }
+                });
+            }
+        }
+        SoakAction::DeleteCopied { dst, seed } => {
+            if let Some(target) = submit_soak_delete(dst, seed) {
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut()
+                        && let Some(soak) = app.soak.as_mut()
+                    {
+                        soak.phase = SoakPhase::WaitDelete {
+                            target_completions: target,
+                        };
+                    }
+                });
+            }
+        }
+        SoakAction::StartWindowsMenu(file_path) => {
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut()
+                    && let Some(soak) = app.soak.as_mut()
+                {
+                    let plain: Vec<WideCString> =
+                        file_path.plain_shell_cstr().into_iter().collect();
+                    soak.windows_menu_done = Some(app.icons.exercise_context_menu(plain));
+                }
+            });
+        }
+        SoakAction::Exit(main_hwnd) => {
+            post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4313,6 +5339,7 @@ mod tests {
                     ],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4511,6 +5538,7 @@ mod tests {
                     paths: vec![root_path.clone(), beta_path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4715,6 +5743,7 @@ mod tests {
                     paths: vec![path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4755,6 +5784,7 @@ mod tests {
                     paths: vec![path.clone(), path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4874,6 +5904,7 @@ mod tests {
                         open_hook: Some(hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5016,6 +6047,7 @@ mod tests {
                         batch_hook: Some(batch_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5117,6 +6149,7 @@ mod tests {
                         watch_open_hook: Some(watch_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5202,6 +6235,7 @@ mod tests {
                     paths: vec![root_path],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5385,6 +6419,7 @@ mod tests {
                         delta_stat_hook: Some(delta_stat_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5552,6 +6587,7 @@ mod tests {
                 paths: vec![path],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -5724,6 +6760,7 @@ mod tests {
                 paths: vec![path],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -6013,6 +7050,7 @@ mod tests {
                 paths: vec![wide(&link), wide(&local), wide(&dotted)],
                 slow_net_ms: 2_000,
                 io_hooks: hooks,
+                ..StartupConfig::default()
             },
             true,
         )
@@ -6082,6 +7120,7 @@ mod tests {
                 paths: vec![WidePath::from_os_str(link.as_os_str()).unwrap()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -6154,6 +7193,7 @@ mod tests {
                 paths: vec![wp_a.clone(), wp_b.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6367,6 +7407,7 @@ mod tests {
                     })),
                     ..Default::default()
                 },
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6433,6 +7474,7 @@ mod tests {
                 paths: vec![wp],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6552,6 +7594,7 @@ mod tests {
                 paths: vec![wp_a.clone(), wp_b.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6666,6 +7709,7 @@ mod tests {
                 paths: vec![wp_src.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6738,5 +7782,425 @@ mod tests {
             before,
             "counters must return to baseline after detached worker finishes"
         );
+    }
+
+    #[test]
+    fn session_restore_preserves_panes_tabs_paths_sort_and_columns() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-sess-cfg", 0);
+        let dir_a = TempDir::create("qx-sess-a", 3);
+        let dir_b = TempDir::create("qx-sess-b", 4);
+        let dir_c = TempDir::create("qx-sess-c", 2);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Session 1: configure layout, tabs, sort, and column widths, then close cleanly.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path_a.clone(), path_c.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            open_tab_in_pane(0, Some(path_b.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].tabs.len() == 2)
+                })
+            }));
+
+            sort_pane(0, SortColumn::Size);
+            sort_pane(0, SortColumn::Size); // descending
+            sort_pane(1, SortColumn::Modified);
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                app.layout.split_x = 0.38;
+                app.panes[0].column_widths = ColumnWidths {
+                    size: 140,
+                    modified: 175,
+                    kind: 155,
+                };
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        assert!(paths.session_path.is_file(), "session.toml must be written");
+
+        // Session 2: restore from session.toml without CLI path overrides.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.layout.mode, LayoutMode::TwoSideBySide);
+                assert!((app.layout.split_x - 0.38).abs() < 0.01);
+                assert_eq!(app.panes.len(), 2);
+                assert_eq!(app.panes[0].tabs.len(), 2);
+                assert_eq!(app.panes[0].tabs.active_index(), 1);
+                assert_eq!(app.panes[0].tabs.tabs()[0].path, path_a);
+                assert_eq!(app.panes[0].tabs.tabs()[1].path, path_b);
+                assert_eq!(
+                    app.panes[0].sort_spec(),
+                    qx_core::SortSpec {
+                        column: SortColumn::Size,
+                        descending: true,
+                    }
+                );
+                assert_eq!(
+                    app.panes[0].column_widths,
+                    ColumnWidths {
+                        size: 140,
+                        modified: 175,
+                        kind: 155,
+                    }
+                );
+                assert_eq!(app.panes[1].path(), &path_c);
+                assert_eq!(app.panes[1].sort_spec().column, SortColumn::Modified);
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn session_restore_with_missing_and_unreachable_paths_never_blocks() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-unreach-cfg", 0);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let missing_local =
+            WidePath::from_os_str(cfg_dir.0.join("does-not-exist-subdir").as_os_str()).unwrap();
+        let unreachable_unc =
+            WidePath::from_str_path(r"\\qx-unreachable.invalid\share\sub").unwrap();
+        let hidden_unc = WidePath::from_str_path(r"\\qx-unreachable2.invalid\share").unwrap();
+
+        let session = SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window: None,
+            panes: vec![
+                SessionPane {
+                    tabs: vec![
+                        SessionTab {
+                            path: missing_local.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                        SessionTab {
+                            path: hidden_unc.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                    ],
+                    active_tab: 0,
+                    columns: ColumnWidths::default(),
+                },
+                SessionPane {
+                    tabs: vec![SessionTab {
+                        path: unreachable_unc.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: ColumnWidths::default(),
+                },
+            ],
+        };
+        session.save(&paths.session_path).unwrap();
+
+        let network_touched = Arc::new(AtomicBool::new(false));
+        let net_flag = Arc::clone(&network_touched);
+        let open_hook: qx_core::io_pool::OpenHook = Arc::new(move |path, _cancel| {
+            if path.is_network() {
+                net_flag.store(true, Ordering::Release);
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        let t0 = Instant::now();
+        let main_win = create_main_window(
+            StartupConfig {
+                cli_override: false,
+                config_paths: Some(paths),
+                io_hooks: qx_core::io_pool::IoTestHooks {
+                    open_hook: Some(open_hook),
+                    ..Default::default()
+                },
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let startup_elapsed = t0.elapsed();
+        assert!(
+            startup_elapsed < Duration::from_secs(2),
+            "restoring missing + unreachable session blocked startup: {startup_elapsed:?}"
+        );
+
+        // Wait for pane 0's missing local path to report unavailable asynchronously off UI thread.
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    !a.panes[0].loading && a.panes[0].active_tab().error_text.is_some()
+                })
+            })
+        }));
+
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            // Pane 0: missing local path shows error without blocking, preserves path.
+            assert_eq!(app.panes[0].path(), &missing_local);
+            assert!(app.panes[0].active_tab().error_text.is_some());
+            assert_eq!(app.panes[0].tabs.tabs()[1].path, hidden_unc);
+            // Pane 1: unreachable UNC path deferred lazily; network never touched at startup!
+            assert_eq!(app.panes[1].path(), &unreachable_unc);
+            assert!(app.panes[1].deferred_network);
+            assert!(!app.panes[1].loading);
+        });
+        assert!(
+            !network_touched.load(Ordering::Acquire),
+            "startup must never touch network paths"
+        );
+
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// §7 integration test: create a folder containing lone surrogate `U+D800` via `CreateDirectoryW`,
+    /// open it in a tab, save and restore the session, and verify the restored tab opens that same folder.
+    #[test]
+    fn session_restore_opens_folder_with_lone_surrogate_u_d800() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-d800-cfg", 0);
+        let root_dir = TempDir::create("qx-d800-root", 0);
+        let root_wp = WidePath::from_os_str(root_dir.0.as_os_str()).unwrap();
+        let bad_name: Vec<u16> = "qx_"
+            .encode_utf16()
+            .chain([0xD800u16])
+            .chain("_folder".encode_utf16())
+            .collect();
+        let bad_wp = root_wp.join_child(&bad_name);
+        let bad_cstr = bad_wp.extended_cstr().unwrap();
+        qx_win::file_ops::create_directory(&bad_cstr).unwrap();
+
+        // Create a marker file inside the `U+D800` folder using handle-relative Win32 API.
+        {
+            let dir_h = qx_win::file_ops::open_existing_dir_follow(
+                &bad_cstr,
+                qx_win::file_ops::OpenAccess::DirCreateWrite,
+                qx_win::file_ops::ShareMode::ReadWrite,
+            )
+            .unwrap();
+            let marker_name: Vec<u16> = "surrogate_marker.txt".encode_utf16().collect();
+            let _f = qx_win::file_ops::create_relative_file_exclusive(
+                &dir_h,
+                &marker_name,
+                qx_win::file_ops::OpenAccess::FileReadWriteDelete,
+                qx_win::file_ops::ShareMode::ReadWrite,
+                false,
+            )
+            .unwrap();
+        }
+
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Session 1: open the `U+D800` folder and save session on exit.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![bad_wp.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                })
+            }));
+            shutdown_main_window(main_win);
+        }
+
+        let raw_toml = std::fs::read_to_string(&paths.session_path).unwrap();
+        assert!(
+            raw_toml.contains("utf16"),
+            "expected hex utf16 encoding in session.toml: {raw_toml}"
+        );
+
+        // Session 2: restore session and verify the tab opens the exact `U+D800` folder.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(
+                    app.panes[0].path().extended_utf16(),
+                    bad_wp.extended_utf16()
+                );
+                let entry = app.panes[0].listing().get(0).unwrap();
+                assert_eq!(
+                    String::from_utf16_lossy(app.panes[0].listing().name_utf16(entry)),
+                    "surrogate_marker.txt"
+                );
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        // Clean up the `U+D800` folder explicitly before `TempDir::drop`.
+        if let Ok(h) = qx_win::file_ops::open_root_no_follow(
+            &bad_cstr,
+            qx_win::file_ops::OpenAccess::DirHoldDelete,
+            qx_win::file_ops::ShareMode::ReadWrite,
+            true,
+        ) {
+            let _ = qx_win::file_ops::delete_owned_dir_tree_by_handle(h);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn folder_set_save_load_and_delete_round_trip() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-fset-cfg", 0);
+        let dir_a = TempDir::create("qx-fset-a", 2);
+        let dir_b = TempDir::create("qx-fset-b", 3);
+        let dir_c = TempDir::create("qx-fset-c", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path_a.clone(), path_b.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            open_tab_in_pane(0, Some(path_c.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].tabs.len() == 2)
+                })
+            }));
+
+            assert!(save_current_folder_set("Work & Docs"));
+            assert!(paths.settings_path.is_file());
+
+            // Change to 1 pane on dir_c, then load the saved folder set back.
+            switch_layout(LayoutMode::Single);
+            navigate_pane(0, path_c.clone(), false);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            assert!(load_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes[..2].iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.layout.mode, LayoutMode::TwoSideBySide);
+                assert_eq!(app.panes[0].tabs.len(), 2);
+                assert_eq!(app.panes[0].tabs.tabs()[0].path, path_a);
+                assert_eq!(app.panes[0].tabs.tabs()[1].path, path_c);
+                assert_eq!(app.panes[1].path(), &path_b);
+            });
+
+            // Delete the folder set and confirm persistence.
+            assert!(delete_folder_set_by_index(0));
+            let reloaded = Settings::load(&paths.settings_path);
+            assert!(reloaded.value.folder_sets.is_empty());
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 }
