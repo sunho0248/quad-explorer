@@ -9,11 +9,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, GetDriveTypeW, GetFileAttributesExW,
-    GetFileExInfoStandard, GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING,
-    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetDriveTypeW, GetFileAttributesExW, GetFileExInfoStandard, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetFullPathNameW, MOVE_FILE_FLAGS, MoveFileExW, OPEN_EXISTING,
+    VOLUME_NAME_DOS, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 
@@ -46,6 +47,54 @@ const DRIVE_REMOTE: u32 = 4;
 pub fn is_remote_drive_root(root: &WideCStr) -> bool {
     // SAFETY: `root` is validated NUL-terminated UTF-16.
     unsafe { GetDriveTypeW(root.as_pcwstr()) == DRIVE_REMOTE }
+}
+
+/// Whether the drive at `root` (e.g. `C:\`) is local: `DRIVE_REMOTE` is not, while
+/// `DRIVE_UNKNOWN` and `DRIVE_NO_ROOT_DIR` are unknown (`None`). Uses `GetDriveTypeW`.
+pub fn drive_root_is_local(root: &WideCStr) -> Option<bool> {
+    // SAFETY: `root` is validated NUL-terminated UTF-16.
+    drive_type_is_local(unsafe { GetDriveTypeW(root.as_pcwstr()) })
+}
+
+/// `GetDriveTypeW` result → local? (`0` unknown, `1` no root dir, `4` remote).
+fn drive_type_is_local(drive_type: u32) -> Option<bool> {
+    match drive_type {
+        0 | 1 => None,
+        DRIVE_REMOTE => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// Renames `from` to `to` and fails if `to` already exists (`MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING`): never replaces anything.
+pub fn rename_no_replace(from: &WideCStr, to: &WideCStr) -> Result<(), WinError> {
+    // SAFETY: both paths are validated NUL-terminated UTF-16.
+    unsafe { MoveFileExW(from.as_pcwstr(), to.as_pcwstr(), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| WinError::from_windows(&e))
+}
+
+/// The path an open `handle` really refers to, links and junctions resolved (`GetFinalPathNameByHandleW`),
+/// e.g. `\\?\C:\dir` or `\\?\UNC\server\share\dir`.
+pub fn final_path_of(handle: &WinHandle) -> Result<Vec<u16>, WinError> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `handle` is a valid open handle; `buf` is a writable UTF-16 buffer.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw(),
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        } as usize;
+        if n == 0 {
+            return Err(WinError::last());
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// Normalizes a Win32 path via `GetFullPathNameW` (returns UTF-16 without trailing NUL).
@@ -351,4 +400,30 @@ pub fn filetime_to_local_parts(ft_i64: i64) -> Option<LocalDateTime> {
         hour: st.wHour,
         minute: st.wMinute,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WideCString;
+
+    #[test]
+    fn unknown_and_rootless_drives_are_not_local() {
+        assert_eq!(drive_type_is_local(0), None, "DRIVE_UNKNOWN");
+        assert_eq!(drive_type_is_local(1), None, "DRIVE_NO_ROOT_DIR");
+        assert_eq!(drive_type_is_local(DRIVE_REMOTE), Some(false));
+        for local in [2, 3, 5, 6] {
+            assert_eq!(drive_type_is_local(local), Some(true), "{local}");
+        }
+        // A letter with nothing mounted is DRIVE_NO_ROOT_DIR from the real call (skipped when
+        // every letter is in use).
+        if let Some(free) = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|d| !std::path::Path::new(&format!("{d}:\\")).exists())
+        {
+            let root = WideCString::new(&format!("{free}:\\")).unwrap();
+            assert_eq!(drive_root_is_local(&root), None, "{free}:");
+        }
+    }
 }

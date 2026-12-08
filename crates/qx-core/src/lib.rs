@@ -24,7 +24,7 @@ pub use error::{Error, Lang};
 pub use history::NavHistory;
 pub use io_pool::{CancelToken, IoPool, LoadEvent};
 pub use layout::{LayoutGeometry, LayoutMode, PaneLayout, Rect, SplitterAxis, SplitterRect};
-pub use listing::{DeltaUpdate, Entry, Listing, View};
+pub use listing::{DeltaUpdate, Entry, Listing, SortColumn, SortSpec, View};
 pub use nav::{NavKey, TypeToFind, move_selection};
 pub use path::WidePath;
 pub use tabs::{

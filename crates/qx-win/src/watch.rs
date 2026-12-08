@@ -301,6 +301,29 @@ impl WatchPort {
         std::sync::Arc::clone(&self.last_batch_events)
     }
 
+    /// Test fixture: adds slot `id` with NO real read and queues one crafted completion packet
+    /// (key `id`, the slot's own `OVERLAPPED`, 0 bytes, `STATUS_SUCCESS`) that stands in for it.
+    /// `poll_completions` then consumes it exactly like a real 0-byte completion (overflow) and
+    /// arms a real read, so packets queued this way dequeue deterministically in one batch.
+    #[cfg(test)]
+    pub(crate) fn add_slot_with_posted_packet(
+        &mut self,
+        id: usize,
+        dir_handle: WinHandle,
+    ) -> Result<(), WinError> {
+        let mut slot = WatchSlot::create(id, dir_handle, &self.iocp)?;
+        let ov = slot.inner_ref().overlapped.get();
+        // SAFETY: valid IOCP; `ov` stays pinned in `slot` (owned by `self.slots`) until the
+        // packet is dequeued, and the kernel never touches it (no read was issued).
+        unsafe { PostQueuedCompletionStatus(self.iocp.handle.as_raw(), 0, id, Some(ov)) }
+            .map_err(|e| WinError::from_windows(&e))?;
+        slot.read_pending = true;
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::WATCH_PENDING_READS);
+        self.slots.insert(id, slot);
+        Ok(())
+    }
+
     /// Returns a weak, thread-safe waker for this port.
     pub fn waker(&self) -> WatchWaker {
         WatchWaker {

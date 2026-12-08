@@ -72,6 +72,10 @@ pub struct Icon {
     raw: HICON,
 }
 
+// SAFETY: an HICON is a process-wide USER handle usable from any thread; `Icon` owns it
+// exclusively, so moving it (e.g. from the shell thread to the UI thread) is sound.
+unsafe impl Send for Icon {}
+
 impl Icon {
     /// # Safety
     /// `raw` must be a valid, non-shared `HICON` created by the caller.
@@ -720,6 +724,78 @@ pub fn screen_to_client(hwnd: HWND, mut pt: POINT) -> POINT {
     pt
 }
 
+/// Converts a client RECT of `hwnd` to screen coordinates.
+pub fn client_rect_to_screen(hwnd: HWND, rc: RECT) -> RECT {
+    let mut pts = [
+        POINT {
+            x: rc.left,
+            y: rc.top,
+        },
+        POINT {
+            x: rc.right,
+            y: rc.bottom,
+        },
+    ];
+    // SAFETY: `pts` is a valid stack array of two POINTs.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pts[0]);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pts[1]);
+    }
+    RECT {
+        left: pts[0].x,
+        top: pts[0].y,
+        right: pts[1].x,
+        bottom: pts[1].y,
+    }
+}
+
+/// Paints `hwnd` now if it has an invalid region (sends `WM_PAINT` synchronously).
+pub fn update_window(hwnd: HWND) {
+    // SAFETY: `UpdateWindow` on a window handle has no memory-safety preconditions.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) };
+}
+
+/// Refresh rate (Hz) of the monitor showing `hwnd`, from the display settings, so it never
+/// depends on how fast the app itself draws. VMs that report 0/1 ("hardware default") fall back
+/// to DWM's composition rate. `None` if neither is known.
+pub fn monitor_refresh_hz(hwnd: HWND) -> Option<f64> {
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `mi` / `dm` have their sizes set; `szDevice` is NUL-terminated by the OS.
+    let hz = unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        (GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()).as_bool()
+            && EnumDisplaySettingsW(
+                windows::core::PCWSTR(mi.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool())
+        .then_some(dm.dmDisplayFrequency)
+    };
+    if let Some(hz) = hz.filter(|&hz| hz > 1) {
+        return Some(f64::from(hz));
+    }
+    let mut t = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `t.cbSize` is set; a null window asks for the composition timing.
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut t) }.ok()?;
+    let r = t.rateRefresh;
+    (r.uiNumerator != 0 && r.uiDenominator != 0)
+        .then(|| f64::from(r.uiNumerator) / f64::from(r.uiDenominator))
+}
+
 pub fn dwm_flush() {
     // SAFETY: Standard compositor sync call.
     let _ = unsafe { DwmFlush() };
@@ -747,6 +823,54 @@ pub fn run_message_loop() {
     // SAFETY: Standard Win32 message pump.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Creates the calling thread's message queue (so `post_thread_wake` can reach it) and returns
+/// the thread id.
+pub fn init_thread_message_queue() -> u32 {
+    let mut msg = MSG::default();
+    // SAFETY: `PeekMessageW` with `PM_NOREMOVE` only forces queue creation.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+            &mut msg,
+            None,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+        );
+        windows::Win32::System::Threading::GetCurrentThreadId()
+    }
+}
+
+/// Posts a `WM_NULL` to thread `tid` to wake its `wait_for_thread_messages`.
+pub fn post_thread_wake(tid: u32) -> bool {
+    // SAFETY: Posting `WM_NULL` to a thread queue has no side effects beyond waking it.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+            tid,
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    }
+    .is_ok()
+}
+
+/// Waits up to `timeout_ms` for any message on this thread's queue, then dispatches every
+/// queued message (an STA thread must pump so COM and the shell can call back into it).
+pub fn wait_and_pump_thread_messages(timeout_ms: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    };
+    // SAFETY: Waiting on no handles with a message wake mask is valid; the pump is standard.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

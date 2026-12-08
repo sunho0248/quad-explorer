@@ -83,6 +83,11 @@ pub fn process_snapshot(child: &Child, pid: u32) -> Result<ProcessMetrics, WinEr
 
 /// Counts OS threads belonging to `pid` using a `WinHandle`-wrapped Toolhelp snapshot.
 pub fn count_process_threads(pid: u32) -> Result<u32, WinError> {
+    Ok(process_thread_ids(pid)?.len() as u32)
+}
+
+/// Thread ids of `pid` from a Toolhelp snapshot.
+pub fn process_thread_ids(pid: u32) -> Result<Vec<u32>, WinError> {
     // SAFETY: `CreateToolhelp32Snapshot` returns a kernel handle immediately wrapped in `WinHandle`.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
         .map_err(|err| WinError::from_windows(&err))?;
@@ -92,13 +97,13 @@ pub fn count_process_threads(pid: u32) -> Result<u32, WinError> {
         dwSize: size_of::<THREADENTRY32>() as u32,
         ..Default::default()
     };
-    let mut count = 0u32;
+    let mut ids = Vec::new();
     // SAFETY: `snap` is a valid Toolhelp snapshot handle; `entry.dwSize` is initialized.
     unsafe {
         if Thread32First(snap.as_raw(), &mut entry).is_ok() {
             loop {
                 if entry.th32OwnerProcessID == pid {
-                    count += 1;
+                    ids.push(entry.th32ThreadID);
                 }
                 if Thread32Next(snap.as_raw(), &mut entry).is_err() {
                     break;
@@ -106,7 +111,64 @@ pub fn count_process_threads(pid: u32) -> Result<u32, WinError> {
             }
         }
     }
-    Ok(count)
+    Ok(ids)
+}
+
+/// One thread of another process: CPU cycles so far, creation time and description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSample {
+    pub tid: u32,
+    /// `QueryThreadCycleTime`: exact, unlike the 15.625 ms-tick `GetProcessTimes` counters.
+    pub cycles: u64,
+    pub created: u64,
+    /// `GetThreadDescription` (Rust sets it from the thread name), empty when unnamed.
+    pub name: String,
+}
+
+/// Samples every thread of `pid`. Threads that exit between the snapshot and the query are
+/// skipped.
+pub fn process_thread_samples(pid: u32) -> Result<Vec<ThreadSample>, WinError> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::System::Threading::{
+        GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut out = Vec::new();
+    for tid in process_thread_ids(pid)? {
+        // SAFETY: the returned handle is immediately owned by `WinHandle`.
+        let Ok(raw) = (unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }) else {
+            continue;
+        };
+        let th = unsafe { WinHandle::from_raw(raw)? };
+        let mut cycles = 0u64;
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        // SAFETY: `th` is a valid thread handle with query access; out-pointers are locals.
+        let ok = unsafe {
+            QueryThreadCycleTime(th.as_raw(), &mut cycles).is_ok()
+                && GetThreadTimes(th.as_raw(), &mut c, &mut e, &mut k, &mut u).is_ok()
+        };
+        if !ok {
+            continue;
+        }
+        // SAFETY: on success the description is a LocalAlloc'd NUL-terminated string we free.
+        let name = unsafe {
+            match GetThreadDescription(th.as_raw()) {
+                Ok(p) if !p.is_null() => {
+                    let s = p.to_string().unwrap_or_default();
+                    let _ = LocalFree(Some(HLOCAL(p.0.cast())));
+                    s
+                }
+                _ => String::new(),
+            }
+        };
+        out.push(ThreadSample {
+            tid,
+            cycles,
+            created: filetime_to_u64(c),
+            name,
+        });
+    }
+    Ok(out)
 }
 
 /// Returns `(gdi_objects, user_objects)` for the current process from `GetGuiResources`.

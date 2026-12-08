@@ -109,27 +109,7 @@ impl WidePath {
     ///   reserved DOS device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `COM¹`–`COM³`,
     ///   `LPT1`–`LPT9`, `LPT¹`–`LPT³`).
     pub fn needs_verbatim_prefix(&self) -> bool {
-        if !self.extended.starts_with(&EXT_UNC_PREFIX) && !is_drive_letter_extended(&self.extended)
-        {
-            return true;
-        }
-        let root_len = root_prefix_len(&self.extended);
-        let body = &self.extended[root_len..];
-        let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
-        if trimmed.is_empty() {
-            return false;
-        }
-        for comp in trimmed.split(|&c| c == BACKSLASH) {
-            if comp.is_empty()
-                || comp == [b'.' as u16]
-                || comp == [b'.' as u16, b'.' as u16]
-                || matches!(comp.last(), Some(&c) if c == b' ' as u16 || c == b'.' as u16)
-                || is_dos_device_name(comp)
-            {
-                return true;
-            }
-        }
-        false
+        extended_needs_verbatim(&self.extended)
     }
 
     /// Returns the user-facing UTF-16 display form (`C:\...` or `\\server\share\...`),
@@ -307,6 +287,47 @@ impl WidePath {
     }
 }
 
+/// Decides from a handle's final path (links resolved, see `qx_win::fs::final_path_of`) whether the
+/// folder lives on a local volume: `\\?\UNC\...` is remote, `\\?\X:\...` is local unless `X:` is a
+/// remote drive, and anything else (or a drive of unknown type or without a root) is unknown.
+pub fn final_path_is_local(final_path: &[u16]) -> Option<bool> {
+    if final_path.starts_with(&EXT_UNC_PREFIX) {
+        return Some(false);
+    }
+    if !is_drive_letter_extended(final_path) {
+        return None;
+    }
+    let root = WideCString::from_utf16(&[final_path[EXT_PREFIX.len()], COLON, BACKSLASH]).ok()?;
+    qx_win::fs::drive_root_is_local(&root)
+}
+
+/// `\\?\X:\...` → `X:\...` (the form the shell takes), only when stripping the prefix keeps the
+/// meaning (`needs_verbatim_prefix` on the whole path: no trailing dot or space, `.`/`..` or DOS
+/// device component, so `reports.` can never turn into its sibling `reports`); `None` otherwise.
+pub fn plain_drive_path(ext: &[u16]) -> Option<&[u16]> {
+    (is_drive_letter_extended(ext) && !extended_needs_verbatim(ext))
+        .then(|| &ext[EXT_PREFIX.len()..])
+}
+
+/// `WidePath::needs_verbatim_prefix` for any extended path.
+fn extended_needs_verbatim(ext: &[u16]) -> bool {
+    if !ext.starts_with(&EXT_UNC_PREFIX) && !is_drive_letter_extended(ext) {
+        return true;
+    }
+    let body = &ext[root_prefix_len(ext)..];
+    let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split(|&c| c == BACKSLASH).any(|comp| {
+        comp.is_empty()
+            || comp == [b'.' as u16]
+            || comp == [b'.' as u16, b'.' as u16]
+            || matches!(comp.last(), Some(&c) if c == b' ' as u16 || c == b'.' as u16)
+            || is_dos_device_name(comp)
+    })
+}
+
 /// Returns `true` if `ext` is an extended drive-letter path (`\\?\X:` or `\\?\X:\...`).
 fn is_drive_letter_extended(ext: &[u16]) -> bool {
     if !ext.starts_with(&EXT_PREFIX) || ext.len() < EXT_PREFIX.len() + 2 {
@@ -443,6 +464,46 @@ fn normalize_trailing_sep(mut ext: Vec<u16>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_path_decides_local_volume() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            final_path_is_local(&w(r"\\?\UNC\srv\share\dir")),
+            Some(false)
+        );
+        assert_eq!(final_path_is_local(&w(r"\\?\C:\Windows")), Some(true));
+        assert_eq!(final_path_is_local(&w(r"\\?\Volume{0}\dir")), None);
+        assert_eq!(final_path_is_local(&w(r"C:\Windows")), None);
+        // A drive letter with nothing mounted (DRIVE_NO_ROOT_DIR) is unknown, not local.
+        // (Skipped when every letter is in use.)
+        if let Some(free) = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|d| !std::path::Path::new(&format!("{d}:\\")).exists())
+        {
+            assert_eq!(final_path_is_local(&w(&format!(r"\\?\{free}:\dir"))), None);
+        }
+    }
+
+    /// The shell form drops `\\?\` only when that keeps the meaning of the whole path.
+    #[test]
+    fn plain_drive_path_keeps_verbatim_names_verbatim() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let plain = |s: &str| plain_drive_path(&w(s)).map(String::from_utf16_lossy);
+        assert_eq!(plain(r"\\?\C:\a\b.exe").as_deref(), Some(r"C:\a\b.exe"));
+        for verbatim in [
+            r"\\?\C:\reports.\a.exe", // would become the sibling `reports`
+            r"\\?\C:\space \a.exe",
+            r"\\?\C:\d\a.exe.",
+            r"\\?\C:\d\con",
+            r"\\?\C:\d\..\a.exe",
+            r"\\?\UNC\srv\share\a.exe",
+            r"\\?\Volume{0}\a.exe",
+        ] {
+            assert_eq!(plain(verbatim), None, "{verbatim}");
+        }
+    }
 
     #[test]
     fn converts_local_and_unc_paths_to_extended_and_display() {

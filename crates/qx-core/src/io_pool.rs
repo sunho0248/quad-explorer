@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use qx_win::fs::{
-    DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches,
+    DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches, final_path_of,
     open_directory_for_listing, open_directory_for_watch, stat_entry_with_name,
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
@@ -383,6 +383,10 @@ pub type OpenHook =
 #[cfg(any(test, feature = "test-hooks"))]
 pub type DeltaStatHook = Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
 
+/// Replaces the local-volume decision for an opened folder; gets the handle's final path.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type LocalHook = Arc<dyn Fn(&[u16]) -> Option<bool> + Send + Sync>;
+
 /// Optional hooks for deterministic debug/test control of opens, watch opens, deltas, and batches.
 /// Never compiled in release builds (enforced by `compile_error!`).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -392,6 +396,7 @@ pub struct IoTestHooks {
     pub open_hook: Option<OpenHook>,
     pub watch_open_hook: Option<WatchOpenHook>,
     pub delta_stat_hook: Option<DeltaStatHook>,
+    pub local_hook: Option<LocalHook>,
 }
 
 #[derive(Clone)]
@@ -404,6 +409,8 @@ struct TestHooks {
     watch_open_hook: Option<WatchOpenHook>,
     #[cfg(any(test, feature = "test-hooks"))]
     delta_stat_hook: Option<DeltaStatHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    local_hook: Option<LocalHook>,
     max_retry_backoff: Duration,
 }
 
@@ -418,6 +425,8 @@ impl Default for TestHooks {
             watch_open_hook: None,
             #[cfg(any(test, feature = "test-hooks"))]
             delta_stat_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            local_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
     }
@@ -481,6 +490,7 @@ impl IoPool {
                 open_hook: hooks.open_hook,
                 watch_open_hook: hooks.watch_open_hook,
                 delta_stat_hook: hooks.delta_stat_hook,
+                local_hook: hooks.local_hook,
                 ..TestHooks::default()
             },
             OwnedThread::spawn,
@@ -1289,6 +1299,23 @@ fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHa
     open_directory_for_watch(&ext_cstr)
 }
 
+/// The opened folder's final path (links resolved, `\\?\X:\...` form) when it is verified to be
+/// on a local volume; `None` if remote, unknown, or the check failed.
+fn verified_local_dir(dir: &WinHandle, hooks: &TestHooks) -> Option<Vec<u16>> {
+    let final_path = final_path_of(dir).ok()?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    let local = match hooks.local_hook {
+        Some(ref hook) => hook(&final_path),
+        None => crate::path::final_path_is_local(&final_path),
+    };
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let local = {
+        let _ = hooks;
+        crate::path::final_path_is_local(&final_path)
+    };
+    (local == Some(true)).then_some(final_path)
+}
+
 fn open_dir_with_hooks(
     path: &WidePath,
     cancel: &CancelToken,
@@ -1516,6 +1543,8 @@ fn execute_job(
     }
 
     let mut chunk = Listing::new();
+    // Rides on the first chunk to reach the UI (later chunks only extend it).
+    chunk.local_dir = verified_local_dir(&dir_handle, hooks);
     let mut total_entries = 0usize;
     let mut streamed = false;
     let start = Instant::now();
@@ -2439,7 +2468,12 @@ mod tests {
         assert_eq!(entered.load(Ordering::Acquire), 2);
 
         let t0 = Instant::now();
+        let watchdog = qx_win::test_watchdog::Watchdog::arm(
+            "IoPool::drop with stalled workers",
+            Duration::from_secs(5),
+        );
         drop(pool);
+        watchdog.disarm();
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "IoPool::drop hung waiting on stalled drive-letter/UNC workers ({:?})",
@@ -2460,6 +2494,10 @@ mod tests {
 
         let spawned = AtomicUsize::new(0);
         let t0 = Instant::now();
+        let watchdog = qx_win::test_watchdog::Watchdog::arm(
+            "IoPool::build after spawn failure",
+            Duration::from_secs(5),
+        );
         let res = IoPool::build(
             2,
             2,
@@ -2476,6 +2514,7 @@ mod tests {
             },
         );
 
+        watchdog.disarm();
         assert!(res.is_err(), "second worker spawn failure must return Err");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
