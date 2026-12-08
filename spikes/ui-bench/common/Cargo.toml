@@ -1,0 +1,9 @@
+[package]
+name = "common"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies.windows-sys]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading"]

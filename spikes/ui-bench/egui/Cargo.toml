@@ -1,0 +1,13 @@
+[package]
+name = "ui-egui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+
+[dependencies]
+common = { path = "../common" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "system_fonts"] }
