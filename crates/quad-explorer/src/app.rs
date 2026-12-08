@@ -12,38 +12,49 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
+use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply};
 use qx_core::{
     ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey, PaneLayout,
     PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
     evict_excess_hidden_listings, move_selection,
 };
+use qx_win::shell_ops::show_windows_context_menu;
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
-    defer_window_positions, get_client_rect, get_dpi_for_window, get_vscroll_track_pos,
-    get_window_text_utf16, get_window_user_data, invalidate_rect, is_key_down, lparam_point,
-    post_message, post_quit_message, register_window_class, release_capture, run_message_loop,
-    screen_to_client, send_notify, set_capture, set_focus, set_window_bounds, wparam_wheel_delta,
+    client_to_screen, confirm_yes_no_default_no, defer_window_positions, drag_threshold,
+    get_client_rect, get_dpi_for_window, get_vscroll_track_pos, get_window_text_utf16,
+    get_window_user_data, invalidate_rect, is_key_down, lparam_point, post_message,
+    post_quit_message, register_window_class, release_capture, run_message_loop, screen_to_client,
+    send_notify, set_capture, set_control_font, set_edit_selection, set_focus, set_window_bounds,
+    subclass_window, wparam_wheel_delta,
 };
 use qx_win::{ComInit, Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_F6, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CW_USEDEFAULT, DefWindowProcW, HTCLIENT, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, WA_INACTIVE, WINDOW_EX_STYLE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW,
+    CS_DBLCLKS, CW_USEDEFAULT, DefWindowProcW, ES_AUTOHSCROLL, HTCLIENT, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+use crate::file_ops_ui::{
+    BannerHit, FileOpBanner, banner_from_report, hit_test_banner, paint_banner,
+    rename_stem_selection_end, show_conflict_dialog, show_new_folder_dialog,
+    show_non_recyclable_dialog, show_readonly_dialog, unique_new_folder_name,
+};
 use crate::icons::IconCache;
 use crate::list_pane::{
-    NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
+    InlineRename, NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
     SLOW_NET_TIMER_ID,
 };
 use crate::notify::{
@@ -60,6 +71,8 @@ const WM_APP_ICONS: u32 = WM_APP + 3;
 const WM_APP_UIA_INVOKE: u32 = WM_APP + 4;
 /// `xtask perf` scripted step (`wParam` = `perf::Action` index); only with `QX_PERF_OUT` set.
 const WM_APP_PERF: u32 = WM_APP + 5;
+/// Posted by `FileOpQueue` whenever a progress update, interactive prompt, or completion arrives.
+const WM_APP_FILEOP: u32 = WM_APP + 6;
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -83,6 +96,40 @@ const CMD_SORT_NAME: usize = 4001;
 const CMD_SORT_SIZE: usize = 4002;
 const CMD_SORT_MODIFIED: usize = 4003;
 const CMD_SORT_TYPE: usize = 4004;
+const CMD_FILE_COPY: usize = 5001;
+const CMD_FILE_CUT: usize = 5002;
+const CMD_FILE_PASTE: usize = 5003;
+const CMD_FILE_COPY_OTHER_PANE: usize = 5004;
+const CMD_FILE_MOVE_OTHER_PANE: usize = 5005;
+const CMD_FILE_RENAME: usize = 5006;
+const CMD_FILE_NEW_FOLDER: usize = 5007;
+const CMD_FILE_DELETE_RECYCLE: usize = 5008;
+const CMD_FILE_DELETE_PERM: usize = 5009;
+const CMD_SELECT_ALL: usize = 5010;
+const CMD_OPEN_ITEM: usize = 5011;
+const CMD_WINDOWS_MENU: usize = 5012;
+
+/// Internal copy/cut selection stored in `App` (no OLE clipboard bloat).
+#[derive(Debug, Clone)]
+struct ClipboardItems {
+    items: Vec<(WidePath, Vec<u16>)>,
+    is_cut: bool,
+}
+
+/// Active non-OLE internal drag between panes (docs/architecture.md §3).
+struct InternalDrag {
+    src_pane_idx: usize,
+    src_path: WidePath,
+    items: Vec<Vec<u16>>,
+    clicked_row: usize,
+    preserve_multi_until_up: bool,
+    start_screen: POINT,
+    active: bool,
+    target_pane_idx: Option<usize>,
+    target_folder_row: Option<usize>,
+    target_dir: Option<WidePath>,
+    is_copy: bool,
+}
 
 /// Startup configuration parsed from command-line arguments.
 pub struct StartupConfig {
@@ -119,6 +166,10 @@ struct App {
     next_pane_id: usize,
     watcher: Watcher,
     io_pool: IoPool,
+    file_ops: FileOpQueue,
+    file_op_banner: FileOpBanner,
+    clipboard: Option<ClipboardItems>,
+    drag: Option<InternalDrag>,
     dragging_splitter: Option<SplitterAxis>,
     hover_splitter: Option<SplitterAxis>,
     client_w: i32,
@@ -129,6 +180,12 @@ struct App {
 }
 
 impl App {
+    /// Height available for the pane grid above the optional bottom file-op progress strip.
+    #[inline]
+    fn pane_area_height(&self) -> i32 {
+        (self.client_h - self.file_op_banner.height(&self.theme)).max(0)
+    }
+
     fn next_tab(&mut self, path: WidePath) -> Tab {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -245,8 +302,31 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     let mut bar = Menu::new_bar()?;
 
     let mut file_menu = Menu::new_popup()?;
+    file_menu.append_string(
+        CMD_FILE_NEW_FOLDER,
+        &to_wide_cstr("New &Folder\tCtrl+Shift+N")?,
+    )?;
     file_menu.append_string(CMD_TAB_NEW, &to_wide_cstr("New &Tab\tCtrl+T")?)?;
     file_menu.append_string(CMD_TAB_CLOSE, &to_wide_cstr("&Close Tab\tCtrl+W")?)?;
+    file_menu.append_separator()?;
+    file_menu.append_string(CMD_FILE_COPY, &to_wide_cstr("&Copy\tCtrl+C")?)?;
+    file_menu.append_string(CMD_FILE_CUT, &to_wide_cstr("Cu&t\tCtrl+X")?)?;
+    file_menu.append_string(CMD_FILE_PASTE, &to_wide_cstr("&Paste\tCtrl+V")?)?;
+    file_menu.append_string(
+        CMD_FILE_COPY_OTHER_PANE,
+        &to_wide_cstr("Copy to Other Pane\tShift+F5")?,
+    )?;
+    file_menu.append_string(
+        CMD_FILE_MOVE_OTHER_PANE,
+        &to_wide_cstr("Move to Other Pane\tShift+F6")?,
+    )?;
+    file_menu.append_separator()?;
+    file_menu.append_string(CMD_FILE_RENAME, &to_wide_cstr("&Rename\tF2")?)?;
+    file_menu.append_string(CMD_FILE_DELETE_RECYCLE, &to_wide_cstr("&Delete\tDel")?)?;
+    file_menu.append_string(
+        CMD_FILE_DELETE_PERM,
+        &to_wide_cstr("Delete &Permanently\tShift+Del")?,
+    )?;
     file_menu.append_separator()?;
     file_menu.append_string(CMD_EXIT, &to_wide_cstr("E&xit\tAlt+F4")?)?;
     bar.append_popup(file_menu, &to_wide_cstr("&File")?)?;
@@ -391,6 +471,18 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     })
     .map_err(|_| WinError(1))?;
 
+    let wake_fileop_alive = Arc::clone(&alive);
+    let file_ops = FileOpQueue::new(move || {
+        if wake_fileop_alive.load(Ordering::Acquire) {
+            post_message(
+                HWND(raw_hwnd as *mut core::ffi::c_void),
+                WM_APP_FILEOP,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+
     let mut saved_paths = config.paths;
     let default_dir = WidePath::default_start_dir();
     while saved_paths.len() < 4 {
@@ -468,6 +560,10 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         next_pane_id,
         watcher,
         io_pool,
+        file_ops,
+        file_op_banner: FileOpBanner::Hidden,
+        clipboard: None,
+        drag: None,
         dragging_splitter: None,
         hover_splitter: None,
         client_w,
@@ -502,6 +598,7 @@ pub fn run(config: StartupConfig) -> Result<(), WinError> {
 /// Switches between 1-4 pane layouts, hiding/showing existing panes without HWND destroy/create
 /// churn (preserving tabs & history and avoiding OS threadpool/memory churn on layout switches).
 fn switch_layout(new_mode: LayoutMode) {
+    close_all_inline_renames();
     struct LayoutPlan {
         main_hwnd: HWND,
         nav_metrics: NavBarMetrics,
@@ -528,7 +625,7 @@ fn switch_layout(new_mode: LayoutMode) {
 
         let geom = app
             .layout
-            .compute(app.client_w, app.client_h, app.theme.splitter_px);
+            .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
 
         let mut to_hide = Vec::new();
         for idx in target_count..app.panes.len() {
@@ -659,7 +756,7 @@ fn switch_layout(new_mode: LayoutMode) {
         }
         let geom = app
             .layout
-            .compute(app.client_w, app.client_h, app.theme.splitter_px);
+            .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
         let moves: Vec<(HWND, RECT)> = app
             .panes
             .iter()
@@ -701,7 +798,7 @@ fn reposition_panes() {
         };
         let geom = app
             .layout
-            .compute(app.client_w, app.client_h, app.theme.splitter_px);
+            .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
         let moves: Vec<(HWND, RECT)> = app
             .panes
             .iter()
@@ -718,6 +815,7 @@ fn reposition_panes() {
 }
 
 fn navigate_pane(pane_index: usize, new_path: WidePath, record_history: bool) {
+    close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         app.start_pane_navigate(pane_index, new_path, record_history)
@@ -823,6 +921,7 @@ fn reopen_closed_tab(pane_index: usize) {
 }
 
 fn close_tab_in_pane(pane_index: usize, tab_index: usize) {
+    close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let pane = app.panes.get_mut(pane_index)?;
@@ -860,6 +959,7 @@ fn close_tab_in_pane(pane_index: usize, tab_index: usize) {
 }
 
 fn switch_tab_in_pane(pane_index: usize, tab_index: usize) {
+    close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let seq = app.bump_use_seq();
@@ -1250,8 +1350,8 @@ fn drain_watch_events() {
     }
 }
 
-/// Maps global keyboard shortcuts (`Ctrl+1..4`, `Ctrl+T/W/Tab/L`, `Alt+Left/Right/Up/D`, `Tab`)
-/// to a `WM_COMMAND` ID. Returns `None` if the key should be handled locally.
+/// Maps global keyboard shortcuts (`Ctrl+1..4`, `Ctrl+T/W/Tab/L`, `Alt+Left/Right/Up/D`, `Tab`,
+/// and file-operation shortcuts when not inside an `EDIT` control) to a `WM_COMMAND` ID.
 fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> {
     let ctrl = is_key_down(VK_CONTROL.0);
     let shift = is_key_down(VK_SHIFT.0);
@@ -1278,6 +1378,11 @@ fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> 
             0x54 /* 'T' */ => Some(CMD_TAB_NEW),
             0x57 /* 'W' */ => Some(CMD_TAB_CLOSE),
             0x4C /* 'L' */ => Some(CMD_FOCUS_ADDRESS),
+            0x4E /* 'N' */ if shift && !in_edit => Some(CMD_FILE_NEW_FOLDER),
+            0x43 /* 'C' */ if !shift && !in_edit => Some(CMD_FILE_COPY),
+            0x58 /* 'X' */ if !shift && !in_edit => Some(CMD_FILE_CUT),
+            0x56 /* 'V' */ if !shift && !in_edit => Some(CMD_FILE_PASTE),
+            0x41 /* 'A' */ if !shift && !in_edit => Some(CMD_SELECT_ALL),
             k if k == VK_TAB.0 && shift => Some(CMD_TAB_PREV),
             k if k == VK_TAB.0 => Some(CMD_TAB_NEXT),
             0x72 /* F3 */ => Some(CMD_SORT_NAME),
@@ -1288,8 +1393,26 @@ fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> 
         };
     }
 
-    if !ctrl && !alt && !in_edit && vk == VK_TAB.0 {
-        return Some(if shift { CMD_PREV_PANE } else { CMD_NEXT_PANE });
+    if !ctrl && !alt && !in_edit {
+        if vk == VK_TAB.0 {
+            return Some(if shift { CMD_PREV_PANE } else { CMD_NEXT_PANE });
+        }
+        if vk == VK_F2.0 && !shift {
+            return Some(CMD_FILE_RENAME);
+        }
+        if vk == VK_DELETE.0 {
+            return Some(if shift {
+                CMD_FILE_DELETE_PERM
+            } else {
+                CMD_FILE_DELETE_RECYCLE
+            });
+        }
+        if vk == VK_F5.0 && shift {
+            return Some(CMD_FILE_COPY_OTHER_PANE);
+        }
+        if vk == VK_F6.0 && shift {
+            return Some(CMD_FILE_MOVE_OTHER_PANE);
+        }
     }
 
     None
@@ -1422,6 +1545,894 @@ fn sort_pane(pane_index: usize, column: SortColumn) {
     }
 }
 
+/// Closes any active inline-rename `EDIT` controls across all panes, dropping `OwnedWindow`s
+/// strictly OUTSIDE `APP` borrow so `DestroyWindow` / `WM_KILLFOCUS` can never re-enter `APP`.
+fn close_all_inline_renames() {
+    let taken: Vec<InlineRename> = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return Vec::new();
+        };
+        app.panes
+            .iter_mut()
+            .filter_map(Pane::take_rename_edit)
+            .collect()
+    });
+    drop(taken);
+}
+
+fn submit_file_op(request: FileOpRequest) {
+    let _ = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let opts = FileOpOptions {
+            owner_hwnd_raw: app.main_hwnd.0 as usize,
+            ..Default::default()
+        };
+        Some(app.file_ops.submit(request, opts))
+    });
+}
+
+fn copy_or_cut_selected(pane_index: usize, is_cut: bool) {
+    APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return;
+        };
+        let Some(pane) = app.panes.get(pane_index) else {
+            return;
+        };
+        let parent = pane.path().clone();
+        let names = pane.selected_entry_names();
+        if names.is_empty() {
+            return;
+        }
+        let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
+        app.clipboard = Some(ClipboardItems { items, is_cut });
+    });
+}
+
+fn paste_into_pane(pane_index: usize) {
+    let req = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let dst = app.panes.get(pane_index)?.path().clone();
+        let clip = app.clipboard.clone()?;
+        if clip.items.is_empty() {
+            return None;
+        }
+        if clip.is_cut {
+            app.clipboard = None;
+            Some(FileOpRequest::Move {
+                items: clip.items,
+                dst_dir: dst,
+            })
+        } else {
+            Some(FileOpRequest::Copy {
+                items: clip.items,
+                dst_dir: dst,
+            })
+        }
+    });
+    if let Some(r) = req {
+        submit_file_op(r);
+    }
+}
+
+fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
+    let req = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let visible = app.visible_panes.min(app.panes.len());
+        if visible < 2 || src_pane_index >= visible {
+            return None;
+        }
+        let dst_pane_index = (src_pane_index + 1) % visible;
+        let src_pane = app.panes.get(src_pane_index)?;
+        let dst_pane = app.panes.get(dst_pane_index)?;
+        let parent = src_pane.path().clone();
+        let dst = dst_pane.path().clone();
+        let names = src_pane.selected_entry_names();
+        if names.is_empty() {
+            return None;
+        }
+        let items = names.into_iter().map(|n| (parent.clone(), n)).collect();
+        Some(if is_move {
+            FileOpRequest::Move {
+                items,
+                dst_dir: dst,
+            }
+        } else {
+            FileOpRequest::Copy {
+                items,
+                dst_dir: dst,
+            }
+        })
+    });
+    if let Some(r) = req {
+        submit_file_op(r);
+    }
+}
+
+fn delete_selected(pane_index: usize, permanent: bool) {
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let parent = pane.path().clone();
+        let names = pane.selected_entry_names();
+        if names.is_empty() {
+            return None;
+        }
+        let items: Vec<(WidePath, Vec<u16>)> =
+            names.into_iter().map(|n| (parent.clone(), n)).collect();
+        Some((app.main_hwnd, items))
+    });
+    let Some((owner, items)) = info else {
+        return;
+    };
+
+    if permanent {
+        let msg = if items.len() == 1 {
+            format!(
+                "Permanently delete \"{}\"?\r\n\r\nThis cannot be undone.",
+                String::from_utf16_lossy(&items[0].1)
+            )
+        } else {
+            format!(
+                "Permanently delete {} selected items?\r\n\r\nThis cannot be undone.",
+                items.len()
+            )
+        };
+        let Ok(title_w) = WideCString::new("Delete Permanently") else {
+            return;
+        };
+        let Ok(msg_w) = WideCString::new(&msg) else {
+            return;
+        };
+        if !confirm_yes_no_default_no(owner, &title_w, &msg_w) {
+            return;
+        }
+        submit_file_op(FileOpRequest::PermanentDelete { items });
+    } else {
+        submit_file_op(FileOpRequest::RecycleBinDelete { items });
+    }
+}
+
+fn trigger_new_folder(pane_index: usize) {
+    close_all_inline_renames();
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let parent = pane.path().clone();
+        let initial = unique_new_folder_name(&pane.all_entry_names());
+        Some((app.main_hwnd, app.theme.dpi, parent, initial))
+    });
+    let Some((owner, dpi, parent, initial)) = info else {
+        return;
+    };
+    if let Some(name) = show_new_folder_dialog(owner, dpi, &initial) {
+        submit_file_op(FileOpRequest::NewFolder {
+            parent,
+            folder_name: name,
+        });
+    }
+}
+
+fn start_inline_rename(pane_index: usize) {
+    close_all_inline_renames();
+    let plan = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        let (row, old_name, is_dir) = pane.selected_single_entry()?;
+        let sync = pane.select_row(Some(row), &app.theme);
+        let rc = pane.rename_edit_rect(row, &app.theme)?;
+        Some((
+            pane.id,
+            pane.hwnd(),
+            pane.path().clone(),
+            old_name,
+            is_dir,
+            rc,
+            app.theme.font.as_raw(),
+            sync,
+        ))
+    });
+    let Some((pane_id, pane_hwnd, parent_path, old_name, is_dir, rc, font, sync)) = plan else {
+        return;
+    };
+    if let Some(s) = sync {
+        s.apply();
+    }
+    let Ok(cls) = WideCString::new("EDIT") else {
+        return;
+    };
+    let Ok(init) = WideCString::from_utf16(&old_name) else {
+        return;
+    };
+    let Ok(edit) = OwnedWindow::create(&WindowSpec {
+        ex_style: WINDOW_EX_STYLE::default(),
+        class_name: &cls,
+        title: &init,
+        style: WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        x: rc.left,
+        y: rc.top,
+        width: (rc.right - rc.left).max(20),
+        height: (rc.bottom - rc.top).max(16),
+        parent: Some(pane_hwnd),
+        child_id: Some(pane_id.saturating_add(20_000)),
+        create_param: None,
+    }) else {
+        return;
+    };
+    let edit_hwnd = edit.hwnd();
+    set_control_font(edit_hwnd, font);
+    // SAFETY: `rename_edit_wndproc` stays valid for the lifetime of `edit` and is restored in `Drop`.
+    let orig_proc = unsafe { subclass_window(edit_hwnd, rename_edit_wndproc, pane_id as isize) };
+    let inline = InlineRename {
+        edit,
+        orig_proc,
+        old_name: old_name.clone(),
+        parent_path,
+    };
+
+    let installed = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return Some(inline);
+        };
+        if let Some(pane) = app.panes.iter_mut().find(|p| p.id == pane_id) {
+            pane.rename_edit = Some(inline);
+            None
+        } else {
+            Some(inline)
+        }
+    });
+    if let Some(uninstalled) = installed {
+        drop(uninstalled);
+        return;
+    }
+
+    set_focus(edit_hwnd);
+    set_edit_selection(edit_hwnd, 0, rename_stem_selection_end(&old_name, is_dir));
+}
+
+fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: bool) {
+    // Read EDIT text BEFORE taking `rename_edit` out of `APP` so `rename_edit_wndproc` still
+    // resolves `orig_proc` when handling synchronous `WM_GETTEXTLENGTH` / `WM_GETTEXT`.
+    let edit_hwnd = if commit {
+        APP.with_borrow(|slot| {
+            slot.as_ref()?
+                .panes
+                .iter()
+                .find(|p| p.id == pane_id)?
+                .rename_edit
+                .as_ref()
+                .map(|r| r.edit.hwnd())
+        })
+    } else {
+        None
+    };
+    let new_name = edit_hwnd.map(get_window_text_utf16);
+
+    let taken = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.iter_mut().find(|p| p.id == pane_id)?;
+        let inline = pane.take_rename_edit()?;
+        Some((pane.hwnd(), inline))
+    });
+    let Some((pane_hwnd, inline)) = taken else {
+        return;
+    };
+    let parent = inline.parent_path.clone();
+    let old_name = inline.old_name.clone();
+    drop(inline);
+
+    if refocus_pane {
+        set_focus(pane_hwnd);
+    }
+    invalidate_rect(pane_hwnd, None);
+
+    if let Some(new_name) = new_name
+        && !new_name.is_empty()
+        && new_name != old_name
+    {
+        submit_file_op(FileOpRequest::Rename {
+            parent,
+            old_name,
+            new_name,
+        });
+    }
+}
+
+extern "system" fn rename_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pane_id = get_window_user_data(hwnd) as usize;
+    let orig = APP.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|a| a.panes.iter().find(|p| p.id == pane_id))
+            .and_then(|p| p.rename_edit.as_ref())
+            .and_then(|r| r.orig_proc)
+    });
+
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wp.0 as u16;
+            if vk == VK_RETURN.0 {
+                finish_inline_rename_for_pane_id(pane_id, true, true);
+                return LRESULT(0);
+            }
+            if vk == VK_ESCAPE.0 {
+                finish_inline_rename_for_pane_id(pane_id, false, true);
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            let ch = wp.0 as u16;
+            if ch == 0x0D || ch == 0x1B {
+                return LRESULT(0);
+            }
+        }
+        WM_KILLFOCUS => {
+            finish_inline_rename_for_pane_id(pane_id, false, false);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    if orig.is_some() {
+        // SAFETY: `orig` is the saved EDIT `WNDPROC`.
+        unsafe { call_window_proc(orig, hwnd, msg, wp, lp) }
+    } else {
+        // SAFETY: Fallback to default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+}
+
+fn open_selected_item(pane_index: usize) {
+    let target = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let row = pane.selected_row()?;
+        pane.subfolder_path_for_row(row)
+    });
+    if let Some(sub) = target {
+        navigate_pane(pane_index, sub, true);
+    }
+}
+
+fn select_all_in_pane(pane_index: usize) {
+    let hwnd = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        pane.select_all();
+        Some(pane.hwnd())
+    });
+    if let Some(h) = hwnd {
+        invalidate_rect(h, None);
+    }
+}
+
+fn open_windows_shell_menu(pane_index: usize, screen_pt: POINT) {
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let parent = pane.path();
+        let names = pane.selected_entry_names();
+        let plain_paths: Vec<WideCString> = if names.is_empty() {
+            parent.plain_shell_cstr().into_iter().collect()
+        } else {
+            names
+                .iter()
+                .filter_map(|n| parent.join_child(n).plain_shell_cstr())
+                .collect()
+        };
+        if plain_paths.is_empty() {
+            return None;
+        }
+        Some((app.main_hwnd, plain_paths))
+    });
+    let Some((owner, plain_paths)) = info else {
+        return;
+    };
+    let _ = show_windows_context_menu(owner, screen_pt.x, screen_pt.y, &plain_paths);
+}
+
+fn show_pane_context_menu(pane_index: usize, screen_pt: POINT, on_row: bool) {
+    if is_key_down(VK_SHIFT.0) && on_row {
+        open_windows_shell_menu(pane_index, screen_pt);
+        return;
+    }
+
+    let state = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let pane = app.panes.get(pane_index)?;
+        let sel_count = pane.active_tab().selected_count();
+        let single_is_dir = sel_count == 1
+            && pane
+                .selected_single_entry()
+                .is_some_and(|(_, _, is_dir)| is_dir);
+        let has_clip = app.clipboard.is_some();
+        let has_other_pane = app.visible_panes > 1;
+        let has_shell_paths = pane
+            .selected_entry_names()
+            .iter()
+            .any(|n| pane.path().join_child(n).plain_shell_cstr().is_some());
+        Some((
+            app.main_hwnd,
+            sel_count,
+            single_is_dir,
+            has_clip,
+            has_other_pane,
+            has_shell_paths,
+        ))
+    });
+    let Some((owner, sel_count, single_is_dir, has_clip, has_other_pane, has_shell_paths)) = state
+    else {
+        return;
+    };
+
+    let Ok(mut menu) = Menu::new_popup() else {
+        return;
+    };
+    let append = |m: &mut Menu, id: usize, text: &str, enabled: bool| {
+        if let Ok(w) = WideCString::new(text) {
+            if enabled {
+                let _ = m.append_string(id, &w);
+            } else {
+                let _ = m.append_disabled_string(id, &w);
+            }
+        }
+    };
+
+    if on_row && sel_count > 0 {
+        if single_is_dir {
+            append(&mut menu, CMD_OPEN_ITEM, "&Open\tEnter", true);
+            let _ = menu.append_separator();
+        }
+        append(&mut menu, CMD_FILE_COPY, "&Copy\tCtrl+C", true);
+        append(&mut menu, CMD_FILE_CUT, "Cu&t\tCtrl+X", true);
+        append(&mut menu, CMD_FILE_PASTE, "&Paste\tCtrl+V", has_clip);
+        if has_other_pane {
+            append(
+                &mut menu,
+                CMD_FILE_COPY_OTHER_PANE,
+                "Copy to Other Pane\tShift+F5",
+                true,
+            );
+            append(
+                &mut menu,
+                CMD_FILE_MOVE_OTHER_PANE,
+                "Move to Other Pane\tShift+F6",
+                true,
+            );
+        }
+        let _ = menu.append_separator();
+        append(&mut menu, CMD_FILE_RENAME, "&Rename\tF2", sel_count == 1);
+        append(&mut menu, CMD_FILE_DELETE_RECYCLE, "&Delete\tDel", true);
+        append(
+            &mut menu,
+            CMD_FILE_DELETE_PERM,
+            "Delete &Permanently\tShift+Del",
+            true,
+        );
+        let _ = menu.append_separator();
+        append(
+            &mut menu,
+            CMD_FILE_NEW_FOLDER,
+            "New &Folder\tCtrl+Shift+N",
+            true,
+        );
+        if has_shell_paths {
+            let _ = menu.append_separator();
+            append(
+                &mut menu,
+                CMD_WINDOWS_MENU,
+                "&Windows menu...\tShift+Right-Click",
+                true,
+            );
+        }
+    } else {
+        append(&mut menu, CMD_FILE_PASTE, "&Paste\tCtrl+V", has_clip);
+        append(
+            &mut menu,
+            CMD_FILE_NEW_FOLDER,
+            "New &Folder\tCtrl+Shift+N",
+            true,
+        );
+        append(&mut menu, CMD_NAV_REFRESH, "&Refresh\tF5", true);
+    }
+
+    if let Some(cmd) = menu.track_popup(owner, screen_pt.x, screen_pt.y) {
+        if cmd == CMD_WINDOWS_MENU {
+            open_windows_shell_menu(pane_index, screen_pt);
+        } else {
+            dispatch_command(cmd);
+        }
+    }
+}
+
+fn drain_file_op_events() {
+    loop {
+        enum Step {
+            Done {
+                layout_changed: bool,
+                main_hwnd: HWND,
+                net_refreshes: Vec<PaneUiSync>,
+            },
+            ShowPrompt {
+                owner: HWND,
+                dpi: u32,
+                pending: Arc<qx_core::file_op_queue::PendingPrompt>,
+            },
+        }
+
+        let step = APP.with_borrow_mut(|slot| {
+            let Some(app) = slot.as_mut() else {
+                return Step::Done {
+                    layout_changed: false,
+                    main_hwnd: HWND::default(),
+                    net_refreshes: Vec::new(),
+                };
+            };
+            let mut layout_changed = false;
+            let mut net_refreshes = Vec::new();
+
+            while let Some(ev) = app.file_ops.try_recv() {
+                let was_vis = app.file_op_banner.is_visible();
+                match ev {
+                    FileOpEvent::Started {
+                        kind, queued_ops, ..
+                    } => {
+                        app.file_op_banner = FileOpBanner::Active {
+                            kind,
+                            current_item: Vec::new(),
+                            items_done: 0,
+                            items_total: 0,
+                            bytes_done: 0,
+                            bytes_total: 0,
+                            queued_ops,
+                            cancelling: false,
+                        };
+                    }
+                    FileOpEvent::Progress(p) => {
+                        let cancelling = matches!(
+                            app.file_op_banner,
+                            FileOpBanner::Active {
+                                cancelling: true,
+                                ..
+                            }
+                        );
+                        app.file_op_banner = FileOpBanner::Active {
+                            kind: p.kind,
+                            current_item: p.current_item,
+                            items_done: p.items_done,
+                            items_total: p.items_total,
+                            bytes_done: p.bytes_done,
+                            bytes_total: p.bytes_total,
+                            queued_ops: p.queued_ops,
+                            cancelling,
+                        };
+                    }
+                    FileOpEvent::Prompt(pending) => {
+                        return Step::ShowPrompt {
+                            owner: app.main_hwnd,
+                            dpi: app.theme.dpi,
+                            pending,
+                        };
+                    }
+                    FileOpEvent::Completed(report) => {
+                        app.file_op_banner = banner_from_report(report);
+                        // Local panes update automatically via `Watcher`; refresh visible network
+                        // panes because network folders skip watching (§2.4).
+                        let visible = app.visible_panes.min(app.panes.len());
+                        for idx in 0..visible {
+                            if app.panes[idx].path().is_network()
+                                && !app.panes[idx].loading
+                                && let Some(s) = app.start_pane_background_refresh(idx)
+                            {
+                                net_refreshes.push(s);
+                            }
+                        }
+                    }
+                }
+                if app.file_op_banner.is_visible() != was_vis {
+                    layout_changed = true;
+                }
+            }
+
+            Step::Done {
+                layout_changed,
+                main_hwnd: app.main_hwnd,
+                net_refreshes,
+            }
+        });
+
+        match step {
+            Step::ShowPrompt {
+                owner,
+                dpi,
+                pending,
+            } => {
+                let reply = match &pending.prompt {
+                    FileOpPrompt::Conflict {
+                        src_name,
+                        dst_path_display,
+                        src_is_dir,
+                        dst_is_dir,
+                    } => PromptReply::Conflict(show_conflict_dialog(
+                        owner,
+                        dpi,
+                        src_name,
+                        dst_path_display,
+                        *src_is_dir,
+                        *dst_is_dir,
+                    )),
+                    FileOpPrompt::ReadOnly {
+                        item_display,
+                        is_delete,
+                    } => PromptReply::ReadOnly(show_readonly_dialog(
+                        owner,
+                        dpi,
+                        item_display,
+                        *is_delete,
+                    )),
+                    FileOpPrompt::NonRecyclable { items } => {
+                        PromptReply::NonRecyclable(show_non_recyclable_dialog(owner, dpi, items))
+                    }
+                };
+                pending.reply(reply);
+            }
+            Step::Done {
+                layout_changed,
+                main_hwnd,
+                net_refreshes,
+            } => {
+                if layout_changed {
+                    reposition_panes();
+                } else if !main_hwnd.is_invalid() {
+                    invalidate_rect(main_hwnd, None);
+                }
+                for s in net_refreshes {
+                    s.apply();
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn handle_banner_click(hit: BannerHit) {
+    match hit {
+        BannerHit::None => {}
+        BannerHit::Cancel => {
+            let main_hwnd = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                app.file_ops.cancel_current();
+                if let FileOpBanner::Active { cancelling, .. } = &mut app.file_op_banner {
+                    *cancelling = true;
+                }
+                Some(app.main_hwnd)
+            });
+            if let Some(h) = main_hwnd {
+                invalidate_rect(h, None);
+            }
+        }
+        BannerHit::RemoveCopies => {
+            let records = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                if let FileOpBanner::Summary {
+                    unmoved_created_copies,
+                    ..
+                } = &mut app.file_op_banner
+                {
+                    Some(std::mem::take(unmoved_created_copies))
+                } else {
+                    None
+                }
+            });
+            if let Some(records) = records
+                && !records.is_empty()
+            {
+                // Run unmoved-copy cleanup off the UI thread via `FileOpQueue`.
+                submit_file_op(FileOpRequest::CleanupUnmovedCopies { records });
+            }
+        }
+        BannerHit::Dismiss => {
+            let changed = APP.with_borrow_mut(|slot| {
+                let Some(app) = slot.as_mut() else {
+                    return false;
+                };
+                let was = app.file_op_banner.is_visible();
+                app.file_op_banner = FileOpBanner::Hidden;
+                was
+            });
+            if changed {
+                reposition_panes();
+            }
+        }
+    }
+}
+
+fn clear_all_drop_highlights(app: &mut App) -> Vec<HWND> {
+    let mut dirty = Vec::new();
+    for p in &mut app.panes {
+        if p.set_drop_highlight(None) {
+            dirty.push(p.hwnd());
+        }
+    }
+    dirty
+}
+
+fn cancel_internal_drag() {
+    let (was_dragging, dirty) = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return (false, Vec::new());
+        };
+        let had = app.drag.take().is_some();
+        let dirty = clear_all_drop_highlights(app);
+        (had, dirty)
+    });
+    if was_dragging {
+        release_capture();
+        for h in dirty {
+            invalidate_rect(h, None);
+        }
+    }
+}
+
+fn update_internal_drag(screen_pt: POINT) {
+    let (dx_min, dy_min) = drag_threshold();
+    let ctrl_down = is_key_down(VK_CONTROL.0);
+    let shift_down = is_key_down(VK_SHIFT.0);
+
+    let dirty = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return Vec::new();
+        };
+        let Some(mut drag) = app.drag.take() else {
+            return Vec::new();
+        };
+
+        if !drag.active {
+            let dx = (screen_pt.x - drag.start_screen.x).abs();
+            let dy = (screen_pt.y - drag.start_screen.y).abs();
+            if dx < dx_min && dy < dy_min {
+                app.drag = Some(drag);
+                return Vec::new();
+            }
+            drag.active = true;
+        }
+
+        let main_pt = screen_to_client(app.main_hwnd, screen_pt);
+        let geom = app
+            .layout
+            .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
+        let visible = app.visible_panes.min(app.panes.len());
+        let hit_pane = geom
+            .panes
+            .iter()
+            .take(visible)
+            .position(|r| r.contains(main_pt.x, main_pt.y));
+
+        let mut new_target_pane = None;
+        let mut new_target_row = None;
+        let mut new_target_dir = None;
+
+        if let Some(t_idx) = hit_pane {
+            let pane_pt = screen_to_client(app.panes[t_idx].hwnd(), screen_pt);
+            let hovered_folder = app.panes[t_idx]
+                .hit_test_row(pane_pt.y, &app.theme)
+                .and_then(|row| {
+                    let sub = app.panes[t_idx].subfolder_path_for_row(row)?;
+                    // Never drop a dragged folder onto itself in the same pane.
+                    if t_idx == drag.src_pane_idx
+                        && let Some(entry_idx) = app.panes[t_idx].view().entry_index(row)
+                        && let Some(entry) = app.panes[t_idx].listing().get(entry_idx)
+                    {
+                        let name = app.panes[t_idx].listing().name_utf16(entry);
+                        if drag.items.iter().any(|i| i.as_slice() == name) {
+                            return None;
+                        }
+                    }
+                    Some((row, sub))
+                });
+
+            if let Some((row, sub)) = hovered_folder {
+                new_target_pane = Some(t_idx);
+                new_target_row = Some(row);
+                new_target_dir = Some(sub);
+            } else if t_idx != drag.src_pane_idx {
+                new_target_pane = Some(t_idx);
+                new_target_dir = Some(app.panes[t_idx].path().clone());
+            }
+        }
+
+        drag.target_pane_idx = new_target_pane;
+        drag.target_folder_row = new_target_row;
+        drag.is_copy = if ctrl_down {
+            true
+        } else if shift_down {
+            false
+        } else if let Some(ref dst) = new_target_dir {
+            // Same local drive -> Move; different drive or network -> Copy.
+            match (drag.src_path.drive_root_cstr(), dst.drive_root_cstr()) {
+                (Some(a), Some(b)) => !qx_win::text::equals_ignore_case(
+                    a.as_slice_without_nul(),
+                    b.as_slice_without_nul(),
+                ),
+                _ => true,
+            }
+        } else {
+            false
+        };
+        drag.target_dir = new_target_dir;
+
+        let mut dirty = Vec::new();
+        for (idx, p) in app.panes.iter_mut().enumerate() {
+            let hl = if drag.target_pane_idx == Some(idx) {
+                Some(drag.target_folder_row)
+            } else {
+                None
+            };
+            if p.set_drop_highlight(hl) {
+                dirty.push(p.hwnd());
+            }
+        }
+        app.drag = Some(drag);
+        dirty
+    });
+
+    for h in dirty {
+        invalidate_rect(h, None);
+    }
+}
+
+fn finish_internal_drag() {
+    let outcome = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let drag = app.drag.take()?;
+        let mut dirty = clear_all_drop_highlights(app);
+        let mut sync = None;
+        let mut req = None;
+
+        if drag.active {
+            if let Some(dst) = drag.target_dir
+                && dst != drag.src_path
+                && !drag.items.is_empty()
+            {
+                let items: Vec<(WidePath, Vec<u16>)> = drag
+                    .items
+                    .into_iter()
+                    .map(|n| (drag.src_path.clone(), n))
+                    .collect();
+                req = Some(if drag.is_copy {
+                    FileOpRequest::Copy {
+                        items,
+                        dst_dir: dst,
+                    }
+                } else {
+                    FileOpRequest::Move {
+                        items,
+                        dst_dir: dst,
+                    }
+                });
+            }
+        } else if drag.preserve_multi_until_up
+            && let Some(pane) = app.panes.get_mut(drag.src_pane_idx)
+        {
+            sync = pane.select_row(Some(drag.clicked_row), &app.theme);
+            dirty.push(pane.hwnd());
+        }
+        Some((dirty, sync, req))
+    });
+
+    if let Some((dirty, sync, req)) = outcome {
+        release_capture();
+        if let Some(s) = sync {
+            s.apply();
+        }
+        for h in dirty {
+            invalidate_rect(h, None);
+        }
+        if let Some(r) = req {
+            submit_file_op(r);
+        }
+    }
+}
+
 fn dispatch_command(cmd: usize) {
     let active = APP.with_borrow(|slot| slot.as_ref().map(|a| a.active_pane));
     let Some(active_idx) = active else {
@@ -1461,6 +2472,17 @@ fn dispatch_command(cmd: usize) {
         CMD_SORT_SIZE => sort_pane(active_idx, SortColumn::Size),
         CMD_SORT_MODIFIED => sort_pane(active_idx, SortColumn::Modified),
         CMD_SORT_TYPE => sort_pane(active_idx, SortColumn::Type),
+        CMD_FILE_COPY => copy_or_cut_selected(active_idx, false),
+        CMD_FILE_CUT => copy_or_cut_selected(active_idx, true),
+        CMD_FILE_PASTE => paste_into_pane(active_idx),
+        CMD_FILE_COPY_OTHER_PANE => transfer_to_other_pane(active_idx, false),
+        CMD_FILE_MOVE_OTHER_PANE => transfer_to_other_pane(active_idx, true),
+        CMD_FILE_RENAME => start_inline_rename(active_idx),
+        CMD_FILE_NEW_FOLDER => trigger_new_folder(active_idx),
+        CMD_FILE_DELETE_RECYCLE => delete_selected(active_idx, false),
+        CMD_FILE_DELETE_PERM => delete_selected(active_idx, true),
+        CMD_SELECT_ALL => select_all_in_pane(active_idx),
+        CMD_OPEN_ITEM => open_selected_item(active_idx),
         _ => {}
     }
 }
@@ -1573,6 +2595,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_SIZE => {
+            close_all_inline_renames();
             let w = (lp.0 & 0xFFFF) as i16 as i32;
             let h = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             APP.with_borrow_mut(|slot| {
@@ -1601,9 +2624,11 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 paint_dc.fill_rect(full, &app.theme.splitter_brush);
 
                 if let Some(active_axis) = app.dragging_splitter.or(app.hover_splitter) {
-                    let geom =
-                        app.layout
-                            .compute(app.client_w, app.client_h, app.theme.splitter_px);
+                    let geom = app.layout.compute(
+                        app.client_w,
+                        app.pane_area_height(),
+                        app.theme.splitter_px,
+                    );
                     for s in &geom.splitters {
                         let highlighted =
                             active_axis == SplitterAxis::Both || s.axis == active_axis;
@@ -1613,6 +2638,14 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         }
                     }
                 }
+
+                paint_banner(
+                    &paint_dc,
+                    &app.file_op_banner,
+                    app.client_w,
+                    app.client_h,
+                    &app.theme,
+                );
             });
             LRESULT(0)
         }
@@ -1648,7 +2681,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         pt.x,
                         pt.y,
                         app.client_w,
-                        app.client_h,
+                        app.pane_area_height(),
                         app.theme.splitter_px,
                     );
                     return (true, false);
@@ -1657,7 +2690,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     pt.x,
                     pt.y,
                     app.client_w,
-                    app.client_h,
+                    app.pane_area_height(),
                     app.theme.splitter_px,
                 );
                 let changed = app.hover_splitter != hit;
@@ -1673,6 +2706,23 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_LBUTTONDOWN => {
             let pt = lparam_point(lp);
+            let banner_hit = APP.with_borrow(|slot| {
+                let app = slot.as_ref()?;
+                Some(hit_test_banner(
+                    &app.file_op_banner,
+                    app.client_w,
+                    app.client_h,
+                    &app.theme,
+                    pt.x,
+                    pt.y,
+                ))
+            });
+            if let Some(hit) = banner_hit
+                && hit != BannerHit::None
+            {
+                handle_banner_click(hit);
+                return LRESULT(0);
+            }
             let started = APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else {
                     return false;
@@ -1681,7 +2731,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     pt.x,
                     pt.y,
                     app.client_w,
-                    app.client_h,
+                    app.pane_area_height(),
                     app.theme.splitter_px,
                 ) {
                     app.dragging_splitter = Some(axis);
@@ -1706,7 +2756,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     pt.x,
                     pt.y,
                     app.client_w,
-                    app.client_h,
+                    app.pane_area_height(),
                     app.theme.splitter_px,
                 ) {
                     app.layout.reset_splitter(axis);
@@ -1753,9 +2803,9 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let delta = wparam_wheel_delta(wp);
             let sync = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
-                let geom = app
-                    .layout
-                    .compute(app.client_w, app.client_h, app.theme.splitter_px);
+                let geom =
+                    app.layout
+                        .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
                 let idx = geom
                     .panes
                     .iter()
@@ -1824,6 +2874,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_APP_WATCH => {
             drain_watch_events();
+            LRESULT(0)
+        }
+        WM_APP_FILEOP => {
+            drain_file_op_events();
             LRESULT(0)
         }
         WM_APP_PERF => {
@@ -1927,6 +2981,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
+            close_all_inline_renames();
             let w = (lp.0 & 0xFFFF) as i16 as i32;
             let h = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             let sync = APP.with_borrow_mut(|slot| {
@@ -2049,6 +3104,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            close_all_inline_renames();
             let delta = wparam_wheel_delta(wp);
             let sync = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
@@ -2062,6 +3118,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_VSCROLL => {
+            close_all_inline_renames();
             let code = (wp.0 & 0xFFFF) as u32;
             let track_pos = if code == SB_THUMBTRACK.0 as u32 || code == SB_THUMBPOSITION.0 as u32 {
                 Some(get_vscroll_track_pos(hwnd))
@@ -2095,24 +3152,64 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            close_all_inline_renames();
             let pt = lparam_point(lp);
+            let screen_pt = client_to_screen(hwnd, pt);
+            let ctrl = is_key_down(VK_CONTROL.0);
+            let shift = is_key_down(VK_SHIFT.0);
             let click = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
                 let main_hwnd = app.main_hwnd;
                 let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
                 let pane = &mut app.panes[pane_idx];
                 let hit = pane.hit_test(pt.x, pt.y, &app.theme);
+                let mut start_drag = false;
                 let sync = match hit {
-                    PaneHit::Row(row) => pane.select_row(Some(row), &app.theme),
+                    PaneHit::Row(row) => {
+                        let already_multi = !ctrl
+                            && !shift
+                            && pane.active_tab().selected_count() > 1
+                            && pane.active_tab().is_row_selected(row);
+                        let s = if ctrl {
+                            pane.toggle_row_selection(row, &app.theme)
+                        } else if shift {
+                            pane.extend_selection_to(row, &app.theme)
+                        } else if already_multi {
+                            None
+                        } else {
+                            pane.select_row(Some(row), &app.theme)
+                        };
+                        let items = pane.selected_entry_names();
+                        if !items.is_empty() {
+                            app.drag = Some(InternalDrag {
+                                src_pane_idx: pane_idx,
+                                src_path: pane.path().clone(),
+                                items,
+                                clicked_row: row,
+                                preserve_multi_until_up: already_multi,
+                                start_screen: screen_pt,
+                                active: false,
+                                target_pane_idx: None,
+                                target_folder_row: None,
+                                target_dir: None,
+                                is_copy: false,
+                            });
+                            start_drag = true;
+                        }
+                        s
+                    }
                     PaneHit::Empty => pane.select_row(None, &app.theme),
                     _ => None,
                 };
-                Some((main_hwnd, pane.id, pane_idx, hit, sync))
+                Some((main_hwnd, pane.id, pane_idx, hit, sync, start_drag))
             });
             set_focus(hwnd);
-            if let Some((parent, id, pane_idx, hit, sync)) = click {
+            if let Some((parent, id, pane_idx, hit, sync, start_drag)) = click {
                 if let Some(s) = sync {
                     s.apply();
+                }
+                if start_drag {
+                    set_capture(hwnd);
                 }
                 let mut payload = NmPaneActivated {
                     hdr: NMHDR {
@@ -2138,6 +3235,89 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let has_drag = APP.with_borrow(|slot| slot.as_ref().is_some_and(|a| a.drag.is_some()));
+            if has_drag {
+                let pt = lparam_point(lp);
+                let screen_pt = client_to_screen(hwnd, pt);
+                update_internal_drag(screen_pt);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            finish_internal_drag();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            cancel_internal_drag();
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            close_all_inline_renames();
+            let pt = lparam_point(lp);
+            let screen_pt = client_to_screen(hwnd, pt);
+            let info = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
+                let pane = &mut app.panes[pane_idx];
+                let hit = pane.hit_test(pt.x, pt.y, &app.theme);
+                let (on_row, sync) = match hit {
+                    PaneHit::Row(row) => {
+                        let s = if pane.active_tab().is_row_selected(row) {
+                            None
+                        } else {
+                            pane.select_row(Some(row), &app.theme)
+                        };
+                        (true, s)
+                    }
+                    _ => (false, None),
+                };
+                Some((pane_idx, on_row, sync))
+            });
+            if let Some((pane_idx, on_row, sync)) = info {
+                if let Some(s) = sync {
+                    s.apply();
+                }
+                activate_pane(pane_idx, true);
+                invalidate_rect(hwnd, None);
+                show_pane_context_menu(pane_idx, screen_pt, on_row);
+            }
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            // Only handle keyboard context-menu invocation (Apps key / Shift+F10, lParam = -1);
+            // mouse right-click is already handled on `WM_RBUTTONUP` without double-firing.
+            let pt = lparam_point(lp);
+            if pt.x == -1 && pt.y == -1 {
+                close_all_inline_renames();
+                let info = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
+                    let pane = &app.panes[pane_idx];
+                    let has_sel = pane.active_tab().selected_count() > 0;
+                    let anchor = if let Some(row) = pane.selected_row()
+                        && let Some(rc) = pane.rename_edit_rect(row, &app.theme)
+                    {
+                        POINT {
+                            x: rc.left + 8,
+                            y: rc.bottom,
+                        }
+                    } else {
+                        POINT {
+                            x: app.theme.pad_x,
+                            y: app.theme.header_height + 4,
+                        }
+                    };
+                    Some((pane_idx, has_sel, client_to_screen(hwnd, anchor)))
+                });
+                if let Some((pane_idx, has_sel, screen_pt)) = info {
+                    show_pane_context_menu(pane_idx, screen_pt, has_sel);
+                }
+                return LRESULT(0);
+            }
+            // SAFETY: Default handling for non-keyboard context menu messages.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_MBUTTONDOWN => {
             let pt = lparam_point(lp);
@@ -2266,6 +3446,12 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return LRESULT(0);
             }
             if vk == VK_ESCAPE.0 {
+                let dragging =
+                    APP.with_borrow(|slot| slot.as_ref().is_some_and(|a| a.drag.is_some()));
+                if dragging {
+                    cancel_internal_drag();
+                    return LRESULT(0);
+                }
                 let idx = APP
                     .with_borrow(|slot| slot.as_ref()?.panes.iter().position(|p| p.hwnd() == hwnd));
                 if let Some(i) = idx {
@@ -2283,6 +3469,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 _ => None,
             };
             if let Some(key) = nav_key {
+                let shift = is_key_down(VK_SHIFT.0);
                 let moved = APP.with_borrow_mut(|slot| {
                     let app = slot.as_mut()?;
                     let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
@@ -2291,7 +3478,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     let next_row =
                         move_selection(pane.selected_row(), pane.view().len(), page_rows, key)?;
                     pane.type_to_find.clear();
-                    Some(pane.select_row(Some(next_row), &app.theme))
+                    Some(if shift {
+                        pane.extend_selection_to(next_row, &app.theme)
+                    } else {
+                        pane.select_row(Some(next_row), &app.theme)
+                    })
                 });
                 if let Some(sync) = moved {
                     if let Some(s) = sync {
@@ -4452,5 +5643,419 @@ mod tests {
         });
         assert_eq!(looked_up, Some(format!(r"{first_dir}\a.exe")));
         shutdown_main_window(main_win);
+    }
+
+    fn pane_has_name(pane_idx: usize, expected: &str) -> bool {
+        let want: Vec<u16> = expected.encode_utf16().collect();
+        APP.with_borrow(|s| {
+            let pane = s.as_ref()?.panes.get(pane_idx)?;
+            let found = pane.listing().find_index_by_name(&want).is_some();
+            Some(found)
+        })
+        .unwrap_or(false)
+    }
+
+    /// End-to-end GUI test: New Folder, Inline Rename, Copy to Other Pane, Internal Drag-Between-
+    /// Panes (Move), Cut/Paste, and Permanent Delete all run off the UI thread and update both
+    /// panes automatically through the `Watcher` without manual refreshes.
+    #[test]
+    fn file_ops_between_panes_update_through_watcher_including_drag_rename_and_delete() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-ui-fileops", 0);
+        let dir_a = root.0.join("pane_a");
+        let dir_b = root.0.join("pane_b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::fs::write(dir_a.join("alpha.txt"), b"hello-alpha").unwrap();
+        std::fs::write(dir_a.join("beta.txt"), b"hello-beta").unwrap();
+
+        let wp_a = WidePath::from_os_str(dir_a.as_os_str()).unwrap();
+        let wp_b = WidePath::from_os_str(dir_b.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_a.clone(), wp_b.clone()],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            false,
+        )
+        .unwrap();
+
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    !a.panes[0].loading
+                        && !a.panes[1].loading
+                        && a.panes[0].watch.is_some()
+                        && a.panes[1].watch.is_some()
+                        && a.panes[0].view().len() == 2
+                        && a.panes[1].view().is_empty()
+                })
+            })
+        }));
+
+        // 1. New Folder via `FileOpQueue` -> Pane 0 updates through watcher!
+        submit_file_op(FileOpRequest::NewFolder {
+            parent: wp_a.clone(),
+            folder_name: "created_dir".encode_utf16().collect(),
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || pane_has_name(0, "created_dir")),
+            "watcher must surface newly created folder in pane 0"
+        );
+
+        // 2. Inline Rename on `alpha.txt` -> `alpha_renamed.txt` -> Pane 0 updates through watcher!
+        let pane0_id = APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let pane = &mut app.panes[0];
+            let want: Vec<u16> = "alpha.txt".encode_utf16().collect();
+            let entry_idx = pane.listing().find_index_by_name(&want).unwrap();
+            let row = pane.view().row_of_entry(entry_idx).unwrap();
+            let _ = pane.select_row(Some(row), &app.theme);
+            pane.id
+        });
+        start_inline_rename(0);
+        let edit_hwnd = APP.with_borrow(|s| {
+            s.as_ref().unwrap().panes[0]
+                .rename_edit
+                .as_ref()
+                .map(|r| r.edit.hwnd())
+        });
+        assert!(edit_hwnd.is_some(), "inline rename EDIT must be created");
+        if let Some(eh) = edit_hwnd {
+            let new_name_w = WideCString::new("alpha_renamed.txt").unwrap();
+            // SAFETY: Valid owned child EDIT handle and NUL-terminated UTF-16 string.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                    eh,
+                    windows::core::PCWSTR(new_name_w.as_slice_with_nul().as_ptr()),
+                )
+            };
+        }
+        finish_inline_rename_for_pane_id(pane0_id, true, false);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !pane_has_name(0, "alpha.txt") && pane_has_name(0, "alpha_renamed.txt")
+            }),
+            "watcher must reflect inline rename in pane 0"
+        );
+
+        // 3. Copy `alpha_renamed.txt` to Pane 1 via `CMD_FILE_COPY_OTHER_PANE` -> Pane 1 updates!
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            app.active_pane = 0;
+            let want: Vec<u16> = "alpha_renamed.txt".encode_utf16().collect();
+            let idx = app.panes[0].listing().find_index_by_name(&want).unwrap();
+            let row = app.panes[0].view().row_of_entry(idx).unwrap();
+            let _ = app.panes[0].select_row(Some(row), &app.theme);
+        });
+        dispatch_command(CMD_FILE_COPY_OTHER_PANE);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                pane_has_name(1, "alpha_renamed.txt")
+            }),
+            "watcher must show copied file in pane 1"
+        );
+        assert!(pane_has_name(0, "alpha_renamed.txt"));
+        assert_eq!(
+            std::fs::read(dir_b.join("alpha_renamed.txt")).unwrap(),
+            b"hello-alpha"
+        );
+
+        // 4. Internal Drag Between Panes: drag `beta.txt` from Pane 0 onto Pane 1 (same volume -> Move)!
+        let pane1_center_screen = APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let p1 = app.panes[1].hwnd();
+            let rc = get_client_rect(p1);
+            let center = POINT {
+                x: (rc.left + rc.right) / 2,
+                y: app.theme.header_height + 24,
+            };
+            let screen = client_to_screen(p1, center);
+            app.drag = Some(InternalDrag {
+                src_pane_idx: 0,
+                src_path: wp_a.clone(),
+                items: vec!["beta.txt".encode_utf16().collect()],
+                clicked_row: 0,
+                preserve_multi_until_up: false,
+                start_screen: POINT { x: 0, y: 0 },
+                active: false,
+                target_pane_idx: None,
+                target_folder_row: None,
+                target_dir: None,
+                is_copy: false,
+            });
+            screen
+        });
+        update_internal_drag(pane1_center_screen);
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            assert_eq!(
+                app.panes[1].drop_highlight,
+                Some(None),
+                "target pane must highlight during internal drag"
+            );
+        });
+        finish_internal_drag();
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            assert_eq!(
+                app.panes[1].drop_highlight, None,
+                "drop highlight must clear"
+            );
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                !pane_has_name(0, "beta.txt") && pane_has_name(1, "beta.txt")
+            }),
+            "internal drag move must update both panes via watcher"
+        );
+
+        // 5. Cut from Pane 1 + Paste into Pane 0 -> moves `beta.txt` back via watcher!
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let want: Vec<u16> = "beta.txt".encode_utf16().collect();
+            let idx = app.panes[1].listing().find_index_by_name(&want).unwrap();
+            let row = app.panes[1].view().row_of_entry(idx).unwrap();
+            let _ = app.panes[1].select_row(Some(row), &app.theme);
+        });
+        copy_or_cut_selected(1, true);
+        paste_into_pane(0);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                pane_has_name(0, "beta.txt") && !pane_has_name(1, "beta.txt")
+            }),
+            "cut/paste must move file back and update both panes via watcher"
+        );
+
+        // 6. Permanent Delete of `beta.txt` -> disappears from Pane 0 via watcher!
+        submit_file_op(FileOpRequest::PermanentDelete {
+            items: vec![(wp_a.clone(), "beta.txt".encode_utf16().collect())],
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || !pane_has_name(0, "beta.txt")),
+            "permanent delete must remove item from pane 0 via watcher"
+        );
+
+        shutdown_main_window(main_win);
+    }
+
+    /// Verifies multi-selection (Ctrl+Click toggle, Shift+Range, Ctrl+A), naming helpers, and
+    /// progress strip layout/hit-testing/report banner formatting.
+    #[test]
+    fn multi_selection_and_progress_strip_helpers_work_cleanly() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let dir = TempDir::create("qx-ui-multisel", 5);
+        let wp = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![wp],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 5)
+            })
+        }));
+
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let pane = &mut app.panes[0];
+            let _ = pane.select_row(Some(1), &app.theme);
+            assert_eq!(pane.selected_entry_names().len(), 1);
+            let _ = pane.toggle_row_selection(3, &app.theme);
+            assert_eq!(pane.selected_entry_names().len(), 2);
+            assert!(pane.active_tab().is_row_selected(1));
+            assert!(pane.active_tab().is_row_selected(3));
+            let _ = pane.extend_selection_to(4, &app.theme);
+            assert_eq!(pane.selected_entry_names().len(), 2); // 3..=4
+            pane.select_all();
+            assert_eq!(pane.selected_entry_names().len(), 5);
+        });
+
+        // Unique folder naming & rename stem selection.
+        let existing = vec![
+            "New folder".encode_utf16().collect(),
+            "NEW FOLDER (2)".encode_utf16().collect(),
+        ];
+        assert_eq!(
+            String::from_utf16_lossy(&unique_new_folder_name(&existing)),
+            "New folder (3)"
+        );
+        assert_eq!(
+            rename_stem_selection_end(
+                &"report.final.txt".encode_utf16().collect::<Vec<_>>(),
+                false
+            ),
+            12
+        );
+        assert_eq!(
+            rename_stem_selection_end(&"my.folder".encode_utf16().collect::<Vec<_>>(), true),
+            -1
+        );
+
+        // Progress strip height is 0 when hidden, positive when active, and hit-tests Cancel/Dismiss.
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            assert_eq!(FileOpBanner::Hidden.height(&app.theme), 0);
+            let active = FileOpBanner::Active {
+                kind: qx_core::file_ops::OpKind::Copy,
+                current_item: "big.bin".encode_utf16().collect(),
+                items_done: 1,
+                items_total: 4,
+                bytes_done: 1024,
+                bytes_total: 4096,
+                queued_ops: 1,
+                cancelling: false,
+            };
+            let h = active.height(&app.theme);
+            assert!(h > 0);
+            assert_eq!(
+                hit_test_banner(&active, 800, 600, &app.theme, 760, 600 - h / 2),
+                BannerHit::Cancel
+            );
+            let summary = FileOpBanner::Summary {
+                text: "Partial move".encode_utf16().collect(),
+                is_warning: true,
+                unmoved_created_copies: vec![qx_core::file_ops::CreatedDestRecord {
+                    parent: WidePath::from_os_str(dir.0.as_os_str()).unwrap(),
+                    leaf_name: "x.txt".encode_utf16().collect(),
+                    is_dir: false,
+                }],
+            };
+            assert_eq!(
+                hit_test_banner(&summary, 800, 600, &app.theme, 760, 600 - h / 2),
+                BannerHit::Dismiss
+            );
+            assert_eq!(
+                hit_test_banner(&summary, 800, 600, &app.theme, 660, 600 - h / 2),
+                BannerHit::RemoveCopies
+            );
+        });
+
+        shutdown_main_window(main_win);
+    }
+
+    /// Repeated UI file operations and inline-rename open/close cycles must leave RAII debug
+    /// counters (`LiveCounters`) strictly at baseline and OS GDI/USER/handle counts flat.
+    #[test]
+    fn repeated_ui_file_ops_and_inline_rename_return_counters_to_baseline() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let root = TempDir::create("qx-ui-churn", 0);
+        let dir_a = root.0.join("a");
+        let dir_b = root.0.join("b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::fs::write(dir_a.join("seed.txt"), b"seed").unwrap();
+
+        let wp_a = WidePath::from_os_str(dir_a.as_os_str()).unwrap();
+        let wp_b = WidePath::from_os_str(dir_b.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_a.clone(), wp_b.clone()],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && !a.panes[1].loading)
+            })
+        }));
+
+        let mut os_baseline = None;
+
+        for i in 0..14 {
+            let folder = format!("f_{i}");
+            let renamed = format!("f_{i}_r");
+            submit_file_op(FileOpRequest::NewFolder {
+                parent: wp_a.clone(),
+                folder_name: folder.encode_utf16().collect(),
+            });
+            assert!(wait_until(Duration::from_secs(5), || pane_has_name(
+                0, &folder
+            )));
+
+            // Open and cancel inline rename to verify EDIT HWND create/destroy never leaks.
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                let _ = app.panes[0].select_row(Some(0), &app.theme);
+            });
+            start_inline_rename(0);
+            close_all_inline_renames();
+
+            submit_file_op(FileOpRequest::Rename {
+                parent: wp_a.clone(),
+                old_name: folder.encode_utf16().collect(),
+                new_name: renamed.encode_utf16().collect(),
+            });
+            assert!(wait_until(Duration::from_secs(5), || pane_has_name(
+                0, &renamed
+            )));
+
+            submit_file_op(FileOpRequest::Copy {
+                items: vec![(wp_a.clone(), renamed.encode_utf16().collect())],
+                dst_dir: wp_b.clone(),
+            });
+            assert!(wait_until(Duration::from_secs(5), || pane_has_name(
+                1, &renamed
+            )));
+
+            submit_file_op(FileOpRequest::PermanentDelete {
+                items: vec![
+                    (wp_a.clone(), renamed.encode_utf16().collect()),
+                    (wp_b.clone(), renamed.encode_utf16().collect()),
+                ],
+            });
+            assert!(wait_until(Duration::from_secs(5), || {
+                !pane_has_name(0, &renamed) && !pane_has_name(1, &renamed)
+            }));
+
+            // Snapshot OS counts after 2 warmup cycles (one-time Win32 EDIT/IME/shell init).
+            if i == 1 {
+                let (gdi, user) = qx_win::metrics::current_process_gui_counts();
+                let handles = qx_win::metrics::current_process_handle_count().unwrap();
+                os_baseline = Some((gdi, user, handles));
+            }
+        }
+
+        let (os_gdi_before, os_user_before, os_handles_before) = os_baseline.unwrap();
+        let (os_gdi_after, os_user_after) = qx_win::metrics::current_process_gui_counts();
+        let os_handles_after = qx_win::metrics::current_process_handle_count().unwrap();
+        assert!(
+            os_gdi_after <= os_gdi_before + 2,
+            "GDI objects grew: {os_gdi_before} -> {os_gdi_after}"
+        );
+        assert!(
+            os_user_after <= os_user_before + 2,
+            "USER objects grew: {os_user_before} -> {os_user_after}"
+        );
+        assert!(
+            os_handles_after <= os_handles_before + 4,
+            "OS handles grew: {os_handles_before} -> {os_handles_after}"
+        );
+
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(
+            qx_win::LiveCounters::snapshot(),
+            before,
+            "debug RAII counters leaked after repeated UI file operations"
+        );
     }
 }
