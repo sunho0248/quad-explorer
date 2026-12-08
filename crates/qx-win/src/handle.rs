@@ -1,0 +1,113 @@
+//! RAII wrappers for kernel handles (`WinHandle`, `FindHandle`).
+
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::FindClose;
+use windows::Win32::System::IO::CancelSynchronousIo;
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenThread, THREAD_SET_CONTEXT, THREAD_SYNCHRONIZE,
+};
+
+use crate::WinError;
+
+/// Owning wrapper for a Win32 kernel handle (`CloseHandle` via `OwnedHandle`).
+#[derive(Debug)]
+pub struct WinHandle {
+    inner: OwnedHandle,
+}
+
+impl WinHandle {
+    /// Takes ownership of a raw Win32 `HANDLE`.
+    ///
+    /// # Safety
+    /// `raw` must be a valid, owned handle closable with `CloseHandle`.
+    pub unsafe fn from_raw(raw: HANDLE) -> Result<Self, WinError> {
+        if raw.is_invalid() || raw == INVALID_HANDLE_VALUE || raw.0.is_null() {
+            return Err(WinError::last());
+        }
+        // SAFETY: Caller guarantees `raw` is a valid, exclusively owned handle.
+        let inner = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::WIN_HANDLES);
+        Ok(Self { inner })
+    }
+
+    /// Opens a real, shareable handle to the current thread suitable for `CancelSynchronousIo`.
+    pub fn open_current_thread() -> Result<Self, WinError> {
+        // SAFETY: `GetCurrentThreadId` and `OpenThread` are safe with valid access flags.
+        let tid = unsafe { GetCurrentThreadId() };
+        let h = unsafe { OpenThread(THREAD_SET_CONTEXT | THREAD_SYNCHRONIZE, false, tid) }
+            .map_err(|e| WinError::from_windows(&e))?;
+        // SAFETY: `OpenThread` returned a freshly owned handle.
+        unsafe { Self::from_raw(h) }
+    }
+
+    /// Returns the raw `HANDLE` for FFI calls inside `qx-win`.
+    pub(crate) fn as_raw(&self) -> HANDLE {
+        HANDLE(self.inner.as_raw_handle())
+    }
+
+    /// Requests cancellation of any pending synchronous I/O on this thread handle.
+    ///
+    /// Returns `Ok(true)` if an I/O was cancelled, `Ok(false)` if none was in flight
+    /// (`ERROR_NOT_FOUND`), or `Err` on unexpected error.
+    pub fn cancel_synchronous_io(&self) -> Result<bool, WinError> {
+        // SAFETY: `self.as_raw()` is a valid open thread handle while `&self` is borrowed.
+        match unsafe { CancelSynchronousIo(self.as_raw()) } {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let code = WinError::from_windows(&e);
+                // ERROR_NOT_FOUND (1168): no synchronous I/O currently pending on that thread.
+                if code.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.0 {
+                    Ok(false)
+                } else {
+                    Err(code)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::WIN_HANDLES);
+        // `self.inner: OwnedHandle` calls `CloseHandle` automatically.
+    }
+}
+
+/// Owning wrapper for a `FindFirstFileExW` search handle (`FindClose`).
+#[derive(Debug)]
+pub struct FindHandle {
+    raw: HANDLE,
+}
+
+impl FindHandle {
+    /// Takes ownership of a raw search handle returned by `FindFirstFileExW`.
+    ///
+    /// # Safety
+    /// `raw` must be a valid handle returned by `FindFirstFileExW`.
+    pub unsafe fn from_raw(raw: HANDLE) -> Result<Self, WinError> {
+        if raw.is_invalid() || raw == INVALID_HANDLE_VALUE || raw.0.is_null() {
+            return Err(WinError::last());
+        }
+        #[cfg(debug_assertions)]
+        crate::counters::inc(&crate::counters::FIND_HANDLES);
+        Ok(Self { raw })
+    }
+
+    pub fn as_raw(&self) -> HANDLE {
+        self.raw
+    }
+}
+
+impl Drop for FindHandle {
+    #[allow(clippy::disallowed_methods)] // FindHandle is the sole owner of FindClose.
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` is a valid search handle owned exclusively by `self`.
+        let _ = unsafe { FindClose(self.raw) };
+        #[cfg(debug_assertions)]
+        crate::counters::dec(&crate::counters::FIND_HANDLES);
+    }
+}

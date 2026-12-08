@@ -1,0 +1,215 @@
+//! Safe Win32 filesystem helpers built on `GetFileInformationByHandleEx` and `WinHandle`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::Foundation::{
+    ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, FILETIME, SYSTEMTIME,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, GetFileInformationByHandleEx,
+    GetFullPathNameW, OPEN_EXISTING,
+};
+use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::core::PCWSTR;
+
+use crate::{WinError, WinHandle};
+
+/// 64 KiB batch buffer length in `u64` units (guarantees 8-byte alignment for `FILE_FULL_DIR_INFO`).
+pub const DIR_BUFFER_U64_LEN: usize = (64 * 1024) / size_of::<u64>();
+
+/// Result of a directory enumeration pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumStatus {
+    Completed,
+    Cancelled,
+}
+
+/// Local calendar date/time components for display formatting without heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+}
+
+/// Normalizes a Win32 path via `GetFullPathNameW` (returns UTF-16 without trailing NUL).
+pub fn get_full_path_name(input_utf16_nul: &[u16]) -> Result<Vec<u16>, WinError> {
+    debug_assert!(input_utf16_nul.ends_with(&[0]));
+    // First pass: query required length (in UTF-16 code units, including NUL).
+    // SAFETY: `input_utf16_nul` is NUL-terminated.
+    let needed = unsafe { GetFullPathNameW(PCWSTR(input_utf16_nul.as_ptr()), None, None) };
+    if needed == 0 {
+        return Err(WinError::last());
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    // SAFETY: `buf` has space for `needed` code units including NUL.
+    let written =
+        unsafe { GetFullPathNameW(PCWSTR(input_utf16_nul.as_ptr()), Some(&mut buf), None) };
+    if written == 0 {
+        return Err(WinError::last());
+    }
+    let len = (written as usize).min(buf.len());
+    buf.truncate(len);
+    Ok(buf)
+}
+
+/// Opens a directory handle for enumeration with `GetFileInformationByHandleEx`.
+pub fn open_directory_for_listing(extended_path_nul: &[u16]) -> Result<WinHandle, WinError> {
+    debug_assert!(extended_path_nul.ends_with(&[0]));
+    // SAFETY: `extended_path_nul` is NUL-terminated; handle is immediately wrapped in `WinHandle`.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(extended_path_nul.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))?;
+    // SAFETY: `CreateFileW` succeeded and returned a freshly owned directory handle.
+    unsafe { WinHandle::from_raw(raw) }
+}
+
+/// Event yielded during batched directory enumeration.
+pub enum DirBatchEvent<'a> {
+    Entry {
+        name: &'a [u16],
+        size: u64,
+        mtime: i64,
+        attrs: u32,
+    },
+    BatchEnd,
+}
+
+/// Enumerates a directory in 64 KiB batches using `GetFileInformationByHandleEx(FileFullDirectoryInfo)`.
+///
+/// Yields `DirBatchEvent::Entry` for each entry other than `.` and `..`, followed by
+/// `DirBatchEvent::BatchEnd` after each 64 KiB OS buffer. Checks `cancel` between batches and
+/// treats `ERROR_OPERATION_ABORTED` when cancelled as `Ok(EnumStatus::Cancelled)`.
+pub fn enumerate_directory_batches(
+    dir_handle: &WinHandle,
+    buf: &mut [u64],
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(DirBatchEvent<'_>),
+) -> Result<EnumStatus, WinError> {
+    let byte_len = std::mem::size_of_val(buf);
+    let byte_len_u32 = u32::try_from(byte_len).unwrap_or(u32::MAX);
+    let min_header = size_of::<FILE_FULL_DIR_INFO>();
+    if byte_len < min_header {
+        return Err(WinError(
+            windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.0,
+        ));
+    }
+
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(EnumStatus::Cancelled);
+        }
+
+        // SAFETY: `dir_handle` is a valid directory handle; `buf` is 8-byte aligned with `byte_len_u32` bytes.
+        let res = unsafe {
+            GetFileInformationByHandleEx(
+                dir_handle.as_raw(),
+                class,
+                buf.as_mut_ptr().cast(),
+                byte_len_u32,
+            )
+        };
+
+        if let Err(err) = res {
+            let code = WinError::from_windows(&err);
+            if code.code() == ERROR_NO_MORE_FILES.0 {
+                return Ok(EnumStatus::Completed);
+            }
+            if code.code() == ERROR_OPERATION_ABORTED.0 && cancel.load(Ordering::Acquire) {
+                return Ok(EnumStatus::Cancelled);
+            }
+            return Err(code);
+        }
+
+        class = FileFullDirectoryInfo;
+
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+
+        loop {
+            if off
+                .checked_add(name_field_off)
+                .is_none_or(|end| end > byte_len)
+            {
+                break;
+            }
+            // SAFETY: `off` is within `buf` and 8-byte aligned (Windows aligns `NextEntryOffset` to 8 bytes).
+            let info = unsafe { &*(base.add(off).cast::<FILE_FULL_DIR_INFO>()) };
+            let name_bytes = info.FileNameLength as usize;
+            let name_end = off
+                .saturating_add(name_field_off)
+                .saturating_add(name_bytes);
+            if name_end <= byte_len {
+                let name_u16_len = name_bytes / 2;
+                // SAFETY: `name_end <= byte_len` guarantees all `name_u16_len` code units lie inside `buf`.
+                let name =
+                    unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_u16_len) };
+                // Skip "." ([0x2E]) and ".." ([0x2E, 0x2E]).
+                if name != [0x002E] && name != [0x002E, 0x002E] {
+                    let size = info.EndOfFile.max(0) as u64;
+                    on_event(DirBatchEvent::Entry {
+                        name,
+                        size,
+                        mtime: info.LastWriteTime,
+                        attrs: info.FileAttributes,
+                    });
+                }
+            }
+
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            let step = info.NextEntryOffset as usize;
+            if step == 0 || !step.is_multiple_of(align_of::<FILE_FULL_DIR_INFO>()) {
+                break;
+            }
+            match off.checked_add(step) {
+                Some(next) if next < byte_len => off = next,
+                _ => break,
+            }
+        }
+
+        on_event(DirBatchEvent::BatchEnd);
+    }
+}
+
+/// Converts a Windows UTC `FILETIME` (100 ns ticks since 1601-01-01) to local calendar parts.
+pub fn filetime_to_local_parts(ft_i64: i64) -> Option<LocalDateTime> {
+    if ft_i64 <= 0 {
+        return None;
+    }
+    let raw = ft_i64 as u64;
+    let utc = FILETIME {
+        dwLowDateTime: raw as u32,
+        dwHighDateTime: (raw >> 32) as u32,
+    };
+    let mut local = FILETIME::default();
+    let mut st = SYSTEMTIME::default();
+    // SAFETY: Valid stack structs.
+    unsafe {
+        FileTimeToLocalFileTime(&utc, &mut local).ok()?;
+        FileTimeToSystemTime(&local, &mut st).ok()?;
+    }
+    Some(LocalDateTime {
+        year: st.wYear,
+        month: st.wMonth,
+        day: st.wDay,
+        hour: st.wHour,
+        minute: st.wMinute,
+    })
+}
