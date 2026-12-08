@@ -356,8 +356,9 @@ type that calls `CoTaskMemFree` in `Drop`, and the `HMENU` in a `Menu` type that
 
 **Native (no shell):** copy is our own read/write loop on handles opened relative to verified
 parents (see below), with a progress callback, a cancel flag, and unbuffered I/O above 256 MB.
-It is the same engine that cross-volume move uses. Rename uses `MoveFileExW`; new folder `CreateDirectoryW`;
-permanent delete (below). Name conflicts, retry, skip and cancel are our own dialogs. Operations
+It is the same engine that cross-volume move uses, and it writes destinations only through the
+rules in "Writing the destination" below. Rename uses `MoveFileExW`; new folder
+`CreateDirectoryW`; permanent delete (below). Name conflicts, retry, skip and cancel are our own dialogs. Operations
 run on a dedicated file-operation thread, one queue, with a progress strip in the window.
 
 **Links and reparse points.** Recursive delete and copy **never leave the selected tree**:
@@ -408,28 +409,77 @@ run on a dedicated file-operation thread, one queue, with a progress strip in th
     junction's target. Expected: the outside folder is byte-identical, and the swapped item is
     reported as skipped.
 
+**Writing the destination.** These rules apply to both copy and move:
+- **Never write into an existing file.** A file can have other hard-linked names, possibly outside
+  the selected tree, and reparse checks do not reveal them. Writing into it would change every
+  name. So each file is written into a **new temporary file**. It is created exclusively
+  (`FILE_CREATE`, so it fails if the name exists) relative to the verified destination parent
+  handle, named `.quad-explorer-<operation id>-<n>.tmp`. All data and streams are copied into it
+  and verified. Then **only the chosen name** is replaced: `SetFileInformationByHandle` with
+  `FileRenameInfoEx` and `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`, on the temp file's handle, with
+  `RootDirectory` set to the destination parent handle. That changes the directory entry; the old
+  file's other hard links keep the old data.
+- If a safe replace is not possible, the item is skipped and reported, and the temp file is
+  deleted through its handle. Examples: the target name is a folder, it is open without delete
+  sharing, it is read-only and the user declined, or the file system does not support
+  replace-on-rename.
+- On cancel or failure, the temp file is deleted through its handle. Temp files left behind by a
+  crash are listed in the next session's log and offered for removal. They are never deleted
+  automatically.
+- **Encrypted (EFS) files.** Reading an EFS file through a normal handle returns plaintext, so
+  plain copying would leave an unencrypted copy. In the MVP, the source's attributes are checked
+  through its handle **before any destination file is created**. Every item with
+  `FILE_ATTRIBUTE_ENCRYPTED` is **skipped and reported**; in a move its source is kept, and no temp
+  file is created for it. Copying encrypted files comes after the MVP. It needs either the raw EFS
+  backup APIs, or a destination created encrypted with the attribute confirmed before the first
+  byte is written.
+- Acceptance tests (PR 4):
+  - **Hard link:** the destination file has a second hard link outside the copy tree
+    (`CreateHardLinkW`). After overwriting the destination with a copy, the destination has the new
+    content and the outside link still has the old content, byte for byte.
+  - **EFS:** an encrypted source file containing a known marker string is copied and moved.
+    Expected: no file and no temp file for it is ever created in the destination, no destination
+    file contains the marker, the source is still there, and the item is reported as skipped. EFS cannot be turned on in Windows Home, so the test runs in CI
+    (Windows Server runners) and is skipped locally where EFS is unavailable.
+
 **Move.** Same volume, decided by volume serial and file ID of both parents: `MoveFileExW`, a
 rename, which is atomic and instant. Across volumes, `MoveFileWithProgressW` cannot move folders,
 so a move is **copy, verify, then remove the source**. The rule is that **the version deleted is the
 version that was copied**:
 1. Each source file is opened, relative to its verified parent as above, with
-   `GENERIC_READ | DELETE` and share mode `FILE_SHARE_READ` only. From then until it is deleted, no
-   one can write to it, rename it or delete it. If that open fails, for example because another
-   program has the file open for writing, the file is not moved: it stays at the source and is
-   reported.
-2. The data is copied **through that same handle** with a read/write loop that has the same
-   progress and cancel hooks as copy. Attributes and timestamps are copied too. Named streams (for
-   example `Zone.Identifier`) are opened relative to the held file handle and copied the same way.
-   At this moment we also record the size and `ChangeTime` (`FILE_BASIC_INFO`). NTFS updates
-   `ChangeTime` on any write or metadata change, to any stream of the file.
-3. The destination is verified: size, then a re-read through the destination handle.
-4. Right before deleting, size and `ChangeTime` are read again **through the held handle**. If
-   anything differs (possible only through paths the share mode does not cover), the source is
-   kept, the copy is kept as well, and the item is reported as "source changed during the move,
-   both kept". Otherwise the file is deleted through the held handle
-   (`FileDispositionInfoEx`, `DELETE | POSIX_SEMANTICS`).
-   On volumes without `ChangeTime` (FAT/exFAT), the last-write time and size are used, and the share
-   mode is the main protection.
+   `GENERIC_READ | DELETE` and share mode `FILE_SHARE_READ` only. Share modes apply **per stream**,
+   so this protects only the main data stream.
+   - The file's stream list is read through that handle (`FileStreamInfo`).
+   - **Every named stream** (for example `Zone.Identifier`) is opened relative to the held file
+     handle, also with `FILE_SHARE_READ` only.
+   - All these handles are held until the source is deleted. From then on, no one can write to any
+     existing stream, rename the file or delete it.
+   - If any of these opens fails, for example because another program has the file or one of its
+     streams open for writing, the file is not moved: it stays at the source and is reported.
+2. The data of every stream is copied **through those same handles** with the read/write loop,
+   into the destination temp file (see "Writing the destination"). Attributes and timestamps are
+   copied too. At this point we record the size, the stream list, and `ChangeTime` from
+   `FILE_BASIC_INFO`. NTFS updates `ChangeTime` on any write or metadata change to any stream of
+   the file.
+3. The destination is verified (size of every stream, then a re-read through the destination
+   handle) and moved into place.
+4. The guarantee covers the **complete stream set**: no existing stream changes, and no stream is
+   added or removed, from verification until the source is deleted. Otherwise the source is kept.
+   The check and the delete must not leave a gap in which a new stream could be added. So the
+   source is first **marked delete-pending** through the held handle (`FileDispositionInfo`,
+   classic semantics, not POSIX). From that moment the file system refuses every new open of the
+   file, including opening or creating a stream. Then size, stream list and `ChangeTime` are read
+   again through the held handle:
+   - If nothing changed, our handles are closed and the delete completes. The deleted version is
+     exactly the copied one.
+   - If anything changed, the pending delete is **cancelled** (`FileDispositionInfo` with
+     `DeleteFile = FALSE`). The source is kept, the copy is kept too, and the item is reported as
+     "source changed during the move, both kept".
+   - On volumes without `ChangeTime` or streams (FAT/exFAT), the last-write time and size are
+     compared, under the same delete-pending protection.
+
+   If the stream list cannot be read, or the volume cannot cancel a pending delete, the item
+   stays at the source and is reported.
 5. Source folders are removed bottom-up only once they are empty, through their held handles.
    There is no recursive force delete. A file that appeared in a source folder during the move
    keeps that folder, and both are reported.
@@ -449,11 +499,26 @@ Acceptance tests (PR 4):
   deleted source equals the destination copy.
 - A source file held open for writing by another process before the move starts stays at the
   source with its newest content, and is reported as not moved.
-- A unit test of the step 4 check with injected metadata (changed size, changed `ChangeTime`, FAT
-  without `ChangeTime`) always keeps the source.
+- A unit test of the step 4 check with injected metadata (changed size, changed `ChangeTime`, a
+  changed stream list, FAT without `ChangeTime`) always keeps the source.
+- **Alternate data stream:** the main data stays unchanged, but another handle has a named stream
+  of the source open for writing. The source is kept, with both streams intact, and reported as
+  not moved.
+- **Stream added after verification:** a test hook creates a new named stream on the source after
+  step 3 and before step 4 (the file is not yet delete-pending, and adding a stream is not blocked
+  by our per-stream handles). The re-check sees the changed stream list, the pending delete is
+  cancelled, and the source is kept with every stream, including the new one. A variant runs the
+  hook after the file is marked delete-pending: there, creating the stream fails, and the source
+  is deleted only if the stream set is unchanged.
 
 CI has one volume, so the tests force the cross-volume code path with a test switch. They also run
 by hand against a real second drive before each release.
+
+**Scope of this design (owner decision).** The rules above fix the safety principles for file
+operations: never leave the selected tree, never delete a version that was not copied, never write
+through an existing file, never produce plaintext from encrypted data, and report exactly what
+happened. Further file-operation edge cases found from now on are handled in PR 4's own review and
+acceptance tests, not by changing this design PR.
 
 Drag between our own panes is internal (no OLE). Drag to or from other applications needs OLE
 `IDropTarget` / `DoDragDrop` and is out of MVP scope.
