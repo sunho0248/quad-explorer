@@ -2,6 +2,9 @@
 //! Args: `--out <file> --t0 <unix µs at launch> [--scroll]`. The app calls
 //! `Bench::after_frame` after each presented frame and appends `key=value`
 //! lines to `<file>`, which the `bench` harness polls.
+//! Startup is recorded at one point for every toolkit: after the first frame was
+//! presented (swap/EndDraw/EndPaint returned) and then `DwmFlush` returned, i.e. the
+//! compositor has run once with that frame.
 use std::io::Write;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -94,6 +97,7 @@ impl Bench {
         let now = Instant::now();
         self.frames += 1;
         if self.frames == 1 {
+            unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
             let now_us = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -134,5 +138,53 @@ impl Bench {
                 .unwrap();
             f.write_all(s.as_bytes()).unwrap();
         }
+    }
+}
+
+/// Whole-machine CPU busy % over `ms` milliseconds (all cores), from `GetSystemTimes`.
+pub fn system_busy_percent(ms: u64) -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let sample = || {
+        let z = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut i, mut k, mut u) = (z, z, z);
+        unsafe { GetSystemTimes(&mut i, &mut k, &mut u) };
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+        (t(i), t(k) + t(u)) // kernel time includes idle time
+    };
+    let (i0, t0) = sample();
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    let (i1, t1) = sample();
+    100.0 * (1.0 - (i1 - i0) / (t1 - t0).max(1.0))
+}
+
+/// Above this whole-machine load, timings are not comparable (a run at 84-100 % load showed 2x
+/// startup). Resident services on a normal desktop can keep 2 of 12 logical cores busy (~17 %),
+/// so the limit sits above that; the actual load is printed next to every result.
+pub const MAX_BACKGROUND_LOAD: f64 = 25.0;
+
+/// Waits up to 60 s for background CPU load to drop below `MAX_BACKGROUND_LOAD` and returns the
+/// last reading. Panics if it never does, unless `QX_BENCH_ALLOW_LOAD=1` is set (then it only warns).
+pub fn wait_until_quiet() -> f64 {
+    let mut load = 0.0;
+    for _ in 0..120 {
+        load = system_busy_percent(500);
+        if load < MAX_BACKGROUND_LOAD {
+            return load;
+        }
+    }
+    let msg = format!(
+        "background CPU load {load:.0} % stays above {MAX_BACKGROUND_LOAD} %; timings would be wrong"
+    );
+    if std::env::var("QX_BENCH_ALLOW_LOAD").as_deref() == Ok("1") {
+        eprintln!("warning: {msg}");
+        load
+    } else {
+        panic!(
+            "{msg}. Stop other work (builds, indexing) or set QX_BENCH_ALLOW_LOAD=1 to measure anyway."
+        );
     }
 }

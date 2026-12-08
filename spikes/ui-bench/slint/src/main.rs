@@ -60,12 +60,18 @@ fn main() -> Result<(), slint::PlatformError> {
     debug_assert_eq!(ui.get_p0().row_count(), ROWS);
     let bench = Rc::new(RefCell::new(Bench::from_args()));
     let weak = ui.as_weak();
+    let mut calls = 0u32;
     ui.window()
         .set_rendering_notifier(move |state, _| {
             if let slint::RenderingState::AfterRendering = state {
+                // AfterRendering fires before the buffer swap, so frame N-1 is presented
+                // when frame N's notification arrives (same rule as the egui spike).
+                calls += 1;
                 let mut b = bench.borrow_mut();
-                b.after_frame();
-                if b.animating() {
+                if calls > 1 {
+                    b.after_frame();
+                }
+                if calls == 1 || b.animating() {
                     let ui = weak.unwrap();
                     ui.set_scroll_y(-b.scroll_offset());
                     ui.window().request_redraw();

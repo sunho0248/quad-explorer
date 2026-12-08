@@ -407,20 +407,42 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_NOTIFY => {
-            let di = unsafe { &mut *(lp.0 as *mut NMLVDISPINFOW) };
-            if di.hdr.code == LVN_GETDISPINFOW && di.item.mask.0 & LVIF_TEXT.0 != 0 {
+        WM_NOTIFY if lp.0 != 0 => {
+            // Read only the common header first; cast to the larger struct only once the
+            // sender is one of our list controls and the code says which struct it is.
+            let hdr = unsafe { &*(lp.0 as *const NMHDR) };
+            if hdr.code == LVN_GETDISPINFOW {
                 APP.with_borrow(|a| {
                     let Some(a) = a else { return };
-                    let r = &a.panes[di.hdr.idFrom][di.item.iItem as usize];
-                    let t = [&r.name, &r.size, &r.modified][di.item.iSubItem as usize];
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            di.item.pszText.0,
-                            di.item.cchTextMax as usize,
-                        )
+                    let Renderer::List(lists) = &a.r else { return };
+                    let Some(p) = lists.iter().position(|&h| h == hdr.hwndFrom) else {
+                        return;
                     };
-                    let (mut n, max) = (0, dst.len() - 1);
+                    let di = unsafe { &mut *(lp.0 as *mut NMLVDISPINFOW) };
+                    let item = &mut di.item;
+                    if item.mask.0 & LVIF_TEXT.0 == 0
+                        || item.pszText.is_null()
+                        || item.cchTextMax <= 0
+                    {
+                        return;
+                    }
+                    let Some(r) = usize::try_from(item.iItem)
+                        .ok()
+                        .and_then(|i| a.panes[p].get(i))
+                    else {
+                        return;
+                    };
+                    let Some(t) = usize::try_from(item.iSubItem)
+                        .ok()
+                        .and_then(|c| [&r.name, &r.size, &r.modified].get(c).copied())
+                    else {
+                        return;
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(item.pszText.0, item.cchTextMax as usize)
+                    };
+                    let max = dst.len() - 1; // keep room for the terminator
+                    let mut n = 0;
                     for (d, c) in dst.iter_mut().zip(t.encode_utf16()).take(max) {
                         *d = c;
                         n += 1;
@@ -546,12 +568,14 @@ fn main() -> Result<()> {
             Renderer::List(l) => l.clone(),
             _ => unreachable!(),
         });
-        let frame = || {
+        let frame = |pace: bool| {
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
-            let _ = DwmFlush();
+            if pace {
+                let _ = DwmFlush();
+            }
             APP.with_borrow_mut(|a| a.as_mut().unwrap().bench.after_frame());
         };
-        frame();
+        frame(false); // Bench::after_frame flushes the compositor itself on the first frame
         loop {
             let animating = APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.bench.animating()));
             if animating {
@@ -565,7 +589,7 @@ fn main() -> Result<()> {
                 for &lv in &lists {
                     SendMessageW(lv, LVM_SCROLL, None, Some(LPARAM(ROW_H as isize)));
                 }
-                frame();
+                frame(true);
             } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

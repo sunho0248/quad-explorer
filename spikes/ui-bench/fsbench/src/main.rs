@@ -1,5 +1,6 @@
 //! Directory enumeration and sort benchmark.
-//! `fsbench make <dir> <n>`: create n empty files (mixed Korean/English names).
+//! `fsbench make <dir> <n>`: create a new folder with n empty files (mixed Korean/English
+//! names); fails if the folder already exists.
 //! `fsbench <dir>`: time std::fs vs FindFirstFileExW vs GetFileInformationByHandleEx, then sorting.
 use std::os::windows::ffi::OsStrExt;
 use std::time::Instant;
@@ -122,13 +123,15 @@ fn by_handle(dir: &str) -> Vec<Entry> {
 fn time<T>(label: &str, mut f: impl FnMut() -> T) -> T {
     let mut v = Vec::new();
     let mut r = None;
+    let mut load: f64 = 0.0;
     for _ in 0..RUNS {
+        load = load.max(common::wait_until_quiet());
         let t = Instant::now();
         r = Some(f());
         v.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     v.sort_by(f64::total_cmp);
-    println!("| {label} | {:.1} | {:.1} |", v[RUNS / 2], v[0]);
+    println!("| {label} | {:.1} | {:.1} | {load:.0} |", v[RUNS / 2], v[0]);
     r.unwrap()
 }
 
@@ -136,20 +139,22 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a[0] == "make" {
         let n: usize = a[2].parse().unwrap();
-        std::fs::create_dir_all(&a[1]).unwrap();
+        let dir = std::path::Path::new(&a[1]);
+        // Refuse an existing folder, and never open an existing file: `make` only creates.
+        std::fs::create_dir(dir).expect("target folder must not exist yet");
         for i in 0..n {
             let name = if i % 3 == 0 {
                 format!("보고서 {i} 최종.xlsx")
             } else {
                 format!("photo_{i}.jpg")
             };
-            std::fs::write(std::path::Path::new(&a[1]).join(name), b"").unwrap();
+            std::fs::File::create_new(dir.join(name)).unwrap();
         }
         return;
     }
     let dir = &a[0];
     println!(
-        "| step ({} entries) | median ms | min ms |\n|---|---|---|",
+        "| step ({} entries, {RUNS} runs, warm cache) | median ms | min ms | max background CPU % |\n|---|---|---|---|",
         by_find(dir).len()
     );
     time("std::fs::read_dir + metadata", || by_std(dir));
