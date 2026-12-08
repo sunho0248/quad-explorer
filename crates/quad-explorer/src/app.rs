@@ -4138,6 +4138,7 @@ mod tests {
                 // Keep A's row and A's name cell (grid row 0: b_dir, c_dir by name ascending).
                 let old_row = row_at(0)?;
                 let old_cell = grid.GetItem(0, 0)?;
+                let a_id = old_row.GetRuntimeId()?;
                 // Re-sort: Name header again = descending, so B (c_dir) moves into row 0.
                 let table: IUIAutomationTablePattern =
                     list.GetCurrentPatternAs(UIA_TablePatternId)?;
@@ -4151,6 +4152,14 @@ mod tests {
                     row_at(0)?.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
                 b_sel.Select()?;
                 out.push(format!("selected:{}", selected()?));
+                // A's runtime id moved with A (now row 1); row 0 (B) has a different one.
+                let (row1_id, row0_id) = (row_at(1)?.GetRuntimeId()?, row_at(0)?.GetRuntimeId()?);
+                let follows = uia.CompareRuntimeIds(a_id, row1_id)?.as_bool()
+                    && !uia.CompareRuntimeIds(a_id, row0_id)?.as_bool();
+                for sa in [a_id, row1_id, row0_id] {
+                    let _ = windows::Win32::System::Ole::SafeArrayDestroy(sa);
+                }
+                out.push(format!("id_follows_item:{follows}"));
 
                 // A's old providers report A, not B.
                 out.push(format!("old_row_name:{}", txt(old_row.CurrentName()?)));
@@ -4204,6 +4213,7 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(find("old_cell_name:"), "old_cell_name:b_dir", "{out:?}");
+        assert_eq!(find("id_follows_item:"), "id_follows_item:true", "{out:?}");
         assert_eq!(
             find("old_row_selected:"),
             "old_row_selected:false",
@@ -4341,7 +4351,7 @@ mod tests {
             let mut buf = Vec::new();
             for (pane, want_local) in [(&app.panes[0], false), (&app.panes[1], true)] {
                 let tab = pane.active_tab();
-                assert_eq!(tab.listing.local, Some(want_local));
+                assert_eq!(tab.listing.local_dir.is_some(), want_local);
                 for f in ["a.exe", "b.ico"] {
                     let name: Vec<u16> = f.encode_utf16().collect();
                     let path = crate::list_pane::per_file_icon_path(tab, &name, 0x20, &mut buf);
@@ -4349,6 +4359,78 @@ mod tests {
                 }
             }
         });
+        shutdown_main_window(main_win);
+    }
+
+    /// Per-file icon paths come from the final path verified when the folder was opened, not
+    /// from the address-bar path: after the link is retargeted (here to a folder holding the same
+    /// file names), the lookup still names the first target and never the new one.
+    #[test]
+    fn retargeted_link_does_not_send_the_new_target_to_the_shell() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-link-retarget", 0);
+        let (first, second, link) = (
+            root.0.join("first"),
+            root.0.join("second"),
+            root.0.join("link"),
+        );
+        for d in [&first, &second] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("a.exe"), b"x").unwrap();
+        }
+        let junction = |target: &PathBuf| {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        junction(&first);
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(link.as_os_str()).unwrap()],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+            })
+        }));
+
+        // Retarget while the listing stays as enumerated (no messages pumped in between).
+        std::fs::remove_dir(&link).unwrap();
+        junction(&second);
+        // `canonicalize` resolves the same way (`\\?\X:\...`, long names); compare plain forms.
+        let plain = |p: &PathBuf| {
+            let c = std::fs::canonicalize(p).unwrap();
+            c.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_lowercase()
+        };
+        let (first_dir, second_dir) = (plain(&first), plain(&second));
+        assert_eq!(
+            plain(&link),
+            second_dir,
+            "the link now points at the second folder"
+        );
+
+        let looked_up = APP.with_borrow(|s| {
+            let tab = s.as_ref().unwrap().panes[0].active_tab();
+            let name: Vec<u16> = "a.exe".encode_utf16().collect();
+            let mut buf = Vec::new();
+            crate::list_pane::per_file_icon_path(tab, &name, 0x20, &mut buf)
+                .map(|p| String::from_utf16_lossy(p).to_lowercase())
+        });
+        assert_eq!(looked_up, Some(format!(r"{first_dir}\a.exe")));
         shutdown_main_window(main_win);
     }
 }

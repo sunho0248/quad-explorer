@@ -49,6 +49,22 @@ pub fn is_remote_drive_root(root: &WideCStr) -> bool {
     unsafe { GetDriveTypeW(root.as_pcwstr()) == DRIVE_REMOTE }
 }
 
+/// Whether the drive at `root` (e.g. `C:\`) is local: `DRIVE_REMOTE` is not, while
+/// `DRIVE_UNKNOWN` and `DRIVE_NO_ROOT_DIR` are unknown (`None`). Uses `GetDriveTypeW`.
+pub fn drive_root_is_local(root: &WideCStr) -> Option<bool> {
+    // SAFETY: `root` is validated NUL-terminated UTF-16.
+    drive_type_is_local(unsafe { GetDriveTypeW(root.as_pcwstr()) })
+}
+
+/// `GetDriveTypeW` result → local? (`0` unknown, `1` no root dir, `4` remote).
+fn drive_type_is_local(drive_type: u32) -> Option<bool> {
+    match drive_type {
+        0 | 1 => None,
+        DRIVE_REMOTE => Some(false),
+        _ => Some(true),
+    }
+}
+
 /// The path an open `handle` really refers to, links and junctions resolved (`GetFinalPathNameByHandleW`),
 /// e.g. `\\?\C:\dir` or `\\?\UNC\server\share\dir`.
 pub fn final_path_of(handle: &WinHandle) -> Result<Vec<u16>, WinError> {
@@ -376,4 +392,28 @@ pub fn filetime_to_local_parts(ft_i64: i64) -> Option<LocalDateTime> {
         hour: st.wHour,
         minute: st.wMinute,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WideCString;
+
+    #[test]
+    fn unknown_and_rootless_drives_are_not_local() {
+        assert_eq!(drive_type_is_local(0), None, "DRIVE_UNKNOWN");
+        assert_eq!(drive_type_is_local(1), None, "DRIVE_NO_ROOT_DIR");
+        assert_eq!(drive_type_is_local(DRIVE_REMOTE), Some(false));
+        for local in [2, 3, 5, 6] {
+            assert_eq!(drive_type_is_local(local), Some(true), "{local}");
+        }
+        // A letter with nothing mounted is DRIVE_NO_ROOT_DIR from the real call.
+        let free = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|d| !std::path::Path::new(&format!("{d}:\\")).exists())
+            .unwrap();
+        let root = WideCString::new(&format!("{free}:\\")).unwrap();
+        assert_eq!(drive_root_is_local(&root), None, "{free}:");
+    }
 }

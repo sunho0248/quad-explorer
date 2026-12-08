@@ -157,13 +157,8 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         let mut marker_ours = false;
         let built = make_fixture_in(&tmp, count, entries)
             .and_then(|()| {
-                // Exclusive: never overwrite a marker that appeared after the preflight check.
-                std::fs::File::create_new(&marker)?;
-                marker_ours = true;
-                Ok(std::fs::write(
-                    &marker,
-                    b"created by cargo xtask fixtures\n",
-                )?)
+                write_marker(&marker, &mut marker_ours)?;
+                Ok(())
             })
             .and_then(|()| Ok(std::fs::rename(&tmp, &dir)?));
         if let Err(e) = built {
@@ -180,6 +175,16 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         );
     }
     Ok(())
+}
+
+/// Creates the marker exclusively and writes it through that same handle, so a marker that
+/// appeared after the preflight is never opened, truncated or overwritten. Sets `ours` as soon as
+/// this run created the file (error cleanup may remove it only then).
+fn write_marker(marker: &Path, ours: &mut bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create_new(marker)?;
+    *ours = true;
+    f.write_all(b"created by cargo xtask fixtures\n")
 }
 
 fn now_us() -> u128 {
@@ -1067,6 +1072,29 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["f1k.qx-fixture"], "nothing may be built next to it");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The marker is written once, through the exclusive handle: a file already at the path
+    /// (e.g. swapped in after the preflight) is refused with its bytes intact and not claimed as
+    /// ours, so cleanup leaves it alone; a fresh marker gets the content and is ours.
+    #[test]
+    fn marker_is_written_only_through_the_exclusive_handle() {
+        let root = temp_root("marker-once");
+        let marker = root.join("f1k.qx-fixture");
+        std::fs::write(&marker, b"swapped in").unwrap();
+        let mut ours = false;
+        assert!(write_marker(&marker, &mut ours).is_err());
+        assert!(!ours);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"swapped in");
+
+        let fresh = root.join("f10k.qx-fixture");
+        write_marker(&fresh, &mut ours).unwrap();
+        assert!(ours);
+        assert_eq!(
+            std::fs::read(&fresh).unwrap(),
+            b"created by cargo xtask fixtures\n"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1299,15 +1299,22 @@ fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHa
     open_directory_for_watch(&ext_cstr)
 }
 
-/// Whether the opened folder really lives on a local volume (links resolved); `None` if unknown.
-fn folder_is_local(dir: &WinHandle, hooks: &TestHooks) -> Option<bool> {
+/// The opened folder's final path (links resolved) in plain `X:` form when it is verified to be
+/// on a local volume; `None` if remote, unknown, or the check failed.
+fn verified_local_dir(dir: &WinHandle, hooks: &TestHooks) -> Option<Vec<u16>> {
     let final_path = final_path_of(dir).ok()?;
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(ref hook) = hooks.local_hook {
-        return hook(&final_path);
-    }
-    let _ = hooks;
-    crate::path::final_path_is_local(&final_path)
+    let local = match hooks.local_hook {
+        Some(ref hook) => hook(&final_path),
+        None => crate::path::final_path_is_local(&final_path),
+    };
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let local = {
+        let _ = hooks;
+        crate::path::final_path_is_local(&final_path)
+    };
+    (local == Some(true)).then_some(())?;
+    crate::path::plain_drive_path(&final_path)
 }
 
 fn open_dir_with_hooks(
@@ -1538,7 +1545,7 @@ fn execute_job(
 
     let mut chunk = Listing::new();
     // Rides on the first chunk to reach the UI (later chunks only extend it).
-    chunk.local = folder_is_local(&dir_handle, hooks);
+    chunk.local_dir = verified_local_dir(&dir_handle, hooks);
     let mut total_entries = 0usize;
     let mut streamed = false;
     let start = Instant::now();

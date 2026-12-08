@@ -309,7 +309,7 @@ impl WidePath {
 
 /// Decides from a handle's final path (links resolved, see `qx_win::fs::final_path_of`) whether the
 /// folder lives on a local volume: `\\?\UNC\...` is remote, `\\?\X:\...` is local unless `X:` is a
-/// remote drive, and anything else is unknown (`None`).
+/// remote drive, and anything else (or a drive of unknown type or without a root) is unknown.
 pub fn final_path_is_local(final_path: &[u16]) -> Option<bool> {
     if final_path.starts_with(&EXT_UNC_PREFIX) {
         return Some(false);
@@ -318,7 +318,12 @@ pub fn final_path_is_local(final_path: &[u16]) -> Option<bool> {
         return None;
     }
     let root = WideCString::from_utf16(&[final_path[EXT_PREFIX.len()], COLON, BACKSLASH]).ok()?;
-    Some(!qx_win::fs::is_remote_drive_root(&root))
+    qx_win::fs::drive_root_is_local(&root)
+}
+
+/// `\\?\X:\...` → `X:\...` (the form the shell takes); `None` for any other path form.
+pub fn plain_drive_path(final_path: &[u16]) -> Option<Vec<u16>> {
+    is_drive_letter_extended(final_path).then(|| final_path[EXT_PREFIX.len()..].to_vec())
 }
 
 /// Returns `true` if `ext` is an extended drive-letter path (`\\?\X:` or `\\?\X:\...`).
@@ -468,6 +473,15 @@ mod tests {
         assert_eq!(final_path_is_local(&w(r"\\?\C:\Windows")), Some(true));
         assert_eq!(final_path_is_local(&w(r"\\?\Volume{0}\dir")), None);
         assert_eq!(final_path_is_local(&w(r"C:\Windows")), None);
+        // A drive letter with nothing mounted (DRIVE_NO_ROOT_DIR) is unknown, not local.
+        let free = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|d| !std::path::Path::new(&format!("{d}:\\")).exists())
+            .unwrap();
+        assert_eq!(final_path_is_local(&w(&format!(r"\\?\{free}:\dir"))), None);
+        assert_eq!(plain_drive_path(&w(r"\\?\C:\a\b")), Some(w(r"C:\a\b")));
+        assert_eq!(plain_drive_path(&w(r"\\?\UNC\srv\share")), None);
     }
 
     #[test]

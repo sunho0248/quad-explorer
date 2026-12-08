@@ -347,8 +347,10 @@ detaches it like a stuck I/O worker.
    `SHGFI_USEFILEATTRIBUTES` (no file access): their icon handler would follow the icon location
    the shortcut names, which can be a remote share. "Local volume" is decided by the I/O worker
    on the opened folder handle (`GetFinalPathNameByHandleW`, so links and junctions are resolved:
-   a `\\?\UNC\` target or a remote drive is not local) and stored on the listing; when that
-   check fails or is unknown, the type icon is used.
+   a `\\?\UNC\` target or a remote drive is not local; a drive of unknown type or without a
+   root is unknown). A verified local final path is stored on the listing, and per-file lookups
+   are built from it, never from the address-bar path, so a link retargeted after the folder
+   was opened cannot redirect them. Without a verified local path, the type icon is used.
    A per-file request the bounded queue drops is forgotten, so revisiting its row asks again. The same `SHGetFileInfoW` call returns the type name for the Type column.
    Paint never waits: a missing icon is queued (at most 256 pending per-file jobs), the row is
    drawn with the folder/generic icon, and the shell thread posts `WM_APP` when results are in.

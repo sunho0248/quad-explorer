@@ -37,9 +37,10 @@ pub struct Listing {
     entries: Vec<Entry>,
     names: Vec<u16>,
     keys: Vec<u8>,
-    /// Whether the folder really lives on a local volume, decided on the opened handle (links
-    /// resolved); `None` = unknown. Per-file icons are used only for `Some(true)`.
-    pub local: Option<bool>,
+    /// The folder's final path (links resolved on the opened handle, plain `X:` form) when it
+    /// was verified to be on a local volume; `None` if remote or unknown. Per-file icon lookups
+    /// are built from this path only, never from the address-bar path.
+    pub local_dir: Option<Vec<u16>>,
 }
 
 impl Listing {
@@ -52,7 +53,7 @@ impl Listing {
             entries: Vec::with_capacity(entries),
             names: Vec::with_capacity(name_units),
             keys: Vec::new(),
-            local: None,
+            local_dir: None,
         }
     }
 
@@ -256,6 +257,7 @@ impl Listing {
                     compacted.push_entry(self.name_utf16(e), key_start, e.size, e.mtime, e.attrs);
                 }
             }
+            compacted.local_dir = self.local_dir.take();
             *self = compacted;
         }
 
@@ -602,6 +604,8 @@ mod tests {
         let c: Vec<u16> = "gamma.txt".encode_utf16().collect();
         listing.push(&a, 10, 100, 0x20);
         listing.push(&b, 20, 200, 0x20);
+        let dir: Vec<u16> = "C:/verified".encode_utf16().collect();
+        listing.local_dir = Some(dir.clone());
 
         // Update beta, add gamma, delete alpha.
         let changed = listing.apply_delta(&[
@@ -635,6 +639,11 @@ mod tests {
         assert!(listing.get(c_idx).unwrap().is_dir());
         // Name arena was compacted: only beta + gamma code units remain.
         assert_eq!(listing.names.len(), b.len() + c.len());
+        assert_eq!(
+            listing.local_dir.as_ref(),
+            Some(&dir),
+            "kept by the compaction"
+        );
 
         // Case-only rename: "beta.txt" -> "BETA.txt" updates displayed spelling & compacts arena.
         let b_upper: Vec<u16> = "BETA.txt".encode_utf16().collect();
@@ -653,6 +662,11 @@ mod tests {
             b_upper.as_slice()
         );
         assert_eq!(listing.names.len(), b_upper.len() + c.len());
+        assert_eq!(
+            listing.local_dir.as_ref(),
+            Some(&dir),
+            "kept by the rename compaction"
+        );
     }
 
     fn u16s(s: &str) -> Vec<u16> {

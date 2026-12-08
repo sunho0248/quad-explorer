@@ -1598,17 +1598,18 @@ pub fn compute_nav_rects_from_metrics(client_w: i32, metrics: NavBarMetrics) -> 
 }
 
 /// Full path for a per-file icon lookup, or `None` to use the type icon. Per-file icons only for
-/// folders the I/O worker confirmed are on a local volume (§3.1), never when unknown.
+/// folders the I/O worker confirmed are on a local volume (§3.1), never when unknown, and the
+/// path is built from that verified final path: a link retargeted later cannot redirect it.
 pub(crate) fn per_file_icon_path<'a>(
     tab: &Tab,
     name: &[u16],
     attrs: u32,
     buf: &'a mut Vec<u16>,
 ) -> Option<&'a [u16]> {
-    (tab.listing.local == Some(true) && crate::icons::per_file_icon_allowed(name, attrs))
-        .then_some(())?;
+    let dir = tab.listing.local_dir.as_deref()?;
+    crate::icons::per_file_icon_allowed(name, attrs).then_some(())?;
     buf.clear();
-    buf.extend_from_slice(&tab.path_display);
+    buf.extend_from_slice(dir);
     if buf.last() != Some(&u16::from(b'\\')) {
         buf.push(u16::from(b'\\'));
     }

@@ -157,6 +157,16 @@ unsafe fn filled(
     Ok(sa)
 }
 
+/// Runtime-id parts for an item: load generation and a 64-bit hash of its name, so the id stays
+/// the same when the item moves to another row (sort, batch, watcher update).
+fn item_id(item: &UiaItem) -> [i32; 3] {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    item.name.hash(&mut h);
+    let h = h.finish();
+    [item.generation as i32, (h >> 32) as i32, h as i32]
+}
+
 /// `SAFEARRAY` of `VT_I4` runtime-id parts (`UiaAppendRuntimeId` first). Caller frees it.
 fn runtime_id(parts: &[i32]) -> Result<*mut SAFEARRAY> {
     // SAFETY: a vector of `parts.len() + 1` i32, every index written is in range.
@@ -642,8 +652,8 @@ impl IRawElementProviderFragment_Impl for RowElement_Impl {
         }
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let (r, _) = self.at.resolve()?;
-        runtime_id(&[3, i32::try_from(r).unwrap_or(i32::MAX)])
+        let [g, hi, lo] = item_id(&self.at.resolve()?.1.item);
+        runtime_id(&[3, g, hi, lo])
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         let (_, row) = self.at.resolve()?;
@@ -769,8 +779,8 @@ impl IRawElementProviderFragment_Impl for CellElement_Impl {
         }
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let (r, _) = self.at.resolve()?;
-        runtime_id(&[4, i32::try_from(r).unwrap_or(i32::MAX), self.col as i32])
+        let [g, hi, lo] = item_id(&self.at.resolve()?.1.item);
+        runtime_id(&[4, g, hi, lo, self.col as i32])
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         let ctx = self.at.ctx;
