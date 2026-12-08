@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use qx_core::{
     ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey, PaneLayout,
-    PaneTabs, Rect, SplitterAxis, Tab, WatchEvent, Watcher, WidePath, evict_excess_hidden_listings,
-    move_selection,
+    PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
+    evict_excess_hidden_listings, move_selection,
 };
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
@@ -24,7 +24,7 @@ use qx_win::user::{
     post_message, post_quit_message, register_window_class, release_capture, run_message_loop,
     screen_to_client, send_notify, set_capture, set_focus, set_window_bounds, wparam_wheel_delta,
 };
-use qx_win::{Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
+use qx_win::{ComInit, Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,12 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, DefWindowProcW, HTCLIENT, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
     SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, WA_INACTIVE, WINDOW_EX_STYLE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WM_XBUTTONDOWN, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 
+use crate::icons::IconCache;
 use crate::list_pane::{
     NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
     SLOW_NET_TIMER_ID,
@@ -54,6 +55,11 @@ use crate::theme::Theme;
 const MAIN_CLASS_NAME: &str = "QxMainWindow";
 const WM_APP_LOADED: u32 = WM_APP + 1;
 const WM_APP_WATCH: u32 = WM_APP + 2;
+const WM_APP_ICONS: u32 = WM_APP + 3;
+/// Posted to a pane by UI Automation `Invoke` on a row (`wParam` = row): open it like Enter.
+const WM_APP_UIA_INVOKE: u32 = WM_APP + 4;
+/// `xtask perf` scripted step (`wParam` = `perf::Action` index); only with `QX_PERF_OUT` set.
+const WM_APP_PERF: u32 = WM_APP + 5;
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -73,6 +79,10 @@ const CMD_NAV_REFRESH: usize = 3013;
 const CMD_FOCUS_ADDRESS: usize = 3014;
 const CMD_NEXT_PANE: usize = 3015;
 const CMD_PREV_PANE: usize = 3016;
+const CMD_SORT_NAME: usize = 4001;
+const CMD_SORT_SIZE: usize = 4002;
+const CMD_SORT_MODIFIED: usize = 4003;
+const CMD_SORT_TYPE: usize = 4004;
 
 /// Startup configuration parsed from command-line arguments.
 pub struct StartupConfig {
@@ -93,6 +103,8 @@ pub struct StartupConfig {
 /// 4. `io_pool` drops (cancels remaining work, bounded shutdown).
 struct App {
     panes: Vec<Pane>,
+    icons: IconCache,
+    perf: Option<crate::perf::Probe>,
     visible_panes: usize,
     closed_tabs: ClosedTabHistory,
     next_tab_id: u64,
@@ -150,6 +162,11 @@ impl App {
         } else {
             None
         };
+        if pane_index == 0
+            && let Some(p) = self.perf.as_mut()
+        {
+            p.on_nav_start();
+        }
         let pane = self.panes.get_mut(pane_index)?;
         let gen_id = pane.begin_navigate(path.clone(), record_history);
         pane.arm_slow_timer(&path, slow_ms);
@@ -262,6 +279,14 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     );
     bar.append_popup(layout_menu, &to_wide_cstr("&Layout")?)?;
 
+    // Same shortcut again flips the direction, like clicking the column header.
+    let mut sort_menu = Menu::new_popup()?;
+    sort_menu.append_string(CMD_SORT_NAME, &to_wide_cstr("by &Name	Ctrl+F3")?)?;
+    sort_menu.append_string(CMD_SORT_TYPE, &to_wide_cstr("by &Type	Ctrl+F4")?)?;
+    sort_menu.append_string(CMD_SORT_MODIFIED, &to_wide_cstr("by &Modified	Ctrl+F5")?)?;
+    sort_menu.append_string(CMD_SORT_SIZE, &to_wide_cstr("by &Size	Ctrl+F6")?)?;
+    bar.append_popup(sort_menu, &to_wide_cstr("&Sort")?)?;
+
     Ok(bar)
 }
 
@@ -341,6 +366,18 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let io_pool =
         IoPool::new(qx_core::io_pool::DEFAULT_IO_WORKERS, io_wake).map_err(|_| WinError(1))?;
 
+    let wake_icons_alive = Arc::clone(&alive);
+    let icons = IconCache::new(Arc::new(move || {
+        if wake_icons_alive.load(Ordering::Acquire) {
+            post_message(
+                HWND(raw_hwnd as *mut core::ffi::c_void),
+                WM_APP_ICONS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }));
+
     let wake_watch_alive = Arc::clone(&alive);
     let watcher = Watcher::new(move || {
         if wake_watch_alive.load(Ordering::Acquire) {
@@ -363,6 +400,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let layout = PaneLayout::new(config.layout);
     let geom = layout.compute(client_w, client_h, theme.splitter_px);
     let visible_panes = geom.panes.len();
+
+    let mut perf = crate::perf::Probe::from_env();
 
     // Create initial panes BEFORE installing `APP` in thread-local storage (zero re-entrancy).
     let mut panes = Vec::with_capacity(visible_panes);
@@ -393,6 +432,11 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
                 address_edit_wndproc,
             )?
         };
+        if idx == 0
+            && let Some(p) = perf.as_mut()
+        {
+            p.on_nav_start();
+        }
         let gen_id = pane.begin_navigate(path.clone(), false);
         pane.arm_slow_timer(&path, config.slow_net_ms);
         let watch_reg = if !path.is_network() {
@@ -408,6 +452,8 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let first_pane_hwnd = panes.first().map(Pane::hwnd);
     let app = App {
         panes,
+        icons,
+        perf,
         visible_panes,
         closed_tabs: ClosedTabHistory::new(),
         next_tab_id,
@@ -443,10 +489,13 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
 
 /// Entry point for the interactive GUI application.
 pub fn run(config: StartupConfig) -> Result<(), WinError> {
+    // STA on the UI thread: COM then delivers UI Automation calls to this thread (§1.2).
+    let _com = ComInit::sta()?;
     let _main_window = create_main_window(config, true)?;
     run_message_loop();
     let leftover = APP.with_borrow_mut(|slot| slot.take());
     drop(leftover);
+    qx_win::uia::disconnect_all();
     Ok(())
 }
 
@@ -1231,6 +1280,10 @@ fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> 
             0x4C /* 'L' */ => Some(CMD_FOCUS_ADDRESS),
             k if k == VK_TAB.0 && shift => Some(CMD_TAB_PREV),
             k if k == VK_TAB.0 => Some(CMD_TAB_NEXT),
+            0x72 /* F3 */ => Some(CMD_SORT_NAME),
+            0x73 /* F4 */ => Some(CMD_SORT_TYPE),
+            0x74 /* F5 */ => Some(CMD_SORT_MODIFIED),
+            0x75 /* F6 */ => Some(CMD_SORT_SIZE),
             _ => None,
         };
     }
@@ -1240,6 +1293,86 @@ fn match_global_shortcut(vk: u16, is_sys: bool, in_edit: bool) -> Option<usize> 
     }
 
     None
+}
+
+/// Runs one scripted `xtask perf` step (only reachable with `QX_PERF_OUT` set).
+fn run_perf_action(action: usize) {
+    use crate::perf::Action;
+    if action == Action::Navigate as usize {
+        let target = APP.with_borrow(|slot| {
+            let p = slot.as_ref()?.perf.as_ref()?.nav_target()?;
+            WidePath::from_os_str(p.as_os_str()).ok()
+        });
+        if let Some(path) = target {
+            navigate_pane(0, path, true);
+        }
+    } else if action == Action::OpenTab as usize {
+        open_tab_in_pane(0, None);
+    } else if action == Action::SwitchTab as usize {
+        let other = APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut()?;
+            app.perf.as_mut()?.switch_started();
+            Some(1 - app.panes.first()?.tabs.active_index().min(1))
+        });
+        if let Some(t) = other {
+            switch_tab_in_pane(0, t);
+        }
+    } else if action == Action::ScrollFrame as usize {
+        let (syncs, hwnds, main) = APP.with_borrow_mut(|slot| {
+            let Some(app) = slot.as_mut() else {
+                return (Vec::new(), Vec::new(), None);
+            };
+            let visible = app.visible_panes.min(app.panes.len());
+            let mut syncs = Vec::new();
+            let mut hwnds = Vec::new();
+            for p in &mut app.panes[..visible] {
+                let max = p.max_scroll_y(&app.theme).max(1);
+                let next = (p.scroll_y() + crate::perf::SCROLL_PX_PER_FRAME) % max;
+                if let Some(s) = p.set_scroll_y(next, &app.theme) {
+                    syncs.push(s);
+                }
+                hwnds.push(p.hwnd());
+            }
+            (syncs, hwnds, Some(app.main_hwnd))
+        });
+        for s in syncs {
+            s.apply();
+        }
+        for &h in &hwnds {
+            invalidate_rect(h, None);
+            qx_win::user::update_window(h);
+        }
+        qx_win::user::dwm_flush(); // pace to the compositor, as the spike did
+        let more = APP.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .and_then(|a| a.perf.as_mut())
+                .is_some_and(crate::perf::Probe::scroll_frame_done)
+        });
+        if more && let Some(m) = main {
+            post_message(
+                m,
+                WM_APP_PERF,
+                WPARAM(Action::ScrollFrame as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Sorts `pane_index` by `column` (the same column again flips the direction).
+fn sort_pane(pane_index: usize, column: SortColumn) {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane = app.panes.get_mut(pane_index)?;
+        let s = pane.sort_by(column, &app.theme);
+        Some((pane.hwnd(), s))
+    });
+    if let Some((hwnd, s)) = sync {
+        if let Some(s) = s {
+            s.apply();
+        }
+        invalidate_rect(hwnd, None);
+    }
 }
 
 fn dispatch_command(cmd: usize) {
@@ -1277,6 +1410,10 @@ fn dispatch_command(cmd: usize) {
         CMD_FOCUS_ADDRESS => focus_address_bar(active_idx),
         CMD_NEXT_PANE => cycle_active_pane(true),
         CMD_PREV_PANE => cycle_active_pane(false),
+        CMD_SORT_NAME => sort_pane(active_idx, SortColumn::Name),
+        CMD_SORT_SIZE => sort_pane(active_idx, SortColumn::Size),
+        CMD_SORT_MODIFIED => sort_pane(active_idx, SortColumn::Modified),
+        CMD_SORT_TYPE => sort_pane(active_idx, SortColumn::Type),
         _ => {}
     }
 }
@@ -1642,6 +1779,25 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             drain_watch_events();
             LRESULT(0)
         }
+        WM_APP_PERF => {
+            run_perf_action(wp.0);
+            LRESULT(0)
+        }
+        WM_APP_ICONS => {
+            let visible = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                app.icons.drain().then(|| {
+                    app.panes[..app.visible_panes.min(app.panes.len())]
+                        .iter()
+                        .map(Pane::hwnd)
+                        .collect::<Vec<_>>()
+                })
+            });
+            for h in visible.into_iter().flatten() {
+                invalidate_rect(h, None);
+            }
+            LRESULT(0)
+        }
         WM_NOTIFY => {
             let action = APP.with_borrow(|slot| {
                 let app = slot.as_ref()?;
@@ -1726,15 +1882,94 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_PAINT => {
-            APP.with_borrow_mut(|slot| {
+            let uia_events = APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_mut()
                     && let Some(pane) = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)
                 {
-                    pane.paint(&app.theme);
+                    pane.paint(&app.theme, &mut app.icons);
+                    let events = pane.take_uia_events();
+                    if let Some(probe) = app.perf.as_mut() {
+                        let visible = app.visible_panes.min(app.panes.len());
+                        let all_done = app.panes[..visible].iter().all(|p| !p.loading);
+                        let p0 = &app.panes[0];
+                        let action = probe.after_paint(
+                            p0.hwnd() == hwnd,
+                            p0.view().len(),
+                            p0.loading,
+                            all_done,
+                        );
+                        if let Some(a) = action {
+                            post_message(app.main_hwnd, WM_APP_PERF, WPARAM(a as usize), LPARAM(0));
+                        }
+                    }
+                    events
                 } else {
                     let _ = PaintDc::begin(hwnd);
+                    None
                 }
             });
+            // Raised after painting, with `APP` released: UIA may call back into the provider.
+            if let Some((root, rows_changed, selected)) = uia_events {
+                if rows_changed {
+                    root.raise_children_invalidated();
+                }
+                if let Some(row) = selected {
+                    let focused = qx_win::user::get_focus() == Some(hwnd);
+                    qx_win::uia::raise_row_selected(hwnd, &UIA_SOURCE, row, focused);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_GETOBJECT => {
+            if lp.0 as i32 == qx_win::uia::ROOT_OBJECT_ID {
+                let root = APP.with(|cell| {
+                    let mut slot = cell.try_borrow_mut().ok()?;
+                    let pane = slot.as_mut()?.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                    Some(
+                        pane.uia
+                            .get_or_insert_with(|| qx_win::uia::UiaRoot::new(hwnd, &UIA_SOURCE))
+                            .handle(),
+                    )
+                });
+                if let Some(root) = root {
+                    return root.answer_get_object(hwnd, wp, lp);
+                }
+            }
+            // SAFETY: Default handling for other object ids (MSAA proxies).
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_APP_UIA_INVOKE => {
+            let target = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let main_hwnd = app.main_hwnd;
+                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                let row = wp.0;
+                (row < pane.view().len()).then_some(())?;
+                let sync = pane.select_row(Some(row), &app.theme);
+                Some((main_hwnd, pane.id, row, sync))
+            });
+            if let Some((parent, id, row, sync)) = target {
+                if let Some(s) = sync {
+                    s.apply();
+                }
+                invalidate_rect(hwnd, None);
+                let mut payload = NmRowActivated {
+                    hdr: NMHDR {
+                        hwndFrom: hwnd,
+                        idFrom: id,
+                        code: QXN_ROW_ACTIVATED,
+                    },
+                    row,
+                };
+                // SAFETY: `APP` is not borrowed; `NmRowActivated` is `#[repr(C)]` starting with `NMHDR`.
+                unsafe {
+                    send_notify(parent, id, &mut payload);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            qx_win::uia::release_window(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1835,6 +2070,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     PaneHit::Forward => go_forward(pane_idx),
                     PaneHit::Up => go_up(pane_idx),
                     PaneHit::CancelSlow => cancel_pane_load(pane_idx),
+                    PaneHit::Column(c) => sort_pane(pane_idx, c),
                     PaneHit::Row(_) | PaneHit::Empty => invalidate_rect(hwnd, None),
                 }
             }
@@ -2032,6 +2268,200 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
+/// Serializes GUI tests that share thread-local `APP` and snapshot process counters.
+#[cfg(test)]
+pub(crate) static UI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// UI Automation data source for every list pane (§1.2). Reads `APP` on the UI thread with
+/// `try_borrow`, so a call that arrives while state is borrowed reports "not available" instead
+/// of panicking.
+struct AppUia;
+
+static UIA_SOURCE: AppUia = AppUia;
+
+fn with_pane<R>(hwnd: isize, f: impl FnOnce(&mut App, usize) -> Option<R>) -> Option<R> {
+    APP.try_with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let app = slot.as_mut()?;
+        let idx = app.panes.iter().position(|p| p.hwnd().0 as isize == hwnd)?;
+        f(app, idx)
+    })
+    .ok()
+    .flatten()
+}
+
+fn pane_hwnd(hwnd: isize) -> HWND {
+    HWND(hwnd as *mut core::ffi::c_void)
+}
+
+impl qx_win::uia::UiaListSource for AppUia {
+    fn list(&self, hwnd: isize) -> Option<qx_win::uia::UiaList> {
+        let has_focus = qx_win::user::get_focus() == Some(pane_hwnd(hwnd));
+        with_pane(hwnd, |app, idx| {
+            let pane = &app.panes[idx];
+            let mut name: Vec<u16> = format!("Pane {} files, ", idx + 1).encode_utf16().collect();
+            name.extend_from_slice(&pane.active_tab().path_display);
+            Some(qx_win::uia::UiaList {
+                name,
+                rows: pane.view().len(),
+                selected: pane.selected_row(),
+                has_focus,
+            })
+        })
+    }
+
+    fn row(&self, hwnd: isize, row: usize) -> Option<qx_win::uia::UiaRow> {
+        with_pane(hwnd, |app, idx| {
+            let App {
+                panes,
+                icons,
+                theme,
+                ..
+            } = app;
+            let pane = &panes[idx];
+            let tab = pane.active_tab();
+            let entry = tab.listing.get(tab.view.entry_index(row)?)?;
+            let is_dir = entry.is_dir();
+            let file_name = tab.listing.name_utf16(entry).to_vec();
+            let size = if is_dir {
+                Vec::new()
+            } else {
+                crate::list_pane::size_text(entry.size)
+            };
+            let modified = crate::list_pane::mtime_text(entry.mtime);
+            let kind = match icons.type_name(&file_name, is_dir) {
+                Some(t) if !t.is_empty() => t.to_vec(),
+                _ => {
+                    let mut buf = [0u16; 40];
+                    let n = crate::list_pane::fallback_type_utf16(&file_name, is_dir, &mut buf);
+                    buf[..n].to_vec()
+                }
+            };
+            // Name carries the column values so screen readers speak them on focus.
+            let mut name = file_name.clone();
+            for (label, value) in [("Size", &size), ("Modified", &modified), ("Type", &kind)] {
+                if !value.is_empty() {
+                    name.extend(format!(", {label}: ").encode_utf16());
+                    name.extend_from_slice(value);
+                }
+            }
+            let top = theme.header_height + (row as i32).saturating_mul(theme.row_height)
+                - pane.scroll_y();
+            let visible = top + theme.row_height > theme.header_height && top < pane.client_h;
+            let rect = visible.then(|| {
+                qx_win::user::client_rect_to_screen(
+                    pane.hwnd(),
+                    RECT {
+                        left: 0,
+                        top: top.max(theme.header_height),
+                        right: pane.client_w,
+                        bottom: (top + theme.row_height).min(pane.client_h),
+                    },
+                )
+            });
+            Some(qx_win::uia::UiaRow {
+                name,
+                cells: [file_name, size, modified, kind],
+                selected: tab.selected_row == Some(row),
+                rect,
+            })
+        })
+    }
+
+    fn columns(&self, hwnd: isize) -> Option<[qx_win::uia::UiaColumn; qx_win::uia::COLUMNS]> {
+        with_pane(hwnd, |app, idx| {
+            let pane = &app.panes[idx];
+            let spec = pane.sort_spec();
+            let cols = crate::list_pane::column_layout(pane.client_w, &app.theme);
+            Some(cols.map(|c| {
+                qx_win::uia::UiaColumn {
+                    name: crate::list_pane::column_label(c.column)
+                        .encode_utf16()
+                        .collect(),
+                    status: if spec.column == c.column {
+                        let dir = if spec.descending {
+                            "descending"
+                        } else {
+                            "ascending"
+                        };
+                        format!("Sorted {dir}").encode_utf16().collect()
+                    } else {
+                        Vec::new()
+                    },
+                    rect: qx_win::user::client_rect_to_screen(
+                        pane.hwnd(),
+                        RECT {
+                            left: c.hit_left.max(0),
+                            top: app.theme.nav_bottom,
+                            right: c.hit_right.max(0),
+                            bottom: app.theme.header_height,
+                        },
+                    ),
+                }
+            }))
+        })
+    }
+
+    fn hit_test(&self, hwnd: isize, x: i32, y: i32) -> Option<qx_win::uia::UiaHit> {
+        let pt = screen_to_client(pane_hwnd(hwnd), windows::Win32::Foundation::POINT { x, y });
+        with_pane(hwnd, |app, idx| {
+            match app.panes[idx].hit_test(pt.x, pt.y, &app.theme) {
+                PaneHit::Row(r) => Some(qx_win::uia::UiaHit::Row(r)),
+                PaneHit::Column(c) => SortColumn::ALL
+                    .iter()
+                    .position(|&k| k == c)
+                    .map(qx_win::uia::UiaHit::Header),
+                _ => None,
+            }
+        })
+    }
+
+    fn select(&self, hwnd: isize, row: Option<usize>) {
+        let sync = with_pane(hwnd, |app, idx| {
+            Some(app.panes[idx].select_row(row, &app.theme))
+        });
+        if let Some(s) = sync.flatten() {
+            s.apply();
+        }
+        invalidate_rect(pane_hwnd(hwnd), None);
+    }
+
+    fn invoke(&self, hwnd: isize, row: usize) {
+        post_message(pane_hwnd(hwnd), WM_APP_UIA_INVOKE, WPARAM(row), LPARAM(0));
+    }
+
+    fn scroll_into_view(&self, hwnd: isize, row: usize) {
+        let sync = with_pane(hwnd, |app, idx| {
+            let pane = &mut app.panes[idx];
+            let top = (row as i32).saturating_mul(app.theme.row_height);
+            let list_h = pane.list_height(&app.theme);
+            let y = pane.scroll_y();
+            if top < y {
+                pane.set_scroll_y(top, &app.theme)
+            } else if top + app.theme.row_height > y + list_h {
+                pane.set_scroll_y(top + app.theme.row_height - list_h, &app.theme)
+            } else {
+                None
+            }
+        });
+        if let Some(s) = sync {
+            s.apply();
+            invalidate_rect(pane_hwnd(hwnd), None);
+        }
+    }
+
+    fn sort(&self, hwnd: isize, column: usize) {
+        let idx = with_pane(hwnd, |_, idx| Some(idx));
+        if let (Some(idx), Some(&c)) = (idx, SortColumn::ALL.get(column)) {
+            sort_pane(idx, c);
+        }
+    }
+
+    fn focus(&self, hwnd: isize) {
+        set_focus(pane_hwnd(hwnd));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2042,8 +2472,7 @@ mod tests {
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage,
     };
 
-    /// Serializes GUI window tests that share thread-local `APP` and snapshot process counters.
-    static UI_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) use super::UI_TEST_LOCK;
 
     struct TempDir(PathBuf);
 
@@ -2190,10 +2619,11 @@ mod tests {
                     let syncs = APP.with_borrow_mut(|slot| {
                         let mut out = Vec::new();
                         let app = slot.as_mut().unwrap();
+                        let icons = &mut app.icons;
                         let p = app.panes.first_mut().unwrap();
                         assert_eq!(p.view().len(), expected_rows, "pane 0 rows did not load");
                         out.push(p.on_resize(600, 400, &app.theme));
-                        p.paint(&app.theme);
+                        p.paint(&app.theme, icons);
                         assert!(!p.last_paint_was_blit, "initial paint after resize is full");
 
                         let down_sync = p
@@ -2206,7 +2636,7 @@ mod tests {
                             address_text: None,
                             invalidate: None,
                         });
-                        p.paint(&app.theme);
+                        p.paint(&app.theme, icons);
                         assert!(p.last_paint_was_blit, "scroll down must use blit scrolling");
 
                         let up_sync = p
@@ -2219,7 +2649,7 @@ mod tests {
                             address_text: None,
                             invalidate: None,
                         });
-                        p.paint(&app.theme);
+                        p.paint(&app.theme, icons);
                         assert!(p.last_paint_was_blit, "scroll up must use blit scrolling");
                         out
                     });
@@ -2745,7 +3175,12 @@ mod tests {
             dead_entered.wait();
 
             let t_close = Instant::now();
+            let watchdog = qx_win::test_watchdog::Watchdog::arm(
+                "app close with a stalled UNC load",
+                Duration::from_secs(5),
+            );
             shutdown_main_window(main_win);
+            watchdog.disarm();
             let close_elapsed = t_close.elapsed();
             assert!(
                 close_elapsed < Duration::from_millis(1500),
@@ -2945,7 +3380,12 @@ mod tests {
 
             // Closing the app while pane 0's watch open is stalled finishes within bounded time!
             let t0 = Instant::now();
+            let watchdog = qx_win::test_watchdog::Watchdog::arm(
+                "app close with a stalled watch open",
+                Duration::from_secs(5),
+            );
             shutdown_main_window(main_win);
+            watchdog.disarm();
             let elapsed = t0.elapsed();
             assert!(
                 elapsed < Duration::from_millis(1500),
@@ -3324,5 +3764,188 @@ mod tests {
         assert_eq!(after.watch_pending_reads, before.watch_pending_reads);
         assert_eq!(after.handles(), before.handles());
         assert_eq!(after.threads, before.threads);
+    }
+
+    /// §1.2 acceptance: a real UIA client (another thread, as Narrator would be another process)
+    /// reads the list, its rows with column values, the column headers, the selection and the
+    /// focused row, and can select rows and sort through header items.
+    #[test]
+    fn uia_client_reads_list_rows_columns_selection_and_focus() {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::UI::Accessibility::*;
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let dir = TempDir::create("qx-uia", 0);
+        std::fs::create_dir(dir.0.join("a_dir")).unwrap();
+        std::fs::write(dir.0.join("file2.txt"), [0u8; 20]).unwrap();
+        std::fs::write(dir.0.join("file10.txt"), [0u8; 5]).unwrap();
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![path],
+                slow_net_ms: 2_000,
+                io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 3)
+            })
+        }));
+        let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
+        set_focus(HWND(pane_hwnd as *mut core::ffi::c_void));
+
+        let client = std::thread::spawn(move || -> windows::core::Result<Vec<String>> {
+            // SAFETY: test-only UIA client on its own MTA thread.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let txt = |b: windows::core::BSTR| String::from_utf16_lossy(&b);
+                let uia: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                let list = uia.ElementFromHandle(HWND(pane_hwnd as *mut core::ffi::c_void))?;
+                let mut out = vec![
+                    format!("list:{}", list.CurrentControlType()?.0),
+                    format!("name:{}", txt(list.CurrentName()?)),
+                ];
+                let all = list.FindAll(TreeScope_Children, &uia.CreateTrueCondition()?)?;
+                let mut kinds = Vec::new();
+                for i in 0..all.Length()? {
+                    let e = all.GetElement(i)?;
+                    kinds.push(e.CurrentControlType()?.0);
+                    if e.CurrentControlType()? == UIA_ListItemControlTypeId {
+                        out.push(format!("item:{}", txt(e.CurrentName()?)));
+                    }
+                }
+                out.push(format!("kinds:{kinds:?}"));
+                let grid: IUIAutomationGridPattern = list.GetCurrentPatternAs(UIA_GridPatternId)?;
+                out.push(format!(
+                    "grid:{}x{}",
+                    grid.CurrentRowCount()?,
+                    grid.CurrentColumnCount()?
+                ));
+                out.push(format!(
+                    "cell11:{}",
+                    txt(grid.GetItem(1, 1)?.CurrentName()?)
+                ));
+                let table: IUIAutomationTablePattern =
+                    list.GetCurrentPatternAs(UIA_TablePatternId)?;
+                let heads = table.GetCurrentColumnHeaders()?;
+                let mut names = Vec::new();
+                for i in 0..heads.Length()? {
+                    let h = heads.GetElement(i)?;
+                    names.push(format!(
+                        "{}={}",
+                        txt(h.CurrentName()?),
+                        txt(h.CurrentItemStatus()?)
+                    ));
+                }
+                out.push(format!("headers:{}", names.join("|")));
+                let cell_header: IUIAutomationTableItemPattern = grid
+                    .GetItem(2, 3)?
+                    .GetCurrentPatternAs(UIA_TableItemPatternId)?;
+                out.push(format!(
+                    "cell23header:{}",
+                    txt(cell_header
+                        .GetCurrentColumnHeaderItems()?
+                        .GetElement(0)?
+                        .CurrentName()?)
+                ));
+
+                // Select row 2 through SelectionItem; the list's selection and focus follow.
+                let row2 = grid.GetItem(2, 0)?.GetCachedParent().or_else(|_| {
+                    uia.ControlViewWalker()?
+                        .GetParentElement(&grid.GetItem(2, 0)?)
+                })?;
+                let sel: IUIAutomationSelectionItemPattern =
+                    row2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+                sel.Select()?;
+                let selection: IUIAutomationSelectionPattern =
+                    list.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+                let current = selection.GetCurrentSelection()?;
+                out.push(format!(
+                    "selected:{}",
+                    txt(current.GetElement(0)?.CurrentName()?)
+                ));
+                out.push(format!(
+                    "focused:{}",
+                    txt(uia.GetFocusedElement()?.CurrentName()?)
+                ));
+
+                // Invoke the "Size" header: rows re-sort by size (file10 = 5 B before file2 = 20 B).
+                let size_head: IUIAutomationInvokePattern = heads
+                    .GetElement(1)?
+                    .GetCurrentPatternAs(UIA_InvokePatternId)?;
+                size_head.Invoke()?;
+                out.push(format!(
+                    "after-sort-row1:{}",
+                    txt(grid.GetItem(1, 0)?.CurrentName()?)
+                ));
+                Ok(out)
+            }
+        });
+        while !client.is_finished() {
+            pump_pending_messages();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let out = client.join().unwrap().unwrap();
+        let find = |k: &str| {
+            out.iter()
+                .find(|l| l.starts_with(k))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            find("list:"),
+            format!("list:{}", UIA_ListControlTypeId.0),
+            "{out:?}"
+        );
+        assert!(find("name:").contains("Pane 1 files"), "{out:?}");
+        let items: Vec<&String> = out.iter().filter(|l| l.starts_with("item:")).collect();
+        assert_eq!(items.len(), 3, "{out:?}");
+        assert!(items[0].starts_with("item:a_dir, Modified: "), "{out:?}");
+        assert!(
+            items[1].starts_with("item:file2.txt, Size: 20 B, Modified: "),
+            "{out:?}"
+        );
+        assert!(items[1].contains(", Type: "), "{out:?}");
+        assert!(
+            items[2].starts_with("item:file10.txt, Size: 5 B"),
+            "{out:?}"
+        );
+        assert!(
+            find("kinds:").contains(&UIA_HeaderControlTypeId.0.to_string()),
+            "{out:?}"
+        );
+        assert_eq!(find("grid:"), "grid:3x4");
+        assert_eq!(find("cell11:"), "cell11:20 B");
+        assert_eq!(
+            find("headers:"),
+            "headers:Name=Sorted ascending|Size=|Modified=|Type="
+        );
+        assert_eq!(find("cell23header:"), "cell23header:Type");
+        assert!(
+            find("selected:").starts_with("selected:file10.txt"),
+            "{out:?}"
+        );
+        assert!(
+            find("focused:").starts_with("focused:file10.txt"),
+            "{out:?}"
+        );
+        assert_eq!(find("after-sort-row1:"), "after-sort-row1:file10.txt");
+        APP.with_borrow(|s| {
+            let p = &s.as_ref().unwrap().panes[0];
+            assert_eq!(p.sort_spec().column, SortColumn::Size);
+            assert!(p.uia.is_some());
+        });
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
     }
 }

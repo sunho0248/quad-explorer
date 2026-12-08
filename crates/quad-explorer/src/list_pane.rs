@@ -2,8 +2,8 @@
 //! navigation buttons, slow-network banner, and blit scrolling (docs/architecture.md §1, §2.2, §2.4).
 
 use qx_core::{
-    CancelToken, DeltaUpdate, Listing, PaneTabs, Tab, TypeToFind, View, Watch, WidePath,
-    watcher::WATCH_MAX_DELTA_NAMES,
+    CancelToken, DeltaUpdate, Listing, PaneTabs, SortColumn, SortSpec, Tab, TypeToFind, View,
+    Watch, WidePath, watcher::WATCH_MAX_DELTA_NAMES,
 };
 use qx_win::fs::filetime_to_local_parts;
 use qx_win::text::equals_ignore_case;
@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 
+use crate::icons::{IconCache, RowIcon};
 use crate::theme::Theme;
 
 /// Window class name for custom virtualized list panes.
@@ -95,7 +96,7 @@ pub struct NavBarRects {
 pub struct NavBarMetrics {
     pub dpi: u32,
     pub tab_bar_height: i32,
-    pub header_height: i32,
+    pub nav_bottom: i32,
     pub nav_btn_w: i32,
 }
 
@@ -104,7 +105,7 @@ impl NavBarMetrics {
         Self {
             dpi: theme.dpi,
             tab_bar_height: theme.tab_bar_height,
-            header_height: theme.header_height,
+            nav_bottom: theme.nav_bottom,
             nav_btn_w: theme.nav_btn_w,
         }
     }
@@ -120,6 +121,7 @@ pub enum PaneHit {
     Forward,
     Up,
     CancelSlow,
+    Column(SortColumn),
     Row(usize),
     Empty,
 }
@@ -141,6 +143,12 @@ pub enum PendingWatchReconcile {
 /// release cleanly BEFORE `window` (`DestroyWindow`) drops.
 pub struct Pane {
     pub id: usize,
+    /// UI Automation provider, created on the first `WM_GETOBJECT` (no client: no cost).
+    pub uia: Option<qx_win::uia::UiaRoot>,
+    /// Selection changed since the last paint: announce it to UIA clients after painting.
+    pub uia_selection_pending: bool,
+    /// (tab id, generation, rows, sort) last announced to UIA clients.
+    pub uia_shape: (u64, u64, usize, SortSpec),
     pub slow_timer: Option<TimerGuard>,
     pub watch: Option<Watch>,
     pub cancel: Option<CancelToken>,
@@ -246,6 +254,9 @@ impl Pane {
 
         Ok(Self {
             id,
+            uia: None,
+            uia_selection_pending: false,
+            uia_shape: (0, 0, 0, SortSpec::default()),
             slow_timer: None,
             watch: None,
             cancel: None,
@@ -490,14 +501,14 @@ impl Pane {
         let tab = self.tabs.active_tab_mut();
         if is_first {
             tab.listing = chunk;
-            tab.view = View::identity(tab.listing.len());
+            tab.view = View::sorted(&tab.listing, tab.view.spec());
             tab.listing_loaded = true;
-            remap_selection(tab);
         } else {
             let old_len = tab.listing.len();
             tab.listing.extend_from_chunk(&chunk);
-            tab.view.extend_identity(old_len, tab.listing.len());
+            tab.view.append(&tab.listing, old_len);
         }
+        remap_selection(tab);
         tab.error_text = None;
         self.full_repaint = true;
         Some(self.scroll_sync(theme))
@@ -528,10 +539,11 @@ impl Pane {
         if was_streamed {
             let old_len = tab.listing.len();
             tab.listing.extend_from_chunk(&chunk);
-            tab.view.extend_identity(old_len, tab.listing.len());
+            tab.view.append(&tab.listing, old_len);
+            tab.listing.shrink_to_fit();
         } else {
             tab.listing = chunk;
-            tab.view = View::identity(tab.listing.len());
+            tab.view = View::sorted(&tab.listing, tab.view.spec());
             if !was_bg {
                 tab.scroll_y = 0;
                 self.last_painted_scroll_y = None;
@@ -568,7 +580,7 @@ impl Pane {
         if !tab.listing.apply_delta(updates) {
             return (true, None);
         }
-        tab.view = View::identity(tab.listing.len());
+        tab.view.rebuild(&tab.listing);
         remap_selection(tab);
         let max_y = self.max_scroll_y(theme);
         self.tabs.active_tab_mut().scroll_y = self.tabs.active_tab().scroll_y.clamp(0, max_y);
@@ -792,7 +804,7 @@ impl Pane {
             return PaneHit::Empty;
         }
 
-        if y < theme.header_height {
+        if y < theme.nav_bottom {
             let nav = compute_nav_rects(self.client_w, theme);
             if rect_contains(nav.back, x, y) {
                 return PaneHit::Back;
@@ -804,6 +816,13 @@ impl Pane {
                 return PaneHit::Up;
             }
             return PaneHit::Empty;
+        }
+
+        if y < theme.header_height {
+            return column_layout(self.client_w, theme)
+                .iter()
+                .find(|c| x >= c.hit_left && x < c.hit_right)
+                .map_or(PaneHit::Empty, |c| PaneHit::Column(c.column));
         }
 
         if let Some(cancel_rc) = self.cancel_btn_rect(theme)
@@ -852,6 +871,7 @@ impl Pane {
                 sync = self.set_scroll_y(row_bottom - list_h, theme);
             }
         }
+        self.uia_selection_pending |= clamped.is_some();
         let tab = self.tabs.active_tab_mut();
         tab.selected_row = clamped;
         tab.selected_name = clamped.and_then(|r| {
@@ -878,8 +898,40 @@ impl Pane {
         Some(tab.path.join_child(name))
     }
 
+    /// UIA events owed after a paint: `(root, rows changed, newly selected row)`. Only when a
+    /// UIA client has asked for this pane's provider; otherwise nothing is tracked.
+    pub fn take_uia_events(&mut self) -> Option<(qx_win::uia::UiaRootRef, bool, Option<usize>)> {
+        let root = self.uia.as_ref()?.handle();
+        let tab = self.tabs.active_tab();
+        let shape = (tab.id, self.generation, tab.view.len(), tab.view.spec());
+        let changed = shape != self.uia_shape;
+        self.uia_shape = shape;
+        let selected = if std::mem::take(&mut self.uia_selection_pending) {
+            tab.selected_row
+        } else {
+            None
+        };
+        Some((root, changed, selected))
+    }
+
+    pub fn sort_spec(&self) -> SortSpec {
+        self.view().spec()
+    }
+
+    /// Header click / sort shortcut: sorts by `column` (same column flips direction), keeping the
+    /// selected entry selected and in view.
+    pub fn sort_by(&mut self, column: SortColumn, theme: &Theme) -> Option<ScrollSync> {
+        let tab = self.tabs.active_tab_mut();
+        let selected_entry = tab.selected_row.and_then(|r| tab.view.entry_index(r));
+        let spec = tab.view.spec().clicked(column);
+        tab.view.set_sort(&tab.listing, spec);
+        let row = selected_entry.and_then(|i| tab.view.row_of_entry(i));
+        self.full_repaint = true;
+        self.select_row(row, theme)
+    }
+
     /// Renders this pane via its GDI back buffer, using blit scrolling when only `scroll_y` changed.
-    pub fn paint(&mut self, theme: &Theme) {
+    pub fn paint(&mut self, theme: &Theme, icons: &mut IconCache) {
         let hwnd = self.hwnd();
         let Ok(paint_dc) = PaintDc::begin(hwnd) else {
             return;
@@ -941,7 +993,7 @@ impl Pane {
                     bottom: list_top + up,
                 }
             };
-            self.paint_rows_in_strip(dc, theme, list_top, strip);
+            self.paint_rows_in_strip(dc, theme, list_top, strip, icons);
             #[cfg(test)]
             {
                 self.last_paint_was_blit = true;
@@ -949,6 +1001,7 @@ impl Pane {
         } else {
             self.paint_tab_bar(dc, theme, w);
             self.paint_nav_bar(dc, theme, w);
+            self.paint_column_header(dc, theme, w);
             let list_rect = RECT {
                 left: 0,
                 top: list_top,
@@ -958,7 +1011,7 @@ impl Pane {
             if self.slow_connecting || tab.error_text.is_some() || tab.view.is_empty() {
                 self.paint_status_body(dc, theme, list_rect);
             } else {
-                self.paint_rows_in_strip(dc, theme, list_top, list_rect);
+                self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons);
             }
             #[cfg(test)]
             {
@@ -1071,7 +1124,7 @@ impl Pane {
 
     fn paint_nav_bar(&self, dc: &MemDc, theme: &Theme, w: i32) {
         let top = theme.tab_bar_height;
-        let bottom = theme.header_height;
+        let bottom = theme.nav_bottom;
         let rc = RECT {
             left: 0,
             top,
@@ -1194,8 +1247,54 @@ impl Pane {
         }
     }
 
-    /// Virtualized row renderer: draws ONLY rows intersecting `strip` (zero heap allocations).
-    fn paint_rows_in_strip(&self, dc: &MemDc, theme: &Theme, list_top: i32, strip: RECT) {
+    fn paint_column_header(&self, dc: &MemDc, theme: &Theme, w: i32) {
+        let rc = RECT {
+            left: 0,
+            top: theme.nav_bottom,
+            right: w,
+            bottom: theme.header_height,
+        };
+        dc.fill_rect(rc, &theme.header_bg_brush);
+        let _font = dc.select(&theme.font);
+        let _pen = dc.select(&theme.border_pen);
+        let spec = self.sort_spec();
+        let text_y = rc.top + ((theme.col_header_height - theme.icon_size) / 2).max(1);
+        for col in column_layout(w, theme) {
+            let mut buf = [0u16; 24];
+            let mut n = copy_ascii_utf16(column_label(col.column).as_bytes(), &mut buf);
+            if spec.column == col.column && n + 2 <= buf.len() {
+                buf[n] = u16::from(b' ');
+                buf[n + 1] = if spec.descending { 0x25BC } else { 0x25B2 }; // ▼ / ▲
+                n += 2;
+            }
+            dc.set_text_color(if spec.column == col.column {
+                theme.header_text_color
+            } else {
+                theme.muted_text_color
+            });
+            let clip = RECT {
+                left: col.left,
+                top: rc.top,
+                right: col.hit_right.max(col.left),
+                bottom: rc.bottom,
+            };
+            dc.draw_text_utf16(col.left, text_y, clip, &buf[..n]);
+            if col.hit_left > 0 {
+                dc.draw_line(col.hit_left, rc.top + 4, col.hit_left, rc.bottom - 4);
+            }
+        }
+        dc.draw_line(0, rc.bottom - 1, w, rc.bottom - 1);
+    }
+
+    /// Virtualized row renderer: draws ONLY rows intersecting `strip`.
+    fn paint_rows_in_strip(
+        &self,
+        dc: &MemDc,
+        theme: &Theme,
+        list_top: i32,
+        strip: RECT,
+        icons: &mut IconCache,
+    ) {
         if strip.right <= strip.left || strip.bottom <= strip.top {
             return;
         }
@@ -1217,16 +1316,16 @@ impl Pane {
         let last_row = ((last_px / row_h) as usize + 1).min(row_count);
 
         let w = self.client_w;
-        let date_right = (w - theme.pad_x).max(0);
-        let date_left = (date_right - theme.col_date_w).max(0);
-        let size_right = (date_left - theme.pad_x).max(0);
-        let size_left = (size_right - theme.col_size_w).max(0);
-        let name_left = theme.pad_x;
-        let name_right = (size_left - theme.pad_x).max(name_left);
+        let [name_col, size_col, date_col, type_col] = column_layout(w, theme);
+        let name_left = name_col.left + theme.icon_size + theme.pad_x / 2;
+        // Per-file icons only for local folders (§3.1); checked once per paint.
+        let local = !tab.path.is_network();
+        let mut full_path: Vec<u16> = Vec::new();
 
         let _font = dc.select(&theme.font);
         let mut size_buf = [0u16; 32];
         let mut date_buf = [0u16; 24];
+        let mut type_buf = [0u16; 40];
 
         for row in first_row..last_row {
             let Some(entry_idx) = tab.view.entry_index(row) else {
@@ -1255,6 +1354,25 @@ impl Pane {
 
             let text_y = y + theme.text_top_pad;
             let is_dir = entry.is_dir();
+            let name = tab.listing.name_utf16(entry);
+
+            let path_arg = if local && !is_dir && crate::icons::has_per_file_icon(name) {
+                full_path.clear();
+                full_path.extend_from_slice(&tab.path_display);
+                if full_path.last() != Some(&u16::from(b'\\')) {
+                    full_path.push(u16::from(b'\\'));
+                }
+                full_path.extend_from_slice(name);
+                Some(full_path.as_slice())
+            } else {
+                None
+            };
+            let icon_y = y + (row_h - theme.icon_size) / 2;
+            match icons.row_icon(name, is_dir, path_arg) {
+                RowIcon::System(list, index) => list.draw(dc, index, name_col.left, icon_y),
+                RowIcon::File(icon) => icon.draw(dc, name_col.left, icon_y, theme.icon_size),
+                RowIcon::None => {}
+            }
 
             dc.set_text_color(if is_dir {
                 theme.dir_text_color
@@ -1264,39 +1382,161 @@ impl Pane {
             let name_clip = RECT {
                 left: name_left,
                 top: row_rc.top,
-                right: name_right,
+                right: name_col.right.max(name_left),
                 bottom: row_rc.bottom,
             };
-            let name = tab.listing.name_utf16(entry);
             dc.draw_text_utf16(name_left, text_y, name_clip, name);
 
-            if size_right > size_left + 16 {
-                dc.set_text_color(theme.muted_text_color);
-                let n = fmt_size_utf16(entry.size, is_dir, &mut size_buf);
+            dc.set_text_color(theme.muted_text_color);
+            if size_col.right > size_col.left + 16 && !is_dir {
+                let n = fmt_size_utf16(entry.size, false, &mut size_buf);
+                let tw = dc.measure_text_width(&size_buf[..n]);
                 let size_clip = RECT {
-                    left: size_left,
+                    left: size_col.left,
                     top: row_rc.top,
-                    right: size_right,
+                    right: size_col.right,
                     bottom: row_rc.bottom,
                 };
-                dc.draw_text_utf16(size_left, text_y, size_clip, &size_buf[..n]);
+                dc.draw_text_utf16(
+                    (size_col.right - tw).max(size_col.left),
+                    text_y,
+                    size_clip,
+                    &size_buf[..n],
+                );
             }
 
-            if date_right > date_left + 32 {
+            if date_col.right > date_col.left + 32 {
                 let n = fmt_mtime_utf16(entry.mtime, &mut date_buf);
                 if n > 0 {
-                    dc.set_text_color(theme.muted_text_color);
                     let date_clip = RECT {
-                        left: date_left,
+                        left: date_col.left,
                         top: row_rc.top,
-                        right: date_right,
+                        right: date_col.right,
                         bottom: row_rc.bottom,
                     };
-                    dc.draw_text_utf16(date_left, text_y, date_clip, &date_buf[..n]);
+                    dc.draw_text_utf16(date_col.left, text_y, date_clip, &date_buf[..n]);
+                }
+            }
+
+            if type_col.right > type_col.left + 16 {
+                let type_clip = RECT {
+                    left: type_col.left,
+                    top: row_rc.top,
+                    right: type_col.right,
+                    bottom: row_rc.bottom,
+                };
+                match icons.type_name(name, is_dir) {
+                    Some(t) if !t.is_empty() => {
+                        dc.draw_text_utf16(type_col.left, text_y, type_clip, t);
+                    }
+                    _ => {
+                        let n = fallback_type_utf16(name, is_dir, &mut type_buf);
+                        dc.draw_text_utf16(type_col.left, text_y, type_clip, &type_buf[..n]);
+                    }
                 }
             }
         }
     }
+}
+
+/// One column's pixel extent: text spans `left..right`, clicks hit `hit_left..hit_right`.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnRect {
+    pub column: SortColumn,
+    pub left: i32,
+    pub right: i32,
+    pub hit_left: i32,
+    pub hit_right: i32,
+}
+
+/// Column order and widths: Name fills, then Size (right-aligned), Modified, Type.
+pub fn column_layout(client_w: i32, theme: &Theme) -> [ColumnRect; 4] {
+    let pad = theme.pad_x;
+    let type_right = (client_w - pad).max(0);
+    let type_left = (type_right - theme.col_type_w).max(0);
+    let date_right = (type_left - pad).max(0);
+    let date_left = (date_right - theme.col_date_w).max(0);
+    let size_right = (date_left - pad * 2).max(0);
+    let size_left = (size_right - theme.col_size_w).max(0);
+    let name_left = pad;
+    let name_right = (size_left - pad).max(name_left);
+    let half = pad / 2;
+    [
+        ColumnRect {
+            column: SortColumn::Name,
+            left: name_left,
+            right: name_right,
+            hit_left: 0,
+            hit_right: size_left - half,
+        },
+        ColumnRect {
+            column: SortColumn::Size,
+            left: size_left,
+            right: size_right,
+            hit_left: size_left - half,
+            hit_right: date_left - half,
+        },
+        ColumnRect {
+            column: SortColumn::Modified,
+            left: date_left,
+            right: date_right,
+            hit_left: date_left - half,
+            hit_right: type_left - half,
+        },
+        ColumnRect {
+            column: SortColumn::Type,
+            left: type_left,
+            right: type_right,
+            hit_left: type_left - half,
+            hit_right: client_w,
+        },
+    ]
+}
+
+pub fn column_label(column: SortColumn) -> &'static str {
+    match column {
+        SortColumn::Name => "Name",
+        SortColumn::Size => "Size",
+        SortColumn::Modified => "Modified",
+        SortColumn::Type => "Type",
+    }
+}
+
+/// Type text shown until the shell answers: "File folder", "XLSX File" or "File".
+pub fn fallback_type_utf16(name: &[u16], is_dir: bool, dst: &mut [u16]) -> usize {
+    if is_dir {
+        return copy_ascii_utf16(b"File folder", dst);
+    }
+    let ext = qx_core::listing::extension(name);
+    let mut pos = 0;
+    for &c in ext.iter().take(dst.len().saturating_sub(6)) {
+        dst[pos] = if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+            c - 32
+        } else {
+            c
+        };
+        pos += 1;
+    }
+    if pos > 0 {
+        pos += copy_ascii_utf16(b" File", &mut dst[pos..]);
+        pos
+    } else {
+        copy_ascii_utf16(b"File", dst)
+    }
+}
+
+/// Formats a size the way the Size column shows it (for UI Automation too).
+pub fn size_text(size: u64) -> Vec<u16> {
+    let mut buf = [0u16; 32];
+    let n = fmt_size_utf16(size, false, &mut buf);
+    buf[..n].to_vec()
+}
+
+/// Formats a modification time the way the Modified column shows it.
+pub fn mtime_text(mtime: i64) -> Vec<u16> {
+    let mut buf = [0u16; 24];
+    let n = fmt_mtime_utf16(mtime, &mut buf);
+    buf[..n].to_vec()
 }
 
 impl Drop for Pane {
@@ -1320,7 +1560,7 @@ pub fn compute_nav_rects(client_w: i32, theme: &Theme) -> NavBarRects {
 
 pub fn compute_nav_rects_from_metrics(client_w: i32, metrics: NavBarMetrics) -> NavBarRects {
     let top = metrics.tab_bar_height + 3;
-    let bottom = (metrics.header_height - 4).max(top + 1);
+    let bottom = (metrics.nav_bottom - 4).max(top + 1);
     let bw = metrics.nav_btn_w;
     let gap = 2;
 
@@ -1368,7 +1608,10 @@ pub fn compute_nav_rects_from_metrics(client_w: i32, metrics: NavBarMetrics) -> 
 
 fn remap_selection(tab: &mut Tab) {
     if let Some(ref name) = tab.selected_name {
-        tab.selected_row = tab.listing.find_index_by_name(name);
+        tab.selected_row = tab
+            .listing
+            .find_index_by_name(name)
+            .and_then(|idx| tab.view.row_of_entry(idx));
     } else if let Some(r) = tab.selected_row
         && r >= tab.view.len()
     {

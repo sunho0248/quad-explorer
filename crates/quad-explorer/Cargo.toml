@@ -24,5 +24,11 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
 qx-core = { path = "../qx-core", features = ["test-hooks"] }
 qx-win = { path = "../qx-win", features = ["test-helpers"] }

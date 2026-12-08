@@ -37,6 +37,10 @@ pub struct Theme {
     pub row_height: i32,
     pub tab_bar_height: i32,
     pub nav_bar_height: i32,
+    /// Bottom of the navigation strip (tab bar + address bar).
+    pub nav_bottom: i32,
+    pub col_header_height: i32,
+    /// Top of the list rows: tab bar + address bar + column header.
     pub header_height: i32,
     pub nav_btn_w: i32,
     pub tab_min_w: i32,
@@ -48,6 +52,8 @@ pub struct Theme {
     pub text_top_pad: i32,
     pub col_size_w: i32,
     pub col_date_w: i32,
+    pub col_type_w: i32,
+    pub icon_size: i32,
 }
 
 impl Theme {
@@ -57,6 +63,7 @@ impl Theme {
         let header_font_px = scale_for_dpi(13, dpi);
         let tab_bar_height = scale_for_dpi(26, dpi).max(20);
         let nav_bar_height = scale_for_dpi(28, dpi).max(22);
+        let col_header_height = scale_for_dpi(24, dpi).max(18);
 
         Ok(Self {
             dpi,
@@ -85,7 +92,9 @@ impl Theme {
             row_height: scale_for_dpi(22, dpi).max(16),
             tab_bar_height,
             nav_bar_height,
-            header_height: tab_bar_height + nav_bar_height,
+            nav_bottom: tab_bar_height + nav_bar_height,
+            col_header_height,
+            header_height: tab_bar_height + nav_bar_height + col_header_height,
             nav_btn_w: scale_for_dpi(24, dpi).max(20),
             tab_min_w: scale_for_dpi(64, dpi),
             tab_max_w: scale_for_dpi(172, dpi),
@@ -96,6 +105,8 @@ impl Theme {
             text_top_pad: scale_for_dpi(3, dpi),
             col_size_w: scale_for_dpi(96, dpi),
             col_date_w: scale_for_dpi(132, dpi),
+            col_type_w: scale_for_dpi(128, dpi),
+            icon_size: scale_for_dpi(16, dpi),
         })
     }
 }

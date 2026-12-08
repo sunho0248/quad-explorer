@@ -18,8 +18,10 @@ const _: () = {
 };
 
 mod app;
+mod icons;
 mod list_pane;
 mod notify;
+mod perf;
 mod theme;
 
 use std::backtrace::Backtrace;

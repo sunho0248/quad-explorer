@@ -1,0 +1,242 @@
+//! Opt-in measurement marks for `cargo xtask perf` (docs/architecture.md §5).
+//!
+//! Off unless the `QX_PERF_OUT` environment variable names a file; then the app appends
+//! `key=value` lines to it (times in Unix microseconds, the same clock `xtask` reads before it
+//! launches the app). `QX_PERF_SCRIPT=tab_switch` makes the app open a second tab and switch
+//! between the two (B5); `QX_PERF_NAV=<folder>` navigates pane 1 there once the start folder is
+//! painted, marking `nav2_*` (B2/B3 in a running app); `QX_PERF_SCROLL=1` scrolls every visible
+//! pane by 7 px per frame (B8).
+//! Nothing here runs, allocates or wakes when the variable is not set.
+
+#![deny(unsafe_code)]
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Tab switches measured for B5 (the first two are warm-up).
+const TAB_SWITCHES: u32 = 9;
+/// Scroll frames: warm-up, then measured (10 s at 75 Hz), as in `spikes/ui-bench`.
+const SCROLL_WARMUP_FRAMES: u32 = 30;
+const SCROLL_MEASURED_FRAMES: usize = 750;
+/// Pixels per frame; not a multiple of the row height, so partial rows are drawn.
+pub const SCROLL_PX_PER_FRAME: i32 = 7;
+
+/// What the app should do next (posted to itself, never run inside `WM_PAINT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Navigate,
+    OpenTab,
+    SwitchTab,
+    ScrollFrame,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for pane 1's navigation to finish.
+    Loading,
+    /// `QX_PERF_NAV` navigation posted but not started yet.
+    NavPosted,
+    WaitOpenedTab,
+    SwitchPosted,
+    Switching {
+        started: Instant,
+    },
+    WaitRefresh,
+    Scrolling,
+    Done,
+}
+
+pub struct Probe {
+    out: PathBuf,
+    nav_target: Option<PathBuf>,
+    /// 0 for the start folder, 1 for the `QX_PERF_NAV` navigation.
+    nav_round: u8,
+    tab_script: bool,
+    scroll: bool,
+    first_frame: bool,
+    rows_marked: bool,
+    complete_marked: bool,
+    phase: Phase,
+    switches: u32,
+    frames: u32,
+    last_frame: Option<Instant>,
+    intervals: Vec<f32>,
+}
+
+pub fn now_us() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros())
+}
+
+impl Probe {
+    /// Returns a probe only when `QX_PERF_OUT` is set.
+    pub fn from_env() -> Option<Self> {
+        let out = PathBuf::from(std::env::var_os("QX_PERF_OUT")?);
+        Some(Self {
+            out,
+            nav_target: std::env::var_os("QX_PERF_NAV").map(PathBuf::from),
+            nav_round: 0,
+            tab_script: std::env::var("QX_PERF_SCRIPT").as_deref() == Ok("tab_switch"),
+            scroll: std::env::var("QX_PERF_SCROLL").as_deref() == Ok("1"),
+            first_frame: false,
+            rows_marked: false,
+            complete_marked: false,
+            phase: Phase::Loading,
+            switches: 0,
+            frames: 0,
+            last_frame: None,
+            intervals: Vec::new(),
+        })
+    }
+
+    fn write(&self, line: &str) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.out)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    pub fn mark(&self, key: &str) {
+        self.write(&format!("{key}={}", now_us()));
+    }
+
+    /// Pane 1 started a navigation (startup or later).
+    pub fn on_nav_start(&mut self) {
+        if self.phase == Phase::NavPosted {
+            self.nav_round = 1;
+            self.rows_marked = false;
+            self.complete_marked = false;
+            self.phase = Phase::Loading;
+            self.mark("nav2_start");
+        } else if self.phase == Phase::Loading && !self.complete_marked {
+            self.mark("nav_start");
+        }
+    }
+
+    /// The `QX_PERF_NAV` folder, once (the app posts the navigation for `Action::Navigate`).
+    pub fn nav_target(&self) -> Option<&std::path::Path> {
+        self.nav_target.as_deref()
+    }
+
+    /// Called after every pane paint. `first_pane` is pane 1; `all_visible_complete` says every
+    /// visible pane finished loading. Returns the next scripted step, if any.
+    pub fn after_paint(
+        &mut self,
+        first_pane: bool,
+        rows: usize,
+        loading: bool,
+        all_visible_complete: bool,
+    ) -> Option<Action> {
+        if !self.first_frame {
+            self.first_frame = true;
+            qx_win::user::dwm_flush(); // the compositor has run once with this frame (§1.1)
+            self.mark("first_frame");
+        }
+        if !first_pane || self.phase == Phase::NavPosted {
+            return self.maybe_start_scroll(all_visible_complete);
+        }
+        let prefix = if self.nav_round == 1 { "nav2_" } else { "" };
+        if !self.rows_marked && rows > 0 {
+            self.rows_marked = true;
+            self.mark(&format!("{prefix}rows_painted"));
+        }
+        if !self.complete_marked && !loading {
+            self.complete_marked = true;
+            self.mark(&format!("{prefix}complete_painted"));
+            self.write(&format!(
+                "private_bytes={}",
+                qx_win::metrics::current_process_private_bytes().unwrap_or(0)
+            ));
+        }
+        match self.phase {
+            Phase::Loading
+                if self.complete_marked && self.nav_round == 0 && self.nav_target.is_some() =>
+            {
+                self.phase = Phase::NavPosted;
+                Some(Action::Navigate)
+            }
+            Phase::Loading if self.complete_marked && self.tab_script => {
+                self.phase = Phase::WaitOpenedTab;
+                Some(Action::OpenTab)
+            }
+            Phase::WaitOpenedTab | Phase::WaitRefresh if !loading && rows > 0 => {
+                if self.switches >= TAB_SWITCHES {
+                    self.phase = Phase::Done;
+                    self.write("tab_switch_done=1");
+                    return None;
+                }
+                self.phase = Phase::SwitchPosted;
+                Some(Action::SwitchTab)
+            }
+            Phase::Switching { started } => {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.switches += 1;
+                if self.switches > 2 {
+                    self.write(&format!("tab_switch_ms={ms:.3}"));
+                }
+                self.phase = Phase::WaitRefresh;
+                None
+            }
+            _ => self.maybe_start_scroll(all_visible_complete),
+        }
+    }
+
+    /// The posted tab switch is about to run: B5 is timed from here to the next pane 1 paint.
+    pub fn switch_started(&mut self) {
+        self.phase = Phase::Switching {
+            started: Instant::now(),
+        };
+    }
+
+    fn maybe_start_scroll(&mut self, all_visible_complete: bool) -> Option<Action> {
+        if self.scroll && self.phase == Phase::Loading && all_visible_complete {
+            self.phase = Phase::Scrolling;
+            self.mark("scroll_start");
+            return Some(Action::ScrollFrame);
+        }
+        None
+    }
+
+    /// Records one presented scroll frame; returns `true` while more frames are wanted.
+    pub fn scroll_frame_done(&mut self) -> bool {
+        if self.phase != Phase::Scrolling {
+            return false;
+        }
+        let now = Instant::now();
+        self.frames += 1;
+        if self.frames > SCROLL_WARMUP_FRAMES
+            && let Some(last) = self.last_frame
+        {
+            self.intervals.push((now - last).as_secs_f32() * 1000.0);
+        }
+        self.last_frame = Some(now);
+        if self.intervals.len() < SCROLL_MEASURED_FRAMES {
+            return true;
+        }
+        let mut v = std::mem::take(&mut self.intervals);
+        v.sort_by(f32::total_cmp);
+        let pct = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
+        let median = pct(0.5);
+        let janky = v.iter().filter(|&&x| x > median * 1.5).count();
+        let fps = v.len() as f32 * 1000.0 / v.iter().sum::<f32>().max(0.001);
+        // Refresh rate of the monitor the window is on: the mean of the on-time intervals (one
+        // vsync each), steadier than the median alone.
+        let on_time: Vec<f32> = v
+            .iter()
+            .copied()
+            .filter(|x| (x - median).abs() < median * 0.25)
+            .collect();
+        let refresh_hz = on_time.len() as f32 * 1000.0 / on_time.iter().sum::<f32>().max(0.001);
+        self.write(&format!(
+            "fps={fps:.1}\nrefresh_hz={refresh_hz:.2}\np50_ms={median:.2}\np99_ms={:.2}\njanky={janky}\nscroll_done=1",
+            pct(0.99)
+        ));
+        self.phase = Phase::Done;
+        false
+    }
+}
