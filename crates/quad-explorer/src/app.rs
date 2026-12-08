@@ -301,13 +301,10 @@ struct App {
     resolve_default_config: bool,
     config_pending: bool,
     settings_loaded: bool,
-    /// `true` iff a saved `session.toml` was actually applied to the UI.
-    session_applied: bool,
-    /// Comparable baseline of the persisted session fields (panes, tabs, paths, layout, splits,
-    /// sort, columns): the applied session when `session_applied` is `true`, otherwise the startup
-    /// placeholder snapshot. Shutdown writes `session.toml` only when `session_applied` is `true`
-    /// or the current snapshot differs from this baseline.
-    session_baseline: Option<SessionContentSnapshot>,
+    /// Exact `session.toml` text (every persisted field, incl. window placement and active pane)
+    /// at the baseline: the applied session if one was restored, otherwise the startup placeholder.
+    /// Shutdown writes only when the current text differs (or the file was proven absent).
+    session_baseline: Option<String>,
     /// `false` only when the startup read proved no `session.toml` exists, so there is nothing to
     /// protect and a first-run close may create it. Unknown (restore disabled, spawn failure) = `true`.
     saved_session_exists: bool,
@@ -506,10 +503,14 @@ impl App {
         })
     }
 
+    fn session_toml(&self) -> Option<String> {
+        snapshot_session(self, self.main_hwnd).to_toml_string().ok()
+    }
+
     fn session_snapshot_changed(&self) -> bool {
         self.session_baseline
             .as_ref()
-            .is_some_and(|base| snapshot_session_content(self) != *base)
+            .is_some_and(|base| self.session_toml().as_ref() != Some(base))
     }
 }
 
@@ -904,7 +905,6 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         config_pending,
         settings_loaded,
     } = resolved;
-    let session_applied = restored_session.is_some();
 
     let mut layout = match restored_session.as_ref() {
         Some(sess) => PaneLayout {
@@ -1049,7 +1049,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     #[cfg(feature = "soak")]
     let has_soak = soak_runner.is_some();
 
-    let mut app = App {
+    let app = App {
         panes,
         menu_bar,
         icons,
@@ -1061,7 +1061,6 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         resolve_default_config: config.resolve_default_config,
         config_pending,
         settings_loaded,
-        session_applied,
         session_baseline: None,
         saved_session_exists,
         settings_save_in_flight: false,
@@ -1108,7 +1107,6 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         cursor_all: SharedCursor::size_all()?,
     };
 
-    app.session_baseline = Some(snapshot_session_content(&app));
     APP.with_borrow_mut(|slot| *slot = Some(app));
     config_hwnd_slot.store(raw_hwnd, Ordering::Release);
     if config_pending {
@@ -1126,6 +1124,12 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
             set_focus_if_foreground(main_hwnd, h);
         }
     }
+    // Baseline after `show` so the placement (incl. `maximized`) matches what close would save.
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() {
+            app.session_baseline = app.session_toml();
+        }
+    });
     #[cfg(feature = "soak")]
     if has_soak {
         SOAK_FAILED.store(false, Ordering::Release);
@@ -3387,17 +3391,6 @@ fn finish_internal_drag() {
     }
 }
 
-/// Comparable persisted content of `session.toml` (layout, splits, and every pane's tabs, paths,
-/// active tab, sort spec, and column widths). Deliberately excludes transient focus (`active_pane`)
-/// and window placement so non-mutating input events can never grant a save by themselves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SessionContentSnapshot {
-    layout: LayoutMode,
-    split_x_bits: u32,
-    split_y_bits: u32,
-    panes: Vec<SessionPane>,
-}
-
 fn snapshot_session_panes(app: &App) -> Vec<SessionPane> {
     let mut panes = Vec::with_capacity(4);
     for pane in &app.panes {
@@ -3425,15 +3418,6 @@ fn snapshot_session_panes(app: &App) -> Vec<SessionPane> {
         panes.push(p.clone());
     }
     panes
-}
-
-fn snapshot_session_content(app: &App) -> SessionContentSnapshot {
-    SessionContentSnapshot {
-        layout: app.layout.mode,
-        split_x_bits: app.layout.split_x.clamp(0.15, 0.85).to_bits(),
-        split_y_bits: app.layout.split_y.clamp(0.15, 0.85).to_bits(),
-        panes: snapshot_session_panes(app),
-    }
 }
 
 fn snapshot_session(app: &App, hwnd: HWND) -> SessionState {
@@ -3540,8 +3524,7 @@ fn drain_config_events() {
                     apply_restored_session_late(sess);
                     let pane0 = APP.with_borrow_mut(|slot| {
                         let app = slot.as_mut()?;
-                        app.session_applied = true;
-                        app.session_baseline = Some(snapshot_session_content(app));
+                        app.session_baseline = app.session_toml();
                         app.config_pending = false;
                         app.panes.first().map(Pane::hwnd)
                     });
@@ -4556,13 +4539,12 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             // logger on the UI thread during shutdown.
             let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
                 let save = slot.as_ref().and_then(|app| {
-                    // Write `session.toml` on close ONLY if (a) the saved session was actually
-                    // applied to the UI, OR (b) the current persisted session snapshot differs
-                    // from the baseline. No input event alone can ever overwrite an unapplied file.
-                    // A proven-absent file has nothing to protect, so first run still creates it.
-                    let may_persist_session = app.session_applied
-                        || !app.saved_session_exists
-                        || app.session_snapshot_changed();
+                    // Write `session.toml` on close ONLY if the persisted snapshot differs from
+                    // the baseline, so neither input events nor an unchanged restored session can
+                    // overwrite another instance's file. A file proven absent at startup is
+                    // created create-only (never replacing one another instance made meanwhile).
+                    let create_only = !app.saved_session_exists;
+                    let may_persist_session = create_only || app.session_snapshot_changed();
                     if app.save_session_on_exit
                         && !app.config_pending
                         && !app.session_write_protected
@@ -4570,7 +4552,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     {
                         let path_opt = app.config_paths.as_ref().map(|p| p.session_path.clone());
                         if path_opt.is_some() || app.resolve_default_config {
-                            Some((path_opt, snapshot_session(app, hwnd)))
+                            Some((path_opt, snapshot_session(app, hwnd), create_only))
                         } else {
                             None
                         }
@@ -9001,7 +8983,6 @@ mod tests {
             }));
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
-                assert!(!app.session_applied);
                 assert!(!app.session_snapshot_changed());
             });
             shutdown_main_window(main_win);
@@ -9084,7 +9065,6 @@ mod tests {
             }));
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
-                assert!(!app.session_applied);
                 assert!(!app.session_snapshot_changed());
             });
             shutdown_main_window(main_win);
@@ -10104,7 +10084,6 @@ mod tests {
                 let app = s.as_ref().unwrap();
                 assert!(!app.config_pending);
                 assert!(!app.settings_loaded);
-                assert!(!app.session_applied);
                 assert!(!app.settings_save_in_flight);
                 assert_eq!(app.settings, Settings::default());
             });
@@ -10420,7 +10399,6 @@ mod tests {
             APP.with_borrow(|s| {
                 if let Some(app) = s.as_ref() {
                     assert!(app.user_interacted);
-                    assert!(!app.session_applied);
                     assert!(
                         !app.session_snapshot_changed(),
                         "Alt+F4 must not alter the persisted session snapshot"
@@ -10499,7 +10477,6 @@ mod tests {
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(app.user_interacted);
-                assert!(!app.session_applied);
                 assert!(
                     !app.session_snapshot_changed(),
                     "modifiers, focus, and mouse moves must not alter the persisted snapshot"
@@ -10551,7 +10528,6 @@ mod tests {
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(app.settings_loaded);
-                assert!(!app.session_applied);
                 assert!(!app.session_snapshot_changed());
             });
             shutdown_main_window(main_win);
@@ -10596,7 +10572,6 @@ mod tests {
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(app.user_interacted);
-                assert!(!app.session_applied);
                 assert!(
                     !app.session_snapshot_changed(),
                     "Enter on an unchanged address must not alter the persisted snapshot"
@@ -10634,7 +10609,6 @@ mod tests {
             }));
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
-                assert!(!app.session_applied);
                 assert!(app.session_snapshot_changed());
             });
             shutdown_main_window(main_win);
@@ -10746,7 +10720,6 @@ mod tests {
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(app.config_pending);
-                assert!(!app.session_applied);
             });
 
             // Deliver a Shift key press while the startup read is held.
@@ -10775,12 +10748,11 @@ mod tests {
                 })
             }));
 
-            // Late restore was skipped due to `user_interacted`, so `session_applied` is false and
+            // Late restore was skipped due to `user_interacted`, so nothing was applied and
             // the current snapshot still matches the startup placeholder baseline.
             APP.with_borrow(|s| {
                 let app = s.as_ref().unwrap();
                 assert!(app.user_interacted);
-                assert!(!app.session_applied);
                 assert!(!app.session_snapshot_changed());
                 assert_eq!(app.panes[0].path(), &path_ph);
             });
@@ -10833,6 +10805,174 @@ mod tests {
         let saved = SessionState::load(&paths.session_path);
         assert!(saved.existed, "first-run close must create session.toml");
         assert_eq!(saved.value.panes[0].tabs[0].path, path_a);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    fn single_tab_session(path: &WidePath, window: Option<WindowBounds>) -> SessionState {
+        SessionState {
+            layout: LayoutMode::Single,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window,
+            panes: vec![qx_core::config::SessionPane {
+                tabs: vec![qx_core::config::SessionTab {
+                    path: path.clone(),
+                    sort: qx_core::SortSpec::default(),
+                }],
+                active_tab: 0,
+                columns: qx_core::config::ColumnWidths::default(),
+            }],
+        }
+    }
+
+    fn assert_no_temp_files(dir: &std::path::Path) {
+        let tmps: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|e| e.file_name())
+            .collect();
+        assert!(tmps.is_empty(), "leftover temp files: {tmps:?}");
+    }
+
+    #[test]
+    fn first_run_create_only_never_replaces_session_created_by_another_instance() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-create-only-a", 1);
+        let dir_other = TempDir::create("qx-create-only-other", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_other = WidePath::from_os_str(dir_other.0.as_os_str()).unwrap();
+        let other_bytes = single_tab_session(&path_other, None)
+            .to_toml_string()
+            .unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // (a) The other instance creates session.toml before our shutdown check/inspection.
+        // (b) It creates session.toml between our inspection and the no-replace rename.
+        for between_inspection_and_rename in [false, true] {
+            let cfg_dir = TempDir::create("qx-create-only-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let mut config_hooks = qx_core::config_worker::ConfigTestHooks::default();
+            if between_inspection_and_rename {
+                let session_path = paths.session_path.clone();
+                let bytes = other_bytes.clone();
+                config_hooks.before_publish_hook = Some(Arc::new(move |p: &std::path::Path| {
+                    if p == session_path {
+                        std::fs::write(p, &bytes).unwrap();
+                    }
+                }));
+            }
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| assert!(!s.as_ref().unwrap().saved_session_exists));
+            if !between_inspection_and_rename {
+                std::fs::write(&paths.session_path, &other_bytes).unwrap();
+            }
+            shutdown_main_window(main_win);
+
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                other_bytes,
+                "create-only save replaced another instance's session.toml \
+                 (between_inspection_and_rename = {between_inspection_and_rename})"
+            );
+            assert_no_temp_files(&cfg_dir.0);
+        }
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn unchanged_restored_instance_never_overwrites_other_instance_save() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-two-inst-cfg", 0);
+        let dir_a = TempDir::create("qx-two-inst-a", 1);
+        let dir_b = TempDir::create("qx-two-inst-b", 2);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let window = Some(WindowBounds {
+            left: 80,
+            top: 60,
+            width: 900,
+            height: 600,
+            maximized: false,
+        });
+        let original = single_tab_session(&path_a, window);
+        let before = qx_win::LiveCounters::snapshot();
+
+        let start_restored = |expect: &WidePath| {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.panes[0].loading && a.panes[0].path() == expect
+                    })
+                })
+            }));
+            APP.with_borrow(|s| assert!(!s.as_ref().unwrap().session_snapshot_changed()));
+            main_win
+        };
+
+        // Order 1: A restores; B changes and saves; then unchanged A closes -> B's bytes survive.
+        original.save(&paths.session_path).unwrap();
+        let main_a = start_restored(&path_a);
+        single_tab_session(&path_b, window)
+            .save(&paths.session_path)
+            .unwrap();
+        let b_bytes = std::fs::read(&paths.session_path).unwrap();
+        shutdown_main_window(main_a);
+        assert_eq!(
+            std::fs::read(&paths.session_path).unwrap(),
+            b_bytes,
+            "unchanged instance A overwrote instance B's saved session"
+        );
+
+        // Order 2: unchanged A closes first (no write), then B (restored, changed) saves on close.
+        original.save(&paths.session_path).unwrap();
+        let orig_bytes = std::fs::read(&paths.session_path).unwrap();
+        let main_a = start_restored(&path_a);
+        shutdown_main_window(main_a);
+        assert_eq!(std::fs::read(&paths.session_path).unwrap(), orig_bytes);
+        let main_b = start_restored(&path_a);
+        navigate_pane(0, path_b.clone(), true);
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].path() == &path_b)
+            })
+        }));
+        shutdown_main_window(main_b);
+        let saved = SessionState::load(&paths.session_path);
+        assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        assert_no_temp_files(&cfg_dir.0);
+
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }

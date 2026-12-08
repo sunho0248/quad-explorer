@@ -136,6 +136,7 @@ enum ConfigJob {
     SaveSession {
         path: Option<PathBuf>,
         session: SessionState,
+        create_only: bool,
         gate: Arc<SavePublishGate>,
     },
 }
@@ -288,7 +289,8 @@ impl ConfigWorker {
     }
 
     /// Runs an optional validated session save (`SessionState::save_checked_cancellable`) on
-    /// `"qx-config"` and waits up to `self.shutdown_timeout`.
+    /// `"qx-config"` and waits up to `self.shutdown_timeout`. The tuple's `bool` is `create_only`:
+    /// publish with a no-replace rename and never replace a file another instance created.
     ///
     /// Never performs synchronous file I/O or takes the file logger's blocking mutex on the
     /// calling thread. Every save job (`SaveSettings`, `ReloadAndEditSettings`, `SaveSession`) is
@@ -296,22 +298,23 @@ impl ConfigWorker {
     /// observes it deterministically as queued, active, in-flight publish, or already committed.
     pub fn shutdown_and_save(
         &mut self,
-        session_save: Option<(Option<PathBuf>, SessionState)>,
+        session_save: Option<(Option<PathBuf>, SessionState, bool)>,
     ) -> ShutdownSaveStatus {
         self.shutdown_and_save_with_timeout(session_save, self.shutdown_timeout)
     }
 
     pub fn shutdown_and_save_with_timeout(
         &mut self,
-        session_save: Option<(Option<PathBuf>, SessionState)>,
+        session_save: Option<(Option<PathBuf>, SessionState, bool)>,
         timeout: Duration,
     ) -> ShutdownSaveStatus {
         let had_session_save = session_save.is_some();
-        let queued_gate = if let Some((path, session)) = session_save {
+        let queued_gate = if let Some((path, session, create_only)) = session_save {
             let gate = Arc::new(SavePublishGate::new());
             if let Err(e) = self.enqueue(ConfigJob::SaveSession {
                 path,
                 session,
+                create_only,
                 gate: Arc::clone(&gate),
             }) {
                 crate::logging::warn_nonblocking(
@@ -629,6 +632,7 @@ fn worker_loop(
             ConfigJob::SaveSession {
                 path,
                 session,
+                create_only,
                 gate,
             } => {
                 if gate.is_cancelled() {
@@ -638,6 +642,7 @@ fn worker_loop(
                 run_save_session(
                     &target_path,
                     &session,
+                    create_only,
                     &gate,
                     #[cfg(any(test, feature = "test-hooks"))]
                     &hooks,
@@ -912,6 +917,7 @@ fn run_save_settings(
 fn run_save_session(
     path: &Path,
     session: &SessionState,
+    create_only: bool,
     gate: &SavePublishGate,
     #[cfg(any(test, feature = "test-hooks"))] hooks: &ConfigTestHooks,
 ) {
@@ -945,6 +951,7 @@ fn run_save_session(
     match session.save_checked_cancellable(
         path,
         gate,
+        create_only,
         #[cfg(any(test, feature = "test-hooks"))]
         before_pub,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -965,6 +972,11 @@ fn run_save_session(
                 "skipping session.toml save because '{}' is write-protected",
                 path.display()
             );
+        }
+        Ok(SessionSaveOutcome::SkippedAlreadyExists { warnings }) => {
+            for w in warnings {
+                log::warn!("{w}; discarded this instance's session");
+            }
         }
         Err(Error::Cancelled) => {}
         Err(e) => {
@@ -1064,6 +1076,7 @@ mod tests {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
             },
+            false,
         )));
         assert_eq!(status, ShutdownSaveStatus::Completed);
         assert!(paths.session_path.is_file());
@@ -1108,6 +1121,7 @@ mod tests {
         let status = worker.shutdown_and_save(Some((
             Some(paths.session_path.clone()),
             SessionState::default(),
+            false,
         )));
         let elapsed = t0.elapsed();
         assert_eq!(status, ShutdownSaveStatus::TimedOutSkipped);
@@ -1235,6 +1249,7 @@ mod tests {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
             },
+            false,
         )));
         assert_eq!(status, ShutdownSaveStatus::TimedOutSkipped);
         assert!(
@@ -1307,6 +1322,7 @@ mod tests {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
             },
+            false,
         )));
         assert_eq!(status, ShutdownSaveStatus::TimedOutSkipped);
         assert!(*entered.0.lock().unwrap());
@@ -1512,6 +1528,7 @@ mod tests {
                     layout: crate::LayoutMode::Single,
                     ..SessionState::default()
                 },
+                false,
             )));
             assert_eq!(
                 status,
@@ -1568,6 +1585,7 @@ mod tests {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
             },
+            false,
         )));
         assert_eq!(
             status,
@@ -1648,6 +1666,7 @@ mod tests {
                 layout: crate::LayoutMode::Single,
                 ..SessionState::default()
             },
+            false,
         )));
         assert_eq!(status, ShutdownSaveStatus::Completed);
         assert!(paths.session_path.is_file());

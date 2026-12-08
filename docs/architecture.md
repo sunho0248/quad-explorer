@@ -856,6 +856,12 @@ atomic (write `settings.toml.tmp`, then `MoveFileExW(.., MOVEFILE_REPLACE_EXISTI
 or broken setting falls back to its default with a warning in the log; the file is never
 rewritten while it has errors.
 
+On close, `session.toml` is written only if the session (every saved field, including window
+placement and active pane) differs from what was restored or shown at startup, so an unchanged
+window never overwrites another instance's save. If startup found no `session.toml`, the first
+save uses a no-replace rename and leaves alone a file another instance created in the meantime.
+When two windows both changed their sessions, the last one to close wins.
+
 Paths in settings, folder sets and the session are written losslessly. A path that is valid
 UTF-16 is stored as a normal TOML string. TOML cannot hold an unpaired surrogate, so such a path is
 stored as the raw UTF-16 code units in hex instead:

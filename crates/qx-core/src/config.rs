@@ -269,6 +269,7 @@ impl Settings {
             toml_str.as_bytes(),
             Some(gate),
             None,
+            false,
             #[cfg(any(test, feature = "test-hooks"))]
             before_publish,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -450,6 +451,11 @@ pub enum SessionSaveOutcome {
     SkippedWriteProtected {
         warnings: Vec<String>,
     },
+    /// A `create_only` save found `path` already present (another instance created it after our
+    /// startup read): that file was left byte-identical and our temp file was discarded.
+    SkippedAlreadyExists {
+        warnings: Vec<String>,
+    },
 }
 
 impl SessionState {
@@ -476,6 +482,7 @@ impl SessionState {
         self.save_checked_cancellable(
             path,
             &gate,
+            false,
             #[cfg(any(test, feature = "test-hooks"))]
             None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -490,10 +497,13 @@ impl SessionState {
     /// - Moves a corrupt or newer-schema original aside ONLY as part of the commit, after `gate`
     ///   allows publication. If shutdown cancels before the gate, `session.toml` stays at its
     ///   original path with its exact original bytes unchanged.
+    /// - `create_only` (startup proved the file absent): never replaces a file that appeared
+    ///   before inspection or between inspection and the no-replace rename.
     pub(crate) fn save_checked_cancellable(
         &self,
         path: &Path,
         gate: &SavePublishGate,
+        create_only: bool,
         #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
         #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
         #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
@@ -502,10 +512,20 @@ impl SessionState {
             return Err(Error::Cancelled);
         }
 
+        let already_exists = || {
+            gate.mark_failed();
+            SessionSaveOutcome::SkippedAlreadyExists {
+                warnings: vec![format!(
+                    "'{}' was created by another instance after startup; leaving it untouched",
+                    path.display()
+                )],
+            }
+        };
         // Pure non-mutating inspection: NEVER rename or modify `path` before `gate.begin_publish()`.
         let (backup_suffix, mut warnings) =
             match inspect_toml_file(path, "session", parse_session_table) {
                 FileInspection::Missing => (None, Vec::new()),
+                _ if create_only => return Ok(already_exists()),
                 FileInspection::NotRegularFile { warning }
                 | FileInspection::ReadError { warning } => {
                     gate.mark_failed();
@@ -537,6 +557,7 @@ impl SessionState {
             toml_str.as_bytes(),
             Some(gate),
             backup_suffix.as_deref(),
+            create_only,
             #[cfg(any(test, feature = "test-hooks"))]
             before_publish,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -544,6 +565,9 @@ impl SessionState {
             #[cfg(any(test, feature = "test-hooks"))]
             after_publish,
         )?;
+        if !outcome.committed && create_only {
+            return Ok(already_exists());
+        }
         if !outcome.committed {
             return Ok(SessionSaveOutcome::SkippedWriteProtected { warnings });
         }
@@ -862,6 +886,7 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), Error> {
         bytes,
         None,
         None,
+        false,
         #[cfg(any(test, feature = "test-hooks"))]
         None,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -872,11 +897,13 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn atomic_write_cancellable(
     target: &Path,
     bytes: &[u8],
     gate: Option<&SavePublishGate>,
     backup_before_replace: Option<&str>,
+    create_only: bool,
     #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
@@ -889,6 +916,7 @@ fn atomic_write_cancellable(
         || ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
         gate,
         backup_before_replace,
+        create_only,
         #[cfg(any(test, feature = "test-hooks"))]
         before_publish,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -917,6 +945,7 @@ where
         next_seq,
         None,
         None,
+        false,
         None,
         None,
         None,
@@ -933,6 +962,8 @@ fn atomic_write_with_seq_and_gate<F>(
     mut next_seq: F,
     gate: Option<&SavePublishGate>,
     backup_before_replace: Option<&str>,
+    // Publish with `rename_no_replace`; an existing `target` is left untouched (not an error).
+    create_only: bool,
     #[cfg(any(test, feature = "test-hooks"))] before_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] during_publish: Option<&dyn Fn(&Path)>,
     #[cfg(any(test, feature = "test-hooks"))] after_publish: Option<&dyn Fn(&Path)>,
@@ -1092,7 +1123,27 @@ where
         None
     };
 
-    let rename_res = qx_win::fs::rename_replace_existing(&from_w, &to_w).map_err(|e| {
+    let rename_res = if create_only {
+        qx_win::fs::rename_no_replace(&from_w, &to_w)
+    } else {
+        qx_win::fs::rename_replace_existing(&from_w, &to_w)
+    };
+    // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS: another writer created `target` first. Keep its
+    // bytes; `guard` deletes our temp file on return.
+    if create_only
+        && rename_res
+            .as_ref()
+            .is_err_and(|e| matches!(e.code(), 80 | 183))
+    {
+        if let Some(g) = gate {
+            g.mark_failed();
+        }
+        return Ok(AtomicWriteOutcome {
+            committed: false,
+            moved_aside,
+        });
+    }
+    let rename_res = rename_res.map_err(|e| {
         Error::io(
             "replace_config",
             target.to_string_lossy().into_owned(),
