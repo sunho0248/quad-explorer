@@ -9,6 +9,7 @@
 /// still compiles dev-dependencies cleanly.
 pub const TEST_HOOKS_ENABLED: bool = cfg!(feature = "test-hooks");
 
+pub mod config;
 pub mod error;
 pub mod file_op_queue;
 pub mod file_ops;
@@ -24,6 +25,10 @@ pub mod path;
 pub mod tabs;
 pub mod watcher;
 
+pub use config::{
+    CONFIG_VERSION, ColumnWidths, ConfigPaths, FolderSet, FolderSetPane, LoadOutcome, SessionPane,
+    SessionState, SessionTab, Settings, WindowBounds,
+};
 pub use error::{Error, Lang};
 pub use history::NavHistory;
 pub use io_pool::{CancelToken, IoPool, LoadEvent};

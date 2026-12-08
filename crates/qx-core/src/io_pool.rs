@@ -1716,7 +1716,9 @@ fn execute_job(
                     },
                 );
             } else {
-                chunk.shrink_to_fit();
+                if !streamed {
+                    chunk.shrink_to_fit();
+                }
                 send_event(
                     tx,
                     notify_ui,

@@ -28,6 +28,7 @@ windows = { workspace = true, features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

@@ -326,6 +326,16 @@ impl OwnedWindow {
         }
     }
 
+    pub fn show_maximized(&self) {
+        // SAFETY: `self.hwnd` is valid.
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+            );
+        }
+    }
+
     pub fn set_visible(&self, visible: bool) {
         // SAFETY: `self.hwnd` is valid.
         unsafe {
@@ -855,6 +865,13 @@ pub fn set_foreground_window(hwnd: HWND) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
 }
 
+/// Returns the current foreground top-level window, if any.
+pub fn get_foreground_window() -> Option<HWND> {
+    // SAFETY: `GetForegroundWindow` takes no arguments and returns null if none.
+    let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    (!h.is_invalid()).then_some(h)
+}
+
 /// Shows a standard Yes/No confirmation `MessageBoxW` with No as the default button.
 pub fn confirm_yes_no_default_no(owner: HWND, title: &WideCStr, body: &WideCStr) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -984,6 +1001,107 @@ pub const fn lparam_point(lp: LPARAM) -> POINT {
 #[inline]
 pub const fn wparam_wheel_delta(wp: WPARAM) -> i16 {
     ((wp.0 >> 16) & 0xFFFF) as u16 as i16
+}
+
+/// Replaces a top-level window's menu bar atomically without leaking the previous `HMENU`.
+///
+/// The newly attached `Menu` is marked owned by the window; any detached previous `Menu` is
+/// immediately destroyed via `Drop`.
+pub fn replace_window_menu(
+    hwnd: HWND,
+    current: &mut Option<Menu>,
+    mut next: Menu,
+) -> Result<(), WinError> {
+    // SAFETY: `hwnd` and `next.as_raw()` are valid handles.
+    unsafe { SetMenu(hwnd, Some(next.as_raw())) }.map_err(|e| WinError::from_windows(&e))?;
+    next.mark_owned_by_window();
+    if let Some(mut old) = current.replace(next) {
+        old.mark_detached_from_window();
+        drop(old);
+    }
+    // SAFETY: `hwnd` is a valid top-level window.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd) };
+    Ok(())
+}
+
+/// Normal (restored) window bounds and maximize state queried from `GetWindowPlacement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacementInfo {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+/// Queries the normal (restored) screen rectangle and maximized state of `hwnd`.
+pub fn get_window_placement_info(hwnd: HWND) -> Option<WindowPlacementInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    };
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a valid window and `wp.length` is initialized.
+    unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
+    let rc = wp.rcNormalPosition;
+    let width = rc.right - rc.left;
+    let height = rc.bottom - rc.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(WindowPlacementInfo {
+        left: rc.left,
+        top: rc.top,
+        width,
+        height,
+        maximized: wp.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+    })
+}
+
+/// Clamps a saved window rectangle onto the nearest attached monitor's work area so a window saved
+/// on a disconnected monitor never opens off-screen.
+pub fn clamp_window_rect_to_monitor(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    let w = width.clamp(320, 8192);
+    let h = height.clamp(240, 8192);
+    let rc = RECT {
+        left,
+        top,
+        right: left.saturating_add(w),
+        bottom: top.saturating_add(h),
+    };
+    // SAFETY: `rc` is a valid stack `RECT`.
+    let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return (left, top, w, h);
+    }
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hmon` is valid and `mi.cbSize` is initialized.
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return (left, top, w, h);
+    }
+    let work = mi.rcWork;
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(240);
+    let clamped_w = w.min(work_w);
+    let clamped_h = h.min(work_h);
+    let max_left = (work.right - clamped_w).max(work.left);
+    let max_top = (work.bottom - clamped_h).max(work.top);
+    let clamped_left = left.clamp(work.left, max_left);
+    let clamped_top = top.clamp(work.top, max_top);
+    (clamped_left, clamped_top, clamped_w, clamped_h)
 }
 
 /// Standard blocking Win32 message loop (`GetMessageW` sleeps with 0% CPU when idle).

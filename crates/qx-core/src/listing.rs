@@ -101,9 +101,25 @@ impl Listing {
 
     /// Appends all entries from another listing chunk (used for incremental big-folder loads).
     pub fn extend_from_chunk(&mut self, chunk: &Listing) {
-        self.entries.reserve(chunk.entries.len());
-        self.names.reserve(chunk.names.len());
-        self.keys.reserve(chunk.keys.len());
+        self.extend_from_chunk_inner(chunk, false);
+    }
+
+    /// Appends the final chunk of a streamed load using exact reservation so the arena does not
+    /// double capacity only to immediately shrink back down.
+    pub fn extend_from_final_chunk(&mut self, chunk: &Listing) {
+        self.extend_from_chunk_inner(chunk, true);
+    }
+
+    fn extend_from_chunk_inner(&mut self, chunk: &Listing, exact: bool) {
+        if exact {
+            self.entries.reserve_exact(chunk.entries.len());
+            self.names.reserve_exact(chunk.names.len());
+            self.keys.reserve_exact(chunk.keys.len());
+        } else {
+            self.entries.reserve(chunk.entries.len());
+            self.names.reserve(chunk.names.len());
+            self.keys.reserve(chunk.keys.len());
+        }
         let name_base = self.names.len();
         let key_base = self.keys.len();
         self.names.extend_from_slice(&chunk.names);
@@ -286,6 +302,14 @@ impl View {
         };
         v.rebuild(listing);
         v
+    }
+
+    /// Creates an empty view pre-configured with `spec` (used when restoring a saved tab).
+    pub fn with_spec(spec: SortSpec) -> Self {
+        Self {
+            spec,
+            ..Self::default()
+        }
     }
 
     /// Unsorted view in listing order (for tests and callers that sort later).

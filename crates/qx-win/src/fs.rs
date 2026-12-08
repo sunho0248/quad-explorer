@@ -73,6 +73,21 @@ pub fn rename_no_replace(from: &WideCStr, to: &WideCStr) -> Result<(), WinError>
         .map_err(|e| WinError::from_windows(&e))
 }
 
+/// Atomically replaces `to` with `from` on the same volume (`MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`), per docs/architecture.md §7.
+pub fn rename_replace_existing(from: &WideCStr, to: &WideCStr) -> Result<(), WinError> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    // SAFETY: both paths are validated NUL-terminated UTF-16.
+    unsafe {
+        MoveFileExW(
+            from.as_pcwstr(),
+            to.as_pcwstr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| WinError::from_windows(&e))
+}
+
 /// The path an open `handle` really refers to, links and junctions resolved (`GetFinalPathNameByHandleW`),
 /// e.g. `\\?\C:\dir` or `\\?\UNC\server\share\dir`.
 pub fn final_path_of(handle: &WinHandle) -> Result<Vec<u16>, WinError> {

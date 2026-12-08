@@ -108,6 +108,15 @@ impl PaneTabs {
         }
     }
 
+    /// Constructs a tab strip from a non-empty list of tabs and clamps `active` into bounds.
+    pub fn from_tabs(tabs: Vec<Tab>, active: usize) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+        let active = active.min(tabs.len() - 1);
+        Some(Self { tabs, active })
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.tabs.len()

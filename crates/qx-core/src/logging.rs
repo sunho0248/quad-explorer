@@ -110,9 +110,17 @@ impl Log for FileLogger {
 
 /// Installs the global file logger using `QX_LOG` (default `warn`).
 pub fn init_default() -> PathBuf {
-    let env_val = std::env::var("QX_LOG").ok();
-    let level = parse_level(env_val.as_deref());
-    let log_path = default_log_dir().join("quad-explorer.log");
+    init_with_dir(&default_log_dir(), LevelFilter::Warn)
+}
+
+/// Installs the global file logger in `log_dir`, using `QX_LOG` if set or `settings_level`
+/// otherwise (docs/architecture.md §7).
+pub fn init_with_dir(log_dir: &Path, settings_level: LevelFilter) -> PathBuf {
+    let level = match std::env::var("QX_LOG").ok() {
+        Some(v) => parse_level(Some(&v)),
+        None => settings_level,
+    };
+    let log_path = log_dir.join("quad-explorer.log");
     let logger = Box::new(FileLogger::new(log_path.clone(), level, MAX_LOG_BYTES));
     if log::set_boxed_logger(logger).is_ok() {
         log::set_max_level(level);
