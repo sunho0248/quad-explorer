@@ -3306,14 +3306,15 @@ fn link_move_holds_destination_and_symlink_skips_without_privilege() {
     fs::write(root.path().join("target.txt"), b"TARGET").unwrap();
 
     // Try to delete the committed destination link while the read-only approval dialog is open.
-    let dst_c = dst.clone();
+    // The destination of the move in progress (earlier, finished moves are no longer held).
+    let current = Arc::new(Mutex::new(PathBuf::new()));
+    let current_c = Arc::clone(&current);
     let dst_removed = Arc::new(AtomicBool::new(false));
     let dr_c = Arc::clone(&dst_removed);
     let mut cb_ro = SimpleCallbacks::new(move |p| match p {
         FileOpPrompt::ReadOnly { .. } => {
-            if fs::remove_dir(dst_c.join("junc")).is_ok()
-                || fs::remove_file(dst_c.join("held")).is_ok()
-            {
+            let cur = current_c.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if fs::remove_dir(&cur).is_ok() || fs::remove_file(&cur).is_ok() {
                 dr_c.store(true, Ordering::Release);
             }
             PromptReply::ReadOnly(ReadOnlyDecision {
@@ -3325,6 +3326,7 @@ fn link_move_holds_destination_and_symlink_skips_without_privilege() {
         _ => default_prompt(p),
     });
     let mut move_one = |name: &str, hooks: FileOpTestHooks| {
+        *current.lock().unwrap_or_else(|e| e.into_inner()) = dst.join(name);
         move_items(
             alloc_op_id(),
             &[(wp(&src), w(name))],
