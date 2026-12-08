@@ -10,11 +10,13 @@ pub const TEST_HELPERS_ENABLED: bool = cfg!(feature = "test-helpers");
 
 pub mod com;
 pub mod counters;
+pub mod file_ops;
 pub mod fs;
 pub mod gdi;
 pub mod handle;
 pub mod metrics;
 pub mod shell;
+pub mod shell_ops;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_watchdog;
 pub mod text;

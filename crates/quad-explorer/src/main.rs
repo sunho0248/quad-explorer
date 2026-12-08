@@ -18,6 +18,7 @@ const _: () = {
 };
 
 mod app;
+mod file_ops_ui;
 mod icons;
 mod list_pane;
 mod notify;

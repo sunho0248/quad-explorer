@@ -145,6 +145,38 @@ impl Menu {
             .map_err(|e| WinError::from_windows(&e))
     }
 
+    pub fn append_disabled_string(&mut self, id: usize, label: &WideCStr) -> Result<(), WinError> {
+        use windows::Win32::UI::WindowsAndMessaging::MF_GRAYED;
+        // SAFETY: `self.raw` is valid and `label` is validated NUL-terminated UTF-16.
+        unsafe { AppendMenuW(self.raw, MF_STRING | MF_GRAYED, id, label.as_pcwstr()) }
+            .map_err(|e| WinError::from_windows(&e))
+    }
+
+    /// Displays this popup menu at screen coordinates `(screen_x, screen_y)` and returns the
+    /// chosen command ID, or `None` if dismissed without choosing.
+    pub fn track_popup(&self, owner: HWND, screen_x: i32, screen_y: i32) -> Option<usize> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        };
+        // SAFETY: Bring owner to foreground so menu dismisses cleanly on outside click.
+        unsafe {
+            let _ = SetForegroundWindow(owner);
+        }
+        // SAFETY: `self.raw` and `owner` are valid handles; `TPM_RETURNCMD` returns selected ID.
+        let res = unsafe {
+            TrackPopupMenuEx(
+                self.raw,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                screen_x,
+                screen_y,
+                owner,
+                None,
+            )
+        };
+        let cmd = res.0 as usize;
+        if cmd == 0 { None } else { Some(cmd) }
+    }
+
     pub fn append_separator(&mut self) -> Result<(), WinError> {
         // SAFETY: `self.raw` is valid.
         unsafe { AppendMenuW(self.raw, MF_SEPARATOR, 0, PCWSTR::null()) }
@@ -670,6 +702,77 @@ pub fn get_window_user_data(hwnd: HWND) -> isize {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
 }
 
+/// Writes `GWLP_USERDATA` on `hwnd`.
+pub fn set_window_user_data(hwnd: HWND, data: isize) {
+    // SAFETY: `hwnd` is a valid window handle.
+    unsafe {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
+    }
+}
+
+/// Returns the bounding screen rectangle of `hwnd`.
+pub fn get_window_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid mutable stack RECT.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc) };
+    rc
+}
+
+/// Assigns `font` (`WM_SETFONT`) to a child control (`EDIT`, `BUTTON`, `STATIC`).
+pub fn set_control_font(hwnd: HWND, font: windows::Win32::Graphics::Gdi::HFONT) {
+    // SAFETY: `hwnd` is an owned child control and caller keeps `font` alive while assigned.
+    unsafe {
+        let _ = SendMessageW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+}
+
+/// Selects range `start..end` inside an `EDIT` control (`end = -1` selects to end).
+pub fn set_edit_selection(hwnd: HWND, start: usize, end: isize) {
+    // SAFETY: `hwnd` is an owned EDIT control.
+    unsafe {
+        let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end)));
+    }
+}
+
+/// Returns `true` if a Win32 checkbox control (`BUTTON` with `BS_AUTOCHECKBOX`) is checked.
+pub fn is_checkbox_checked(hwnd: HWND) -> bool {
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BST_CHECKED: isize = 1;
+    // SAFETY: `hwnd` is a valid button control.
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == BST_CHECKED }
+}
+
+/// Runs a blocking modal dialog message loop using `IsDialogMessageW` until `done` becomes `true`.
+///
+/// If `WM_QUIT` arrives while modal, it is re-posted before returning so the outer loop still exits.
+pub fn run_modal_dialog_loop(dialog_hwnd: HWND, done: &std::cell::Cell<bool>) {
+    use windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW;
+    let mut msg = MSG::default();
+    while !done.get() {
+        // SAFETY: Standard Win32 modal dialog message pump.
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if r.0 <= 0 {
+            if r.0 == 0 {
+                // Preserve outer WM_QUIT so the application exits cleanly after modal teardown.
+                post_quit_message(msg.wParam.0 as i32);
+            }
+            break;
+        }
+        // SAFETY: Translates Tab/Enter/Esc/mnemonics for `dialog_hwnd`.
+        if !unsafe { IsDialogMessageW(dialog_hwnd, &msg) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
 /// Forwards a message to a saved original `WNDPROC`.
 ///
 /// # Safety
@@ -722,6 +825,72 @@ pub fn screen_to_client(hwnd: HWND, mut pt: POINT) -> POINT {
     // SAFETY: `pt` is a valid mutable stack POINT.
     let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
     pt
+}
+
+/// Converts client coordinates of `hwnd` to screen coordinates.
+pub fn client_to_screen(hwnd: HWND, mut pt: POINT) -> POINT {
+    // SAFETY: `pt` is a valid mutable stack POINT.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) };
+    pt
+}
+
+/// Returns the system `(dx, dy)` mouse-drag threshold (`SM_CXDRAG`, `SM_CYDRAG`).
+pub fn drag_threshold() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    let dx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+    let dy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
+    (dx, dy)
+}
+
+/// Enables or disables a window (used for modal child dialogs).
+pub fn enable_window(hwnd: HWND, enable: bool) {
+    // SAFETY: `EnableWindow` on a valid HWND has no memory-safety preconditions.
+    let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, enable) };
+}
+
+/// Brings `hwnd` to the foreground.
+pub fn set_foreground_window(hwnd: HWND) {
+    // SAFETY: `SetForegroundWindow` has no memory-safety preconditions.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
+}
+
+/// Shows a standard Yes/No confirmation `MessageBoxW` with No as the default button.
+pub fn confirm_yes_no_default_no(owner: HWND, title: &WideCStr, body: &WideCStr) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    // SAFETY: Both strings are validated NUL-terminated UTF-16.
+    let res = unsafe {
+        MessageBoxW(
+            Some(owner),
+            body.as_pcwstr(),
+            title.as_pcwstr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    res == IDYES
+}
+
+/// Shows a standard OK informational/warning `MessageBoxW`.
+pub fn show_message_box(owner: HWND, title: &WideCStr, body: &WideCStr, warning: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
+    };
+    let icon = if warning {
+        MB_ICONWARNING
+    } else {
+        MB_ICONINFORMATION
+    };
+    // SAFETY: Both strings are validated NUL-terminated UTF-16.
+    let _ = unsafe {
+        MessageBoxW(
+            Some(owner),
+            body.as_pcwstr(),
+            title.as_pcwstr(),
+            MB_OK | icon,
+        )
+    };
 }
 
 /// Converts a client RECT of `hwnd` to screen coordinates.

@@ -451,6 +451,58 @@ impl PaintDc {
         }
     }
 
+    pub fn select<'a, K: GdiKind>(&'a self, obj: &'a GdiObj<K>) -> Selected<'a> {
+        // SAFETY: Both `self.raw` and `obj.raw` remain alive for `'a`.
+        let prev = unsafe { SelectObject(self.raw, K::into_gdi_obj(obj.raw)) };
+        Selected {
+            dc: self.raw,
+            prev,
+            _borrow: PhantomData,
+        }
+    }
+
+    pub fn set_bk_transparent(&self) {
+        // SAFETY: `self.raw` is valid.
+        unsafe {
+            SetBkMode(self.raw, TRANSPARENT);
+        }
+    }
+
+    pub fn set_text_color(&self, color: u32) {
+        // SAFETY: `self.raw` is valid.
+        unsafe {
+            SetTextColor(self.raw, COLORREF(color));
+        }
+    }
+
+    pub fn draw_text_utf16(&self, x: i32, y: i32, clip_rect: RECT, text: &[u16]) {
+        if text.is_empty() {
+            return;
+        }
+        let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        // SAFETY: `text` is a valid UTF-16 slice of length `len`.
+        let _ = unsafe {
+            ExtTextOutW(
+                self.raw,
+                x,
+                y,
+                ETO_CLIPPED,
+                Some(&clip_rect),
+                PCWSTR(text.as_ptr()),
+                len,
+                None,
+            )
+        };
+    }
+
+    pub fn draw_line(&self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        // SAFETY: `self.raw` is valid.
+        unsafe {
+            let _ = MoveToEx(self.raw, x0, y0, None);
+            let _ = LineTo(self.raw, x1, y1);
+        }
+    }
+
     /// Blits a rectangle from `src` (`MemDc`) onto this window's paint DC.
     pub fn present_from(&self, src: &MemDc, width: i32, height: i32) {
         if width <= 0 || height <= 0 {

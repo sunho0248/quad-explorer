@@ -10,6 +10,10 @@
 pub const TEST_HOOKS_ENABLED: bool = cfg!(feature = "test-hooks");
 
 pub mod error;
+pub mod file_op_queue;
+pub mod file_ops;
+#[cfg(test)]
+mod file_ops_tests;
 pub mod history;
 pub mod io_pool;
 pub mod layout;

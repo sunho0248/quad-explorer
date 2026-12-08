@@ -4,7 +4,8 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 
 use crate::WinError;
@@ -23,6 +24,21 @@ impl ComInit {
     pub fn sta() -> Result<Self, WinError> {
         // SAFETY: `CoInitializeEx` with `None` reserved pointer and valid flags.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr.is_ok() {
+            #[cfg(debug_assertions)]
+            crate::counters::inc(&crate::counters::COM_INITS);
+            Ok(Self {
+                _not_send_sync: PhantomData,
+            })
+        } else {
+            Err(WinError(hr.0 as u32))
+        }
+    }
+
+    /// Initializes COM in multi-threaded apartment mode on the current thread.
+    pub fn mta() -> Result<Self, WinError> {
+        // SAFETY: `CoInitializeEx` with `None` reserved pointer and valid flags.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             #[cfg(debug_assertions)]
             crate::counters::inc(&crate::counters::COM_INITS);

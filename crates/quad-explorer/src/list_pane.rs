@@ -136,11 +136,35 @@ pub enum PendingWatchReconcile {
     Delta(Vec<Vec<u16>>),
 }
 
+/// Active inline-rename `EDIT` control owned by a `Pane`.
+///
+/// Always take this out of `APP` before dropping so `DestroyWindow` never re-enters `APP`.
+pub struct InlineRename {
+    pub edit: OwnedWindow,
+    pub orig_proc: WNDPROC,
+    pub old_name: Vec<u16>,
+    pub parent_path: WidePath,
+    pub capture_id: u64,
+    /// `None` while off-UI-thread identity capture is still in flight; `Some(id)` once captured.
+    pub expected_identity: Option<Option<qx_core::file_ops::VerifiedIdentity>>,
+}
+
+impl Drop for InlineRename {
+    fn drop(&mut self) {
+        if let Some(orig) = self.orig_proc.take() {
+            // SAFETY: Restores the original EDIT WNDPROC before `edit` destroys its HWND.
+            unsafe {
+                qx_win::user::restore_wndproc(self.edit.hwnd(), orig);
+            }
+        }
+    }
+}
+
 /// One pane inside the main window, owning its child window, address-bar `EDIT`, tabs, watch,
 /// and double-buffered GDI surface.
 ///
-/// Field drop order is intentional: `slow_timer`, `watch`, `back_buffer`, and `address_edit`
-/// release cleanly BEFORE `window` (`DestroyWindow`) drops.
+/// Field drop order is intentional: `slow_timer`, `watch`, `back_buffer`, `rename_edit`, and
+/// `address_edit` release cleanly BEFORE `window` (`DestroyWindow`) drops.
 pub struct Pane {
     pub id: usize,
     /// UI Automation provider, created on the first `WM_GETOBJECT` (no client: no cost).
@@ -155,6 +179,7 @@ pub struct Pane {
     pub watch: Option<Watch>,
     pub cancel: Option<CancelToken>,
     pub back_buffer: Option<BackBuffer>,
+    pub rename_edit: Option<InlineRename>,
     pub address_edit: OwnedWindow,
     pub orig_edit_proc: WNDPROC,
     pub window: OwnedWindow,
@@ -173,6 +198,8 @@ pub struct Pane {
     pub visible: bool,
     pub type_to_find: TypeToFind,
     pub active: bool,
+    /// Internal drag-and-drop highlight: `None` = none, `Some(None)` = whole pane, `Some(Some(row))` = folder row.
+    pub drop_highlight: Option<Option<usize>>,
     pub last_painted_scroll_y: Option<i32>,
     #[cfg(test)]
     pub last_paint_was_blit: bool,
@@ -264,6 +291,7 @@ impl Pane {
             watch: None,
             cancel: None,
             back_buffer: None,
+            rename_edit: None,
             address_edit,
             orig_edit_proc,
             window,
@@ -282,6 +310,7 @@ impl Pane {
             visible: true,
             type_to_find: TypeToFind::default(),
             active,
+            drop_highlight: None,
             last_painted_scroll_y: None,
             #[cfg(test)]
             last_paint_was_blit: false,
@@ -432,6 +461,8 @@ impl Pane {
         tab.scroll_y = 0;
         tab.selected_row = None;
         tab.selected_name = None;
+        tab.multi_selected.clear();
+        tab.selection_anchor = None;
         self.loading = true;
         self.refresh_in_background = false;
         self.last_painted_scroll_y = None;
@@ -862,21 +893,12 @@ impl Pane {
     pub fn select_row(&mut self, row: Option<usize>, theme: &Theme) -> Option<ScrollSync> {
         let len = self.view().len();
         let clamped = row.filter(|&r| r < len);
-        let mut sync = None;
-        if let Some(r) = clamped {
-            let row_top = (r as i64 * theme.row_height as i64).min(i32::MAX as i64) as i32;
-            let row_bottom = row_top.saturating_add(theme.row_height);
-            let list_h = self.list_height(theme);
-            let cur_y = self.scroll_y();
-            if row_top < cur_y {
-                sync = self.set_scroll_y(row_top, theme);
-            } else if list_h > 0 && row_bottom > cur_y + list_h {
-                sync = self.set_scroll_y(row_bottom - list_h, theme);
-            }
-        }
+        let sync = self.scroll_row_into_view(clamped, theme);
         self.uia_selection_pending |= clamped.is_some();
         let tab = self.tabs.active_tab_mut();
         tab.selected_row = clamped;
+        tab.multi_selected.clear();
+        tab.selection_anchor = clamped;
         tab.selected_name = clamped.and_then(|r| {
             let idx = tab.view.entry_index(r)?;
             let entry = tab.listing.get(idx)?;
@@ -884,6 +906,201 @@ impl Pane {
         });
         self.full_repaint = true;
         sync
+    }
+
+    fn scroll_row_into_view(&mut self, row: Option<usize>, theme: &Theme) -> Option<ScrollSync> {
+        let r = row?;
+        let row_top = (r as i64 * theme.row_height as i64).min(i32::MAX as i64) as i32;
+        let row_bottom = row_top.saturating_add(theme.row_height);
+        let list_h = self.list_height(theme);
+        let cur_y = self.scroll_y();
+        if row_top < cur_y {
+            self.set_scroll_y(row_top, theme)
+        } else if list_h > 0 && row_bottom > cur_y + list_h {
+            self.set_scroll_y(row_bottom - list_h, theme)
+        } else {
+            None
+        }
+    }
+
+    /// Ctrl+Click: toggles `row` inside the current multi-selection.
+    pub fn toggle_row_selection(&mut self, row: usize, theme: &Theme) -> Option<ScrollSync> {
+        if row >= self.view().len() {
+            return None;
+        }
+        let sync = self.scroll_row_into_view(Some(row), theme);
+        let tab = self.tabs.active_tab_mut();
+        if tab.multi_selected.is_empty()
+            && let Some(prev) = tab.selected_row
+        {
+            tab.multi_selected.push(prev);
+        }
+        match tab.multi_selected.binary_search(&row) {
+            Ok(pos) => {
+                tab.multi_selected.remove(pos);
+            }
+            Err(pos) => {
+                tab.multi_selected.insert(pos, row);
+            }
+        }
+        if tab.multi_selected.len() <= 1 {
+            let only = tab.multi_selected.pop();
+            tab.selected_row = only;
+            tab.selection_anchor = only;
+        } else {
+            tab.selected_row = Some(row);
+            tab.selection_anchor = Some(row);
+        }
+        tab.selected_name = tab.selected_row.and_then(|r| {
+            let idx = tab.view.entry_index(r)?;
+            let entry = tab.listing.get(idx)?;
+            Some(tab.listing.name_utf16(entry).to_vec())
+        });
+        self.uia_selection_pending |= tab.selected_row.is_some();
+        self.full_repaint = true;
+        sync
+    }
+
+    /// Shift+Click / Shift+Arrow: selects the contiguous range from anchor to `row`.
+    pub fn extend_selection_to(&mut self, row: usize, theme: &Theme) -> Option<ScrollSync> {
+        let len = self.view().len();
+        if row >= len {
+            return None;
+        }
+        let sync = self.scroll_row_into_view(Some(row), theme);
+        let tab = self.tabs.active_tab_mut();
+        let anchor = tab.selection_anchor.or(tab.selected_row).unwrap_or(row);
+        tab.selection_anchor = Some(anchor);
+        tab.selected_row = Some(row);
+        tab.multi_selected.clear();
+        let (lo, hi) = if anchor <= row {
+            (anchor, row)
+        } else {
+            (row, anchor)
+        };
+        if lo < hi {
+            tab.multi_selected.extend(lo..=hi);
+        }
+        tab.selected_name = tab.view.entry_index(row).and_then(|idx| {
+            let entry = tab.listing.get(idx)?;
+            Some(tab.listing.name_utf16(entry).to_vec())
+        });
+        self.uia_selection_pending = true;
+        self.full_repaint = true;
+        sync
+    }
+
+    /// Ctrl+A: selects every row in the active tab.
+    pub fn select_all(&mut self) {
+        let len = self.view().len();
+        if len == 0 {
+            return;
+        }
+        let tab = self.tabs.active_tab_mut();
+        tab.multi_selected.clear();
+        if len > 1 {
+            tab.multi_selected.extend(0..len);
+        }
+        if tab.selected_row.is_none() {
+            tab.selected_row = Some(0);
+        }
+        tab.selection_anchor = Some(0);
+        tab.selected_name = tab.selected_row.and_then(|r| {
+            let idx = tab.view.entry_index(r)?;
+            let entry = tab.listing.get(idx)?;
+            Some(tab.listing.name_utf16(entry).to_vec())
+        });
+        self.uia_selection_pending = true;
+        self.full_repaint = true;
+    }
+
+    /// Returns the UTF-16 filenames of all currently selected rows in display order.
+    pub fn selected_entry_names(&self) -> Vec<Vec<u16>> {
+        let tab = self.tabs.active_tab();
+        let mut out = Vec::new();
+        if !tab.multi_selected.is_empty() {
+            for &r in &tab.multi_selected {
+                if let Some(idx) = tab.view.entry_index(r)
+                    && let Some(entry) = tab.listing.get(idx)
+                {
+                    let name = tab.listing.name_utf16(entry);
+                    if !name.is_empty() {
+                        out.push(name.to_vec());
+                    }
+                }
+            }
+        } else if let Some(r) = tab.selected_row
+            && let Some(idx) = tab.view.entry_index(r)
+            && let Some(entry) = tab.listing.get(idx)
+        {
+            let name = tab.listing.name_utf16(entry);
+            if !name.is_empty() {
+                out.push(name.to_vec());
+            }
+        }
+        out
+    }
+
+    /// Returns `(row, name_utf16, is_dir)` for the primary selected item (for inline rename).
+    pub fn selected_single_entry(&self) -> Option<(usize, Vec<u16>, bool)> {
+        let tab = self.tabs.active_tab();
+        let r = tab.selected_row?;
+        let idx = tab.view.entry_index(r)?;
+        let entry = tab.listing.get(idx)?;
+        let name = tab.listing.name_utf16(entry);
+        if name.is_empty() {
+            return None;
+        }
+        Some((r, name.to_vec(), entry.is_dir()))
+    }
+
+    /// Returns every entry's UTF-16 name in the active tab (used to pick unique "New folder").
+    pub fn all_entry_names(&self) -> Vec<Vec<u16>> {
+        let tab = self.tabs.active_tab();
+        let mut names = Vec::with_capacity(tab.listing.len());
+        for i in 0..tab.listing.len() {
+            if let Some(e) = tab.listing.get(i) {
+                names.push(tab.listing.name_utf16(e).to_vec());
+            }
+        }
+        names
+    }
+
+    /// Computes the client-coordinate rectangle covering `row`'s Name column text for inline rename.
+    pub fn rename_edit_rect(&self, row: usize, theme: &Theme) -> Option<RECT> {
+        let y =
+            theme.header_height + (row as i32).saturating_mul(theme.row_height) - self.scroll_y();
+        if y + theme.row_height <= theme.header_height || y >= self.client_h {
+            return None;
+        }
+        let [name_col, ..] = column_layout(self.client_w, theme);
+        let left = name_col.left + theme.icon_size + theme.pad_x / 2;
+        let right = name_col
+            .right
+            .max(left + qx_win::user::scale_for_dpi(120, theme.dpi))
+            .min(self.client_w - 2);
+        Some(RECT {
+            left,
+            top: y.max(theme.header_height),
+            right: right.max(left + 20),
+            bottom: (y + theme.row_height).min(self.client_h),
+        })
+    }
+
+    /// Sets drag-and-drop visual highlight and returns `true` if the visual state changed.
+    pub fn set_drop_highlight(&mut self, highlight: Option<Option<usize>>) -> bool {
+        if self.drop_highlight != highlight {
+            self.drop_highlight = highlight;
+            self.full_repaint = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Takes the inline-rename `EDIT` handle out so the caller can drop it outside `APP` borrow.
+    pub fn take_rename_edit(&mut self) -> Option<InlineRename> {
+        self.rename_edit.take()
     }
 
     /// Returns the subfolder `WidePath` if `row` points to a valid directory entry.
@@ -1015,6 +1232,33 @@ impl Pane {
                 self.paint_status_body(dc, theme, list_rect);
             } else {
                 self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons);
+            }
+            if self.drop_highlight == Some(None) && list_rect.bottom > list_rect.top + 4 {
+                let _p = dc.select(&theme.active_border_pen);
+                dc.draw_line(
+                    list_rect.left,
+                    list_rect.top,
+                    list_rect.right,
+                    list_rect.top,
+                );
+                dc.draw_line(
+                    list_rect.left,
+                    list_rect.bottom - 1,
+                    list_rect.right,
+                    list_rect.bottom - 1,
+                );
+                dc.draw_line(
+                    list_rect.left,
+                    list_rect.top,
+                    list_rect.left,
+                    list_rect.bottom,
+                );
+                dc.draw_line(
+                    list_rect.right - 1,
+                    list_rect.top,
+                    list_rect.right - 1,
+                    list_rect.bottom,
+                );
             }
             #[cfg(test)]
             {
@@ -1347,10 +1591,22 @@ impl Pane {
                 continue;
             }
 
-            if tab.selected_row == Some(row) {
+            if tab.is_row_selected(row) {
                 dc.fill_rect(row_rc, &theme.sel_brush);
+            } else if self.drop_highlight == Some(Some(row)) {
+                dc.fill_rect(row_rc, &theme.active_header_bg_brush);
             } else if (row & 1) == 1 {
                 dc.fill_rect(row_rc, &theme.alt_row_brush);
+            }
+            if self.drop_highlight == Some(Some(row)) {
+                let _p = dc.select(&theme.active_border_pen);
+                dc.draw_line(row_rc.left, row_rc.top, row_rc.right, row_rc.top);
+                dc.draw_line(
+                    row_rc.left,
+                    row_rc.bottom - 1,
+                    row_rc.right,
+                    row_rc.bottom - 1,
+                );
             }
 
             let text_y = y + theme.text_top_pad;
@@ -1620,6 +1876,7 @@ pub(crate) fn per_file_icon_path<'a>(
 }
 
 fn remap_selection(tab: &mut Tab) {
+    tab.multi_selected.clear();
     if let Some(ref name) = tab.selected_name {
         tab.selected_row = tab
             .listing
@@ -1630,6 +1887,7 @@ fn remap_selection(tab: &mut Tab) {
     {
         tab.selected_row = None;
     }
+    tab.selection_anchor = tab.selected_row;
 }
 
 fn copy_ascii_utf16(src: &[u8], dst: &mut [u16]) -> usize {

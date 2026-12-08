@@ -126,11 +126,14 @@ const MARKER: &str = ".qx-fixture";
 /// publishes it; on failure only that temp folder is removed.
 fn ensure_fixtures(root: &Path) -> Res<()> {
     std::fs::create_dir_all(root)?;
+    let mut reusable = [false; FIXTURES.len()];
     let mut conflicts = Vec::new();
-    for (name, count, _) in FIXTURES {
+    for (slot, (name, count, _)) in reusable.iter_mut().zip(FIXTURES) {
         let dir = root.join(name);
         let owned = dir.join(MARKER).is_file() && std::fs::read_dir(&dir)?.count() == count + 1;
-        if dir.exists() && !owned {
+        if owned {
+            *slot = true;
+        } else if dir.exists() {
             conflicts.push(dir.display().to_string());
         }
     }
@@ -143,11 +146,11 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         .into());
     }
     let unique = format!("{}-{}", std::process::id(), now_us());
-    for (name, count, entries) in FIXTURES {
-        let dir = root.join(name);
-        if dir.exists() {
-            continue; // owned and complete (checked above)
+    for (&reuse, (name, count, entries)) in reusable.iter().zip(FIXTURES) {
+        if reuse {
+            continue; // passed preflight as owned and complete
         }
+        let dir = root.join(name);
         let t = Instant::now();
         publish_fixture(root, name, count, entries, &unique)?;
         println!(
@@ -159,9 +162,10 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Builds `root/<name>.partial-<unique>` (created exclusively: fails if it exists), writes the
-/// marker inside, then renames it to `root/<name>` without replacing anything. On any failure
-/// removes only that temp folder; the final name and every sibling are never touched.
+/// Builds `root/<name>.partial-<unique>` (created exclusively relative to `root`'s pinned handle
+/// without `FILE_SHARE_DELETE`), writes the marker inside, then publishes it to `root/<name>` via
+/// handle-bound no-replace `FileRenameInformationEx`. On any failure, deletes ONLY the exact
+/// created folder handle relative to itself — never touching any path by name.
 fn publish_fixture(
     root: &Path,
     name: &str,
@@ -169,23 +173,40 @@ fn publish_fixture(
     entries: Entries,
     unique: &str,
 ) -> Res<()> {
-    let tmp = root.join(format!("{name}.partial-{unique}"));
-    std::fs::create_dir(&tmp)?; // fails if it exists: the folder is ours alone
+    use qx_win::file_ops::{
+        OpenAccess, ShareMode, create_relative_dir_exclusive, delete_owned_dir_tree_by_handle,
+        open_existing_dir_follow, rename_by_handle_relative,
+    };
+
+    let root_wide = qx_core::WidePath::from_os_str(root.as_os_str())?.extended_cstr()?;
+    let root_handle =
+        open_existing_dir_follow(&root_wide, OpenAccess::DirCreateWrite, ShareMode::ReadWrite)?;
+
+    let tmp_name_str = format!("{name}.partial-{unique}");
+    let tmp_name_w: Vec<u16> = tmp_name_str.encode_utf16().collect();
+    let final_name_w: Vec<u16> = name.encode_utf16().collect();
+
+    // Exclusive create (`FILE_CREATE`) pinned without `FILE_SHARE_DELETE`: nobody else can swap,
+    // rename, or delete this temp folder while we populate and publish (or clean up) it.
+    let tmp_handle = create_relative_dir_exclusive(
+        &root_handle,
+        &tmp_name_w,
+        OpenAccess::DirHoldDelete,
+        ShareMode::ReadWrite,
+    )?;
+    let tmp = root.join(&tmp_name_str);
+
     let built = make_fixture_in(&tmp, count, entries)
         .and_then(|()| {
             std::fs::File::create_new(tmp.join(MARKER))?;
             Ok(())
         })
         .and_then(|()| {
-            let wide = |p: &Path| {
-                use std::os::windows::ffi::OsStrExt;
-                qx_win::WideCString::from_utf16(&p.as_os_str().encode_wide().collect::<Vec<_>>())
-            };
-            qx_win::fs::rename_no_replace(&wide(&tmp)?, &wide(&root.join(name))?)
+            rename_by_handle_relative(&tmp_handle, &root_handle, &final_name_w, false, false)
                 .map_err(|e| format!("publishing {name}: {e}").into())
         });
     if built.is_err() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = delete_owned_dir_tree_by_handle(tmp_handle);
     }
     built
 }

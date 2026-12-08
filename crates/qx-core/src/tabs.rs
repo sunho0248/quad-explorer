@@ -25,6 +25,10 @@ pub struct Tab {
     pub error_text: Option<Vec<u16>>,
     pub selected_row: Option<usize>,
     pub selected_name: Option<Vec<u16>>,
+    /// Sorted unique row indices when > 1 row is selected; empty for 0 or 1 selected row.
+    pub multi_selected: Vec<usize>,
+    /// Anchor row for Shift+Click / Shift+Arrow range selection.
+    pub selection_anchor: Option<usize>,
     pub scroll_y: i32,
     pub last_used_seq: u64,
 }
@@ -45,8 +49,30 @@ impl Tab {
             error_text: None,
             selected_row: None,
             selected_name: None,
+            multi_selected: Vec::new(),
+            selection_anchor: None,
             scroll_y: 0,
             last_used_seq: used_seq,
+        }
+    }
+
+    /// Returns `true` if `row` is selected (either as primary selection or inside multi-selection).
+    #[inline]
+    pub fn is_row_selected(&self, row: usize) -> bool {
+        if self.multi_selected.is_empty() {
+            self.selected_row == Some(row)
+        } else {
+            self.multi_selected.binary_search(&row).is_ok()
+        }
+    }
+
+    /// Returns the number of selected rows.
+    #[inline]
+    pub fn selected_count(&self) -> usize {
+        if !self.multi_selected.is_empty() {
+            self.multi_selected.len()
+        } else {
+            usize::from(self.selected_row.is_some())
         }
     }
 
@@ -62,6 +88,8 @@ impl Tab {
         self.listing = Listing::new();
         self.view.clear();
         self.listing_loaded = false;
+        self.multi_selected.clear();
+        self.selection_anchor = None;
     }
 }
 
