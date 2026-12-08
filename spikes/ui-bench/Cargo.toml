@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["common", "bench", "win32", "egui", "slint", "fsbench"]
+
+[profile.release]
+debug = false
+strip = true

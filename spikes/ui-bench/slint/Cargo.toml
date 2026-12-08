@@ -1,0 +1,9 @@
+[package]
+name = "ui-slint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+common = { path = "../common" }
+slint = "1.19"
