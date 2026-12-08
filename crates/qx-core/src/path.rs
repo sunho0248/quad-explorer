@@ -116,6 +116,53 @@ impl WidePath {
         }
     }
 
+    /// Returns a concise UTF-16 tab label (leaf folder name, or root like `C:\` / `\\server\share`).
+    pub fn leaf_name_utf16(&self) -> Vec<u16> {
+        let root_len = root_prefix_len(&self.extended);
+        let body = &self.extended[root_len..];
+        let trimmed = body.strip_suffix(&[BACKSLASH]).unwrap_or(body);
+        if !trimmed.is_empty() {
+            let start = trimmed
+                .iter()
+                .rposition(|&c| c == BACKSLASH)
+                .map_or(0, |p| p + 1);
+            return trimmed[start..].to_vec();
+        }
+        let disp = self.display_utf16();
+        // For UNC share root `\\server\share\`, trim trailing slash for compact tab title.
+        if self.is_unc() && disp.ends_with(&[BACKSLASH]) {
+            disp[..disp.len() - 1].to_vec()
+        } else {
+            disp
+        }
+    }
+
+    /// Returns the user-facing server label for slow-network banners (`\\server` or `Z:`),
+    /// or `None` for local paths.
+    pub fn network_server_display_utf16(&self) -> Option<Vec<u16>> {
+        if let Some(rest) = self.extended.strip_prefix(&EXT_UNC_PREFIX) {
+            let end = rest
+                .iter()
+                .position(|&c| c == BACKSLASH)
+                .unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(2 + end);
+            out.push(BACKSLASH);
+            out.push(BACKSLASH);
+            out.extend_from_slice(&rest[..end]);
+            return Some(out);
+        }
+        if self.network_server_key().is_some()
+            && self.extended.starts_with(&EXT_PREFIX)
+            && self.extended.len() >= EXT_PREFIX.len() + 2
+        {
+            return Some(vec![self.extended[EXT_PREFIX.len()], COLON]);
+        }
+        None
+    }
+
     /// Lossy UTF-8 string strictly for logging and error messages (never passed back to OS APIs).
     pub fn to_lossy_utf8(&self) -> String {
         String::from_utf16_lossy(&self.display_utf16())
@@ -354,5 +401,37 @@ mod tests {
             .collect();
         let p = WidePath::from_utf16(&raw).unwrap();
         assert_eq!(p.extended, raw);
+    }
+
+    #[test]
+    fn handles_long_paths_over_260_chars_and_leaf_server_labels() {
+        let seg = "long_segment_name_0123456789_abcdef";
+        let mut s = String::from("C:");
+        for _ in 0..10 {
+            s.push('\\');
+            s.push_str(seg);
+        }
+        assert!(s.len() > 350);
+        let lp = WidePath::from_str_path(&s).unwrap();
+        assert_eq!(lp.to_lossy_utf8(), s);
+        assert!(String::from_utf16_lossy(&lp.extended).starts_with("\\\\?\\C:\\"));
+        assert_eq!(String::from_utf16_lossy(&lp.leaf_name_utf16()), seg);
+
+        let root = WidePath::from_str_path("C:\\").unwrap();
+        assert_eq!(String::from_utf16_lossy(&root.leaf_name_utf16()), "C:\\");
+        assert!(root.network_server_display_utf16().is_none());
+
+        let unc = WidePath::from_str_path("\\\\NasBox\\Media\\Movies").unwrap();
+        assert_eq!(String::from_utf16_lossy(&unc.leaf_name_utf16()), "Movies");
+        assert_eq!(
+            String::from_utf16_lossy(&unc.network_server_display_utf16().unwrap()),
+            "\\\\NasBox"
+        );
+
+        let unc_root = WidePath::from_str_path("\\\\NasBox\\Media").unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&unc_root.leaf_name_utf16()),
+            "\\\\NasBox\\Media"
+        );
     }
 }

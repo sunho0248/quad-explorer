@@ -24,6 +24,13 @@ impl Entry {
     }
 }
 
+/// Single delta update for a changed filename inside a watched directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaUpdate {
+    pub name: Vec<u16>,
+    pub stat: Option<qx_win::fs::EntryStat>,
+}
+
 /// Arena-backed folder listing holding all entries and UTF-16 names in contiguous buffers.
 #[derive(Debug, Default, Clone)]
 pub struct Listing {
@@ -126,6 +133,74 @@ impl Listing {
     pub fn non_name_bytes(&self) -> usize {
         self.entries.len() * size_of::<Entry>() + self.keys.len()
     }
+
+    /// Finds an entry's index by case-insensitive UTF-16 name match.
+    pub fn find_index_by_name(&self, name_utf16: &[u16]) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| qx_win::text::equals_ignore_case(self.name_utf16(e), name_utf16))
+    }
+
+    /// Applies a watcher delta batch of `DeltaUpdate`s:
+    /// - `Some(stat)` updates an existing entry in place or appends a new entry.
+    /// - `None` marks the entry removed and compacts the name arena so deleted bytes never leak.
+    ///
+    /// Returns `true` if any entry was added, modified, or removed.
+    pub fn apply_delta(&mut self, updates: &[DeltaUpdate]) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut removed_mask: Option<Vec<bool>> = None;
+
+        for upd in updates {
+            let existing = self.find_index_by_name(&upd.name);
+            match (existing, upd.stat) {
+                (Some(idx), Some(st)) => {
+                    if let Some(mask) = removed_mask.as_mut() {
+                        mask[idx] = false;
+                    }
+                    let e = &mut self.entries[idx];
+                    if e.size != st.size || e.mtime != st.mtime || e.attrs != st.attrs {
+                        e.size = st.size;
+                        e.mtime = st.mtime;
+                        e.attrs = st.attrs;
+                        changed = true;
+                    }
+                }
+                (None, Some(st)) => {
+                    self.push(&upd.name, st.size, st.mtime, st.attrs);
+                    if let Some(mask) = removed_mask.as_mut() {
+                        mask.push(false);
+                    }
+                    changed = true;
+                }
+                (Some(idx), None) => {
+                    let mask = removed_mask.get_or_insert_with(|| vec![false; self.entries.len()]);
+                    if !mask[idx] {
+                        mask[idx] = true;
+                        changed = true;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        if let Some(mask) = removed_mask
+            && mask.iter().any(|&r| r)
+        {
+            let kept = mask.iter().filter(|&&r| !r).count();
+            let mut compacted = Listing::with_capacity(kept, self.names.len());
+            for (i, e) in self.entries.iter().enumerate() {
+                if !mask[i] {
+                    compacted.push(self.name_utf16(e), e.size, e.mtime, e.attrs);
+                }
+            }
+            *self = compacted;
+        }
+
+        changed
+    }
 }
 
 /// Ordered index view into a `Listing` (`Vec<u32>`).
@@ -201,5 +276,48 @@ mod tests {
         let first_idx = view.entry_index(0).unwrap();
         let entry = listing.get(first_idx).unwrap();
         assert_eq!(listing.name_utf16(entry), sample_name.as_slice());
+    }
+
+    #[test]
+    fn apply_delta_adds_updates_removes_and_compacts_arena() {
+        let mut listing = Listing::new();
+        let a: Vec<u16> = "alpha.txt".encode_utf16().collect();
+        let b: Vec<u16> = "beta.txt".encode_utf16().collect();
+        let c: Vec<u16> = "gamma.txt".encode_utf16().collect();
+        listing.push(&a, 10, 100, 0x20);
+        listing.push(&b, 20, 200, 0x20);
+
+        // Update beta, add gamma, delete alpha.
+        let changed = listing.apply_delta(&[
+            DeltaUpdate {
+                name: b.clone(),
+                stat: Some(qx_win::fs::EntryStat {
+                    size: 200,
+                    mtime: 250,
+                    attrs: 0x20,
+                }),
+            },
+            DeltaUpdate {
+                name: c.clone(),
+                stat: Some(qx_win::fs::EntryStat {
+                    size: 30,
+                    mtime: 300,
+                    attrs: 0x10,
+                }),
+            },
+            DeltaUpdate {
+                name: a.clone(),
+                stat: None,
+            },
+        ]);
+        assert!(changed);
+        assert_eq!(listing.len(), 2);
+        assert!(listing.find_index_by_name(&a).is_none());
+        let b_idx = listing.find_index_by_name(&b).unwrap();
+        assert_eq!(listing.get(b_idx).unwrap().size, 200);
+        let c_idx = listing.find_index_by_name(&c).unwrap();
+        assert!(listing.get(c_idx).unwrap().is_dir());
+        // Name arena was compacted: only beta + gamma code units remain.
+        assert_eq!(listing.names.len(), b.len() + c.len());
     }
 }

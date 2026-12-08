@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use qx_win::fs::{
     DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches,
-    open_directory_for_listing,
+    open_directory_for_listing, stat_entry,
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
 
-use crate::{Error, Listing, WidePath};
+use crate::{DeltaUpdate, Error, Listing, WidePath};
 
 /// Default fixed local worker count per docs/architecture.md §2.2.
 pub const DEFAULT_IO_WORKERS: usize = 2;
@@ -285,14 +285,26 @@ pub enum LoadEvent {
         generation: u64,
         error: Error,
     },
+    /// Watcher-triggered delta stat results for specific filenames in the current folder.
+    Delta {
+        pane_id: usize,
+        generation: u64,
+        updates: Vec<DeltaUpdate>,
+    },
     /// Load was cancelled because the pane navigated away or closed.
     Cancelled { pane_id: usize, generation: u64 },
+}
+
+enum JobKind {
+    Enumerate,
+    DeltaStat(Vec<Vec<u16>>),
 }
 
 struct LoadJob {
     pane_id: usize,
     generation: u64,
     path: WidePath,
+    kind: JobKind,
     cancel: CancelToken,
 }
 
@@ -335,15 +347,15 @@ type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 type BatchHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
 
-#[cfg(test)]
-type OpenHook =
+#[cfg(any(test, feature = "test-hooks"))]
+pub type OpenHook =
     Arc<dyn Fn(&WidePath, &CancelToken) -> Option<Result<WinHandle, WinError>> + Send + Sync>;
 
 #[derive(Clone)]
 struct TestHooks {
     #[cfg(test)]
     batch_hook: Option<BatchHook>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     open_hook: Option<OpenHook>,
     max_retry_backoff: Duration,
 }
@@ -353,7 +365,7 @@ impl Default for TestHooks {
         Self {
             #[cfg(test)]
             batch_hook: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             open_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
@@ -389,6 +401,27 @@ impl IoPool {
             worker_count,
             Arc::new(notify_ui),
             TestHooks::default(),
+            OwnedThread::spawn,
+        )
+    }
+
+    /// Creates an I/O pool with a custom `OpenHook` for end-to-end stalled-network testing.
+    ///
+    /// Compiled only in tests or with the explicit `test-hooks` Cargo feature (never in default
+    /// release builds).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_open_hook(
+        worker_count: usize,
+        notify_ui: impl Fn() + Send + Sync + 'static,
+        open_hook: OpenHook,
+    ) -> Result<Self, Error> {
+        Self::build(
+            worker_count,
+            Arc::new(notify_ui),
+            TestHooks {
+                open_hook: Some(open_hook),
+                ..TestHooks::default()
+            },
             OwnedThread::spawn,
         )
     }
@@ -473,15 +506,37 @@ impl IoPool {
     /// worker per server, capped at `MAX_NETWORK_WORKERS` across distinct servers) so one stalled
     /// server can never exhaust all network slots or block local folders.
     pub fn submit(&self, pane_id: usize, generation: u64, path: WidePath) -> CancelToken {
+        self.submit_kind(pane_id, generation, path, JobKind::Enumerate)
+    }
+
+    /// Queues a watcher-driven delta stat batch for `names` inside `dir_path` on the I/O pool.
+    pub fn submit_delta(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        dir_path: WidePath,
+        names: Vec<Vec<u16>>,
+    ) -> CancelToken {
+        self.submit_kind(pane_id, generation, dir_path, JobKind::DeltaStat(names))
+    }
+
+    fn submit_kind(
+        &self,
+        pane_id: usize,
+        generation: u64,
+        path: WidePath,
+        kind: JobKind,
+    ) -> CancelToken {
         let cancel = CancelToken::with_max_retry_backoff(self.hooks.max_retry_backoff);
         if let Some(server_key) = path.network_server_key() {
-            self.submit_network(pane_id, generation, path, cancel.clone(), server_key);
+            self.submit_network(pane_id, generation, path, kind, cancel.clone(), server_key);
             return cancel;
         }
         let job = LoadJob {
             pane_id,
             generation,
             path,
+            kind,
             cancel: cancel.clone(),
         };
         let mut guard = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,6 +599,7 @@ impl IoPool {
         pane_id: usize,
         generation: u64,
         path: WidePath,
+        kind: JobKind,
         cancel: CancelToken,
         server_key: Vec<u16>,
     ) {
@@ -569,9 +625,17 @@ impl IoPool {
                 pane_id,
                 generation,
                 path,
+                kind,
                 cancel,
             };
             if let Some(slot) = existing.pending.iter_mut().find(|j| j.pane_id == pane_id) {
+                // Never let a watcher delta overwrite a full folder enumeration for the same pane.
+                if matches!(slot.kind, JobKind::Enumerate)
+                    && matches!(new_job.kind, JobKind::DeltaStat(_))
+                {
+                    drop(entries);
+                    return;
+                }
                 dropped.push(std::mem::replace(slot, new_job));
             } else {
                 existing.pending.push_back(new_job);
@@ -624,6 +688,7 @@ impl IoPool {
             pane_id,
             generation,
             path,
+            kind,
             cancel: cancel.clone(),
         };
 
@@ -904,7 +969,7 @@ fn open_dir_with_hooks(
     cancel: &CancelToken,
     hooks: &TestHooks,
 ) -> Result<WinHandle, WinError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(ref open_hook) = hooks.open_hook
         && let Some(res) = open_hook(path, cancel)
     {
@@ -913,6 +978,33 @@ fn open_dir_with_hooks(
     let _ = (cancel, hooks);
     let ext_cstr = path.extended_cstr().map_err(|_| WinError(87))?;
     open_directory_for_listing(&ext_cstr)
+}
+
+/// Builds a test `OpenHook` that stalls directory opens to `\\<server_name>\...` in a real
+/// blocking Win32 `ReadFile` on an anonymous pipe (interruptible via `CancelSynchronousIo`), or
+/// in an uninterruptible wait when `uninterruptible` is true (to exercise bounded shutdown detach).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn make_stalled_unc_hook(server_name: &str, uninterruptible: bool) -> OpenHook {
+    let target_key: Vec<u16> = server_name.to_ascii_lowercase().encode_utf16().collect();
+    Arc::new(move |path, _cancel| {
+        if path.network_server_key().as_deref() != Some(target_key.as_slice()) {
+            return None;
+        }
+        if uninterruptible {
+            // Uninterruptible kernel/sleep stall to verify bounded shutdown detaches promptly.
+            std::thread::sleep(Duration::from_secs(30));
+            return Some(Err(WinError(995)));
+        }
+        // Real Win32 blocking kernel read on an open pipe whose write end is never written to.
+        // Only `CancelSynchronousIo` wakes this call (returning `ERROR_OPERATION_ABORTED`).
+        match qx_win::handle::create_blocking_pipe() {
+            Ok((read_end, _write_end)) => match read_end.read_one_byte() {
+                Ok(_) => Some(Err(WinError(995))),
+                Err(e) => Some(Err(e)),
+            },
+            Err(e) => Some(Err(e)),
+        }
+    })
 }
 
 fn execute_job(
@@ -945,6 +1037,37 @@ fn execute_job(
                 generation: job.generation,
             },
         );
+        return;
+    }
+
+    if let JobKind::DeltaStat(names) = job.kind {
+        let mut updates = Vec::with_capacity(names.len());
+        for name in names {
+            if job.cancel.is_cancelled() {
+                return;
+            }
+            let child = job.path.join_child(&name);
+            let Ok(ext) = child.extended_cstr() else {
+                continue;
+            };
+            match stat_entry(&ext) {
+                Ok(stat) => updates.push(DeltaUpdate { name, stat }),
+                Err(e) => {
+                    log::debug!("delta stat failed for '{}': {e}", child.to_lossy_utf8());
+                }
+            }
+        }
+        if !job.cancel.is_cancelled() && !updates.is_empty() {
+            send_event(
+                tx,
+                notify_ui,
+                LoadEvent::Delta {
+                    pane_id: job.pane_id,
+                    generation: job.generation,
+                    updates,
+                },
+            );
+        }
         return;
     }
 
@@ -1111,8 +1234,12 @@ mod tests {
 
     struct TempDir(PathBuf);
 
-    /// Serializes tests that assert process-wide debug resource counters or OS handle counts.
-    static IO_COUNTER_LOCK: Mutex<()> = Mutex::new(());
+    /// Uses the crate-wide `TEST_COUNTER_LOCK` so `io_pool` and `watcher` counter tests never race.
+    fn lock_counters() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     impl TempDir {
         fn create(prefix: &str) -> Self {
@@ -1159,7 +1286,7 @@ mod tests {
 
     #[test]
     fn cancelling_big_folder_load_stops_old_job_and_completes_new_folder() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let big_dir = TempDir::create("qx-cancel-big");
@@ -1251,7 +1378,7 @@ mod tests {
     ///    healthy server succeeds immediately.
     #[test]
     fn cancel_right_before_blocking_kernel_io_stays_armed_and_frees_network_slots() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let healthy_dir = TempDir::create("qx-healthy-unc-target");
@@ -1392,7 +1519,7 @@ mod tests {
     /// - 4 distinct stalled servers reach the 4-worker cap and a 5th distinct server fails fast.
     #[test]
     fn repeated_cancels_on_one_stalled_server_never_block_other_healthy_server() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
 
         let healthy_dir = TempDir::create("qx-per-server-healthy");
         for i in 0..7usize {
@@ -1534,7 +1661,7 @@ mod tests {
     /// dropping B's request, and only replace a pending request when superseded by the SAME pane.
     #[test]
     fn multiple_panes_on_same_server_all_receive_their_own_listings() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let dir_a = TempDir::create("qx-same-srv-a");
@@ -1656,7 +1783,7 @@ mod tests {
     /// baseline.
     #[test]
     fn completed_unc_workers_reap_immediately_while_pool_stays_alive() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
 
         let dir = TempDir::create("qx-unc-reap");
         for i in 0..12usize {
@@ -1731,7 +1858,7 @@ mod tests {
 
     #[test]
     fn cancel_before_open_does_not_affect_next_job_and_stalled_unc_never_blocks_local_load() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let local_dir = TempDir::create("qx-local-fast");
@@ -1808,6 +1935,7 @@ mod tests {
                     pane_id: 0,
                     generation: 2,
                     path: local_path.clone(),
+                    kind: JobKind::Enumerate,
                     cancel: precancelled,
                 });
                 pool.queue.wake.notify_one();
@@ -1860,7 +1988,7 @@ mod tests {
 
     #[test]
     fn shutdown_does_not_hang_on_uninterruptible_drive_letter_or_unc_worker() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let drive_path = WidePath::from_str_path("C:\\").unwrap();
         let unc_path = WidePath::from_str_path("\\\\dead-server\\share").unwrap();
         let entered = Arc::new(AtomicUsize::new(0));
@@ -1912,7 +2040,7 @@ mod tests {
 
     #[test]
     fn spawn_failure_shuts_down_started_workers_and_restores_counters() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let spawned = AtomicUsize::new(0);
@@ -1937,7 +2065,7 @@ mod tests {
 
     #[test]
     fn repeated_folder_loads_return_handle_and_thread_counters_to_baseline() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let dir = TempDir::create("qx-load-repeat");
         for i in 0..50usize {
             let _ = std::fs::File::create_new(dir.0.join(format!("item_{i:02}.dat"))).unwrap();
@@ -1970,7 +2098,7 @@ mod tests {
     /// and the last reopened pane's request completes once the first job is released.
     #[test]
     fn closing_and_reopening_panes_on_stalled_server_bounds_pending_queue() {
-        let _lock = IO_COUNTER_LOCK.lock().unwrap();
+        let _lock = lock_counters();
         let before = qx_win::LiveCounters::snapshot();
 
         let dir = TempDir::create("qx-reopen-stalled");
