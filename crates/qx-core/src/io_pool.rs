@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use qx_win::fs::{
-    DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches,
+    DIR_BUFFER_U64_LEN, DirBatchEvent, EnumStatus, enumerate_directory_batches, final_path_of,
     open_directory_for_listing, open_directory_for_watch, stat_entry_with_name,
 };
 use qx_win::{OwnedThread, WinError, WinHandle};
@@ -383,6 +383,10 @@ pub type OpenHook =
 #[cfg(any(test, feature = "test-hooks"))]
 pub type DeltaStatHook = Arc<dyn Fn(usize, u64, u64) + Send + Sync>;
 
+/// Replaces the local-volume decision for an opened folder; gets the handle's final path.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type LocalHook = Arc<dyn Fn(&[u16]) -> Option<bool> + Send + Sync>;
+
 /// Optional hooks for deterministic debug/test control of opens, watch opens, deltas, and batches.
 /// Never compiled in release builds (enforced by `compile_error!`).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -392,6 +396,7 @@ pub struct IoTestHooks {
     pub open_hook: Option<OpenHook>,
     pub watch_open_hook: Option<WatchOpenHook>,
     pub delta_stat_hook: Option<DeltaStatHook>,
+    pub local_hook: Option<LocalHook>,
 }
 
 #[derive(Clone)]
@@ -404,6 +409,8 @@ struct TestHooks {
     watch_open_hook: Option<WatchOpenHook>,
     #[cfg(any(test, feature = "test-hooks"))]
     delta_stat_hook: Option<DeltaStatHook>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    local_hook: Option<LocalHook>,
     max_retry_backoff: Duration,
 }
 
@@ -418,6 +425,8 @@ impl Default for TestHooks {
             watch_open_hook: None,
             #[cfg(any(test, feature = "test-hooks"))]
             delta_stat_hook: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            local_hook: None,
             max_retry_backoff: CANCEL_RETRY_MAX_BACKOFF,
         }
     }
@@ -481,6 +490,7 @@ impl IoPool {
                 open_hook: hooks.open_hook,
                 watch_open_hook: hooks.watch_open_hook,
                 delta_stat_hook: hooks.delta_stat_hook,
+                local_hook: hooks.local_hook,
                 ..TestHooks::default()
             },
             OwnedThread::spawn,
@@ -1289,6 +1299,17 @@ fn open_watch_dir_with_hooks(path: &WidePath, hooks: &TestHooks) -> Result<WinHa
     open_directory_for_watch(&ext_cstr)
 }
 
+/// Whether the opened folder really lives on a local volume (links resolved); `None` if unknown.
+fn folder_is_local(dir: &WinHandle, hooks: &TestHooks) -> Option<bool> {
+    let final_path = final_path_of(dir).ok()?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(ref hook) = hooks.local_hook {
+        return hook(&final_path);
+    }
+    let _ = hooks;
+    crate::path::final_path_is_local(&final_path)
+}
+
 fn open_dir_with_hooks(
     path: &WidePath,
     cancel: &CancelToken,
@@ -1516,6 +1537,8 @@ fn execute_job(
     }
 
     let mut chunk = Listing::new();
+    // Rides on the first chunk to reach the UI (later chunks only extend it).
+    chunk.local = folder_is_local(&dir_handle, hooks);
     let mut total_entries = 0usize;
     let mut streamed = false;
     let start = Instant::now();

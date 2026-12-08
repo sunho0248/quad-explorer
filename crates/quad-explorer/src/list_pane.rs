@@ -1321,8 +1321,6 @@ impl Pane {
         let w = self.client_w;
         let [name_col, size_col, date_col, type_col] = column_layout(w, theme);
         let name_left = name_col.left + theme.icon_size + theme.pad_x / 2;
-        // Per-file icons only for local folders (§3.1); checked once per paint.
-        let local = !tab.path.is_network();
         let mut full_path: Vec<u16> = Vec::new();
 
         let _font = dc.select(&theme.font);
@@ -1359,17 +1357,7 @@ impl Pane {
             let is_dir = entry.is_dir();
             let name = tab.listing.name_utf16(entry);
 
-            let path_arg = if local && crate::icons::per_file_icon_allowed(name, entry.attrs) {
-                full_path.clear();
-                full_path.extend_from_slice(&tab.path_display);
-                if full_path.last() != Some(&u16::from(b'\\')) {
-                    full_path.push(u16::from(b'\\'));
-                }
-                full_path.extend_from_slice(name);
-                Some(full_path.as_slice())
-            } else {
-                None
-            };
+            let path_arg = per_file_icon_path(tab, name, entry.attrs, &mut full_path);
             let icon_y = y + (row_h - theme.icon_size) / 2;
             match icons.row_icon(name, entry.attrs, path_arg) {
                 RowIcon::System(list, index) => list.draw(dc, index, name_col.left, icon_y),
@@ -1607,6 +1595,25 @@ pub fn compute_nav_rects_from_metrics(client_w: i32, metrics: NavBarMetrics) -> 
         address_edit,
         status,
     }
+}
+
+/// Full path for a per-file icon lookup, or `None` to use the type icon. Per-file icons only for
+/// folders the I/O worker confirmed are on a local volume (§3.1), never when unknown.
+pub(crate) fn per_file_icon_path<'a>(
+    tab: &Tab,
+    name: &[u16],
+    attrs: u32,
+    buf: &'a mut Vec<u16>,
+) -> Option<&'a [u16]> {
+    (tab.listing.local == Some(true) && crate::icons::per_file_icon_allowed(name, attrs))
+        .then_some(())?;
+    buf.clear();
+    buf.extend_from_slice(&tab.path_display);
+    if buf.last() != Some(&u16::from(b'\\')) {
+        buf.push(u16::from(b'\\'));
+    }
+    buf.extend_from_slice(name);
+    Some(buf.as_slice())
 }
 
 fn remap_selection(tab: &mut Tab) {

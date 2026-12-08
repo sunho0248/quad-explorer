@@ -307,6 +307,20 @@ impl WidePath {
     }
 }
 
+/// Decides from a handle's final path (links resolved, see `qx_win::fs::final_path_of`) whether the
+/// folder lives on a local volume: `\\?\UNC\...` is remote, `\\?\X:\...` is local unless `X:` is a
+/// remote drive, and anything else is unknown (`None`).
+pub fn final_path_is_local(final_path: &[u16]) -> Option<bool> {
+    if final_path.starts_with(&EXT_UNC_PREFIX) {
+        return Some(false);
+    }
+    if !is_drive_letter_extended(final_path) {
+        return None;
+    }
+    let root = WideCString::from_utf16(&[final_path[EXT_PREFIX.len()], COLON, BACKSLASH]).ok()?;
+    Some(!qx_win::fs::is_remote_drive_root(&root))
+}
+
 /// Returns `true` if `ext` is an extended drive-letter path (`\\?\X:` or `\\?\X:\...`).
 fn is_drive_letter_extended(ext: &[u16]) -> bool {
     if !ext.starts_with(&EXT_PREFIX) || ext.len() < EXT_PREFIX.len() + 2 {
@@ -443,6 +457,18 @@ fn normalize_trailing_sep(mut ext: Vec<u16>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_path_decides_local_volume() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(
+            final_path_is_local(&w(r"\\?\UNC\srv\share\dir")),
+            Some(false)
+        );
+        assert_eq!(final_path_is_local(&w(r"\\?\C:\Windows")), Some(true));
+        assert_eq!(final_path_is_local(&w(r"\\?\Volume{0}\dir")), None);
+        assert_eq!(final_path_is_local(&w(r"C:\Windows")), None);
+    }
 
     #[test]
     fn converts_local_and_unc_paths_to_extended_and_display() {

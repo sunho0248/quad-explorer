@@ -72,13 +72,16 @@ pub enum UiaHit {
 pub trait UiaListSource: Sync + 'static {
     fn list(&self, hwnd: isize) -> Option<UiaList>;
     fn row(&self, hwnd: isize, row: usize) -> Option<UiaRow>;
+    /// Current row of `item`, or `None` if it is gone (other load generation, removed, renamed).
+    fn row_of_item(&self, hwnd: isize, item: &UiaItem) -> Option<usize>;
     fn columns(&self, hwnd: isize) -> Option<[UiaColumn; COLUMNS]>;
     fn hit_test(&self, hwnd: isize, screen_x: i32, screen_y: i32) -> Option<UiaHit>;
     /// Selects (and focuses) `row`, or clears the selection.
     fn select(&self, hwnd: isize, row: Option<usize>);
     /// Opens `item`, last seen at `row` (asynchronously: the app must check `item` again before
-    /// it activates anything, and do nothing if it is gone).
-    fn invoke(&self, hwnd: isize, row: usize, item: UiaItem);
+    /// it activates anything, and do nothing if it is gone). Returns `false` if the request was
+    /// not accepted (for example one is already pending).
+    fn invoke(&self, hwnd: isize, row: usize, item: UiaItem) -> bool;
     fn scroll_into_view(&self, hwnd: isize, row: usize);
     /// Sorts by `column` (header item Invoke).
     fn sort(&self, hwnd: isize, column: usize);
@@ -220,11 +223,67 @@ fn header_item_el(ctx: Ctx, col: usize) -> IRawElementProviderSimple {
     HeaderItemElement { ctx, col }.into()
 }
 fn row_el(ctx: Ctx, row: usize) -> IRawElementProviderSimple {
-    let item = ctx.src.row(ctx.hwnd, row).map(|r| r.item);
-    RowElement { ctx, row, item }.into()
+    RowElement {
+        at: Pinned::at(ctx, row),
+    }
+    .into()
 }
 fn cell_el(ctx: Ctx, row: usize, col: usize) -> IRawElementProviderSimple {
-    CellElement { ctx, row, col }.into()
+    CellElement {
+        at: Pinned::at(ctx, row),
+        col,
+    }
+    .into()
+}
+
+/// The list item a row or cell provider stands for, captured when it was created. Every call
+/// resolves it again: if the item moved (sort, streamed batch, watcher update) the provider
+/// follows it to its current row; if it is gone, the call fails with
+/// `UIA_E_ELEMENTNOTAVAILABLE`. It never acts on whatever other item now sits in the old row.
+struct Pinned {
+    ctx: Ctx,
+    item: Option<UiaItem>,
+    /// Last known row: checked first, so an unmoved item resolves in O(1).
+    hint: std::sync::atomic::AtomicUsize,
+}
+
+impl Pinned {
+    fn at(ctx: Ctx, row: usize) -> Self {
+        Self {
+            ctx,
+            item: ctx.src.row(ctx.hwnd, row).map(|r| r.item),
+            hint: std::sync::atomic::AtomicUsize::new(row),
+        }
+    }
+
+    fn same(&self) -> Self {
+        Self {
+            ctx: self.ctx,
+            item: self.item.clone(),
+            hint: std::sync::atomic::AtomicUsize::new(self.hint()),
+        }
+    }
+
+    fn hint(&self) -> usize {
+        self.hint.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The item's current row index and data.
+    fn resolve(&self) -> Result<(usize, UiaRow)> {
+        let item = self.item.as_ref().ok_or_else(gone)?;
+        let (src, hwnd) = (self.ctx.src, self.ctx.hwnd);
+        let hint = self.hint();
+        if let Some(row) = src.row(hwnd, hint).filter(|r| &r.item == item) {
+            return Ok((hint, row));
+        }
+        let at = src.row_of_item(hwnd, item).ok_or_else(gone)?;
+        let row = src
+            .row(hwnd, at)
+            .filter(|r| &r.item == item)
+            .ok_or_else(gone)?;
+        self.hint.store(at, std::sync::atomic::Ordering::Relaxed);
+        Ok((at, row))
+    }
 }
 
 const OPTIONS: ProviderOptions =
@@ -523,22 +582,7 @@ impl IInvokeProvider_Impl for HeaderItemElement_Impl {
     Agile = false
 )]
 struct RowElement {
-    ctx: Ctx,
-    row: usize,
-    /// The item this provider was created for (`None` if the row did not exist).
-    item: Option<UiaItem>,
-}
-
-impl RowElement {
-    /// The row's current data, or `UIA_E_ELEMENTNOTAVAILABLE` if another item (or none) now
-    /// sits in it.
-    fn current(&self) -> Result<UiaRow> {
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
-        if self.item.as_ref() != Some(&row.item) {
-            return Err(gone());
-        }
-        Ok(row)
-    }
+    at: Pinned,
 }
 
 impl IRawElementProviderSimple_Impl for RowElement_Impl {
@@ -556,17 +600,16 @@ impl IRawElementProviderSimple_Impl for RowElement_Impl {
         Err(Error::empty())
     }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let ctx = self.at.ctx;
+        let (r, row) = self.at.resolve()?;
+        let list = ctx.src.list(ctx.hwnd).ok_or_else(gone)?;
         Ok(match id {
             UIA_ControlTypePropertyId => var_i32(UIA_ListItemControlTypeId.0),
             UIA_NamePropertyId => var_str(&row.name),
             UIA_IsKeyboardFocusablePropertyId => var_bool(true),
-            UIA_HasKeyboardFocusPropertyId => {
-                var_bool(list.has_focus && list.selected == Some(self.row))
-            }
+            UIA_HasKeyboardFocusPropertyId => var_bool(list.has_focus && list.selected == Some(r)),
             UIA_IsOffscreenPropertyId => var_bool(row.rect.is_none()),
-            UIA_PositionInSetPropertyId => var_i32(i32::try_from(self.row + 1).unwrap_or(i32::MAX)),
+            UIA_PositionInSetPropertyId => var_i32(i32::try_from(r + 1).unwrap_or(i32::MAX)),
             UIA_SizeOfSetPropertyId => var_i32(i32::try_from(list.rows).unwrap_or(i32::MAX)),
             _ => VARIANT::default(),
         })
@@ -578,81 +621,90 @@ impl IRawElementProviderSimple_Impl for RowElement_Impl {
 
 impl IRawElementProviderFragment_Impl for RowElement_Impl {
     fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
-        if self.row >= rows {
-            return Err(gone());
-        }
-        match dir {
-            NavigateDirection_Parent => frag(list_el(self.ctx)),
-            NavigateDirection_NextSibling if self.row + 1 < rows => {
-                frag(row_el(self.ctx, self.row + 1))
+        let ctx = self.at.ctx;
+        let (r, _) = self.at.resolve()?;
+        let rows = ctx.src.list(ctx.hwnd).ok_or_else(gone)?.rows;
+        let cell = |col| -> IRawElementProviderSimple {
+            CellElement {
+                at: self.at.same(),
+                col,
             }
-            NavigateDirection_PreviousSibling if self.row == 0 => frag(header_el(self.ctx)),
-            NavigateDirection_PreviousSibling => frag(row_el(self.ctx, self.row - 1)),
-            NavigateDirection_FirstChild => frag(cell_el(self.ctx, self.row, 0)),
-            NavigateDirection_LastChild => frag(cell_el(self.ctx, self.row, COLUMNS - 1)),
+            .into()
+        };
+        match dir {
+            NavigateDirection_Parent => frag(list_el(ctx)),
+            NavigateDirection_NextSibling if r + 1 < rows => frag(row_el(ctx, r + 1)),
+            NavigateDirection_PreviousSibling if r == 0 => frag(header_el(ctx)),
+            NavigateDirection_PreviousSibling => frag(row_el(ctx, r - 1)),
+            NavigateDirection_FirstChild => frag(cell(0)),
+            NavigateDirection_LastChild => frag(cell(COLUMNS - 1)),
             _ => Err(Error::empty()),
         }
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        runtime_id(&[3, i32::try_from(self.row).unwrap_or(i32::MAX)])
+        let (r, _) = self.at.resolve()?;
+        runtime_id(&[3, i32::try_from(r).unwrap_or(i32::MAX)])
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let (_, row) = self.at.resolve()?;
         Ok(to_uia_rect(row.rect))
     }
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
         Ok(core::ptr::null_mut())
     }
     fn SetFocus(&self) -> Result<()> {
-        self.current()?;
-        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        let (r, _) = self.at.resolve()?;
+        self.at.ctx.src.select(self.at.ctx.hwnd, Some(r));
         Ok(())
     }
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
-        list_el(self.ctx).cast()
+        list_el(self.at.ctx).cast()
     }
 }
 
 impl ISelectionItemProvider_Impl for RowElement_Impl {
     fn Select(&self) -> Result<()> {
-        self.current()?;
-        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        let (r, _) = self.at.resolve()?;
+        self.at.ctx.src.select(self.at.ctx.hwnd, Some(r));
         Ok(())
     }
     fn AddToSelection(&self) -> Result<()> {
-        self.current()?;
-        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
-        Ok(())
+        self.Select()
     }
     fn RemoveFromSelection(&self) -> Result<()> {
-        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
-        if list.selected == Some(self.row) {
-            self.ctx.src.select(self.ctx.hwnd, None);
+        let ctx = self.at.ctx;
+        let (r, _) = self.at.resolve()?;
+        let list = ctx.src.list(ctx.hwnd).ok_or_else(gone)?;
+        if list.selected == Some(r) {
+            ctx.src.select(ctx.hwnd, None);
         }
         Ok(())
     }
     fn IsSelected(&self) -> Result<windows::core::BOOL> {
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let (_, row) = self.at.resolve()?;
         Ok(row.selected.into())
     }
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
-        Ok(list_el(self.ctx))
+        Ok(list_el(self.at.ctx))
     }
 }
 
 impl IInvokeProvider_Impl for RowElement_Impl {
     fn Invoke(&self) -> Result<()> {
-        let row = self.current()?;
-        self.ctx.src.invoke(self.ctx.hwnd, self.row, row.item);
+        let (r, row) = self.at.resolve()?;
+        if !self.at.ctx.src.invoke(self.at.ctx.hwnd, r, row.item) {
+            return Err(Error::from_hresult(windows::core::HRESULT(
+                UIA_E_INVALIDOPERATION as i32,
+            )));
+        }
         Ok(())
     }
 }
 
 impl IScrollItemProvider_Impl for RowElement_Impl {
     fn ScrollIntoView(&self) -> Result<()> {
-        self.current()?;
-        self.ctx.src.scroll_into_view(self.ctx.hwnd, self.row);
+        let (r, _) = self.at.resolve()?;
+        self.at.ctx.src.scroll_into_view(self.at.ctx.hwnd, r);
         Ok(())
     }
 }
@@ -668,8 +720,7 @@ impl IScrollItemProvider_Impl for RowElement_Impl {
     Agile = false
 )]
 struct CellElement {
-    ctx: Ctx,
-    row: usize,
+    at: Pinned,
     col: usize,
 }
 
@@ -685,7 +736,7 @@ impl IRawElementProviderSimple_Impl for CellElement_Impl {
         Err(Error::empty())
     }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let (_, row) = self.at.resolve()?;
         let text = row.cells.get(self.col).ok_or_else(gone)?;
         Ok(match id {
             UIA_ControlTypePropertyId => var_i32(UIA_TextControlTypeId.0),
@@ -701,27 +752,30 @@ impl IRawElementProviderSimple_Impl for CellElement_Impl {
 
 impl IRawElementProviderFragment_Impl for CellElement_Impl {
     fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        self.at.resolve()?;
+        let cell = |col| -> IRawElementProviderSimple {
+            CellElement {
+                at: self.at.same(),
+                col,
+            }
+            .into()
+        };
         match dir {
-            NavigateDirection_Parent => frag(row_el(self.ctx, self.row)),
-            NavigateDirection_NextSibling if self.col + 1 < COLUMNS => {
-                frag(cell_el(self.ctx, self.row, self.col + 1))
-            }
-            NavigateDirection_PreviousSibling if self.col > 0 => {
-                frag(cell_el(self.ctx, self.row, self.col - 1))
-            }
+            // The parent is the row of the SAME item, wherever it is now.
+            NavigateDirection_Parent => frag(RowElement { at: self.at.same() }.into()),
+            NavigateDirection_NextSibling if self.col + 1 < COLUMNS => frag(cell(self.col + 1)),
+            NavigateDirection_PreviousSibling if self.col > 0 => frag(cell(self.col - 1)),
             _ => Err(Error::empty()),
         }
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        runtime_id(&[
-            4,
-            i32::try_from(self.row).unwrap_or(i32::MAX),
-            self.col as i32,
-        ])
+        let (r, _) = self.at.resolve()?;
+        runtime_id(&[4, i32::try_from(r).unwrap_or(i32::MAX), self.col as i32])
     }
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
-        let cols = self.ctx.src.columns(self.ctx.hwnd).ok_or_else(gone)?;
+        let ctx = self.at.ctx;
+        let (_, row) = self.at.resolve()?;
+        let cols = ctx.src.columns(ctx.hwnd).ok_or_else(gone)?;
         Ok(to_uia_rect(row.rect.and_then(|r| {
             cols.get(self.col).map(|c| RECT {
                 left: c.rect.left,
@@ -735,17 +789,19 @@ impl IRawElementProviderFragment_Impl for CellElement_Impl {
         Ok(core::ptr::null_mut())
     }
     fn SetFocus(&self) -> Result<()> {
-        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        let (r, _) = self.at.resolve()?;
+        self.at.ctx.src.select(self.at.ctx.hwnd, Some(r));
         Ok(())
     }
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
-        list_el(self.ctx).cast()
+        list_el(self.at.ctx).cast()
     }
 }
 
 impl IGridItemProvider_Impl for CellElement_Impl {
     fn Row(&self) -> Result<i32> {
-        Ok(i32::try_from(self.row).unwrap_or(i32::MAX))
+        let (r, _) = self.at.resolve()?;
+        Ok(i32::try_from(r).unwrap_or(i32::MAX))
     }
     fn Column(&self) -> Result<i32> {
         Ok(self.col as i32)
@@ -757,7 +813,7 @@ impl IGridItemProvider_Impl for CellElement_Impl {
         Ok(1)
     }
     fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
-        Ok(list_el(self.ctx))
+        Ok(list_el(self.at.ctx))
     }
 }
 
@@ -766,7 +822,7 @@ impl ITableItemProvider_Impl for CellElement_Impl {
         provider_array(&[])
     }
     fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
-        provider_array(&[header_item_el(self.ctx, self.col)])
+        provider_array(&[header_item_el(self.at.ctx, self.col)])
     }
 }
 

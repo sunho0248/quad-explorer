@@ -2004,11 +2004,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 // Activate only the item the provider named, wherever it sits now, and only in
                 // the same load; a reload or a removed item cancels the request.
                 let item = pane.uia_invoke.take()?;
-                (item.generation == pane.generation).then_some(())?;
-                let entry = pane.listing().find_index_by_name(&item.name)?;
-                let e = pane.listing().get(entry)?;
-                (pane.listing().name_utf16(e) == item.name.as_slice()).then_some(())?;
-                let row = pane.view().row_of_entry(entry)?;
+                let row = uia_row_of_item(pane, &item)?;
                 let sync = pane.select_row(Some(row), &app.theme);
                 Some((main_hwnd, pane.id, row, sync))
             });
@@ -2354,6 +2350,16 @@ fn with_pane<R>(hwnd: isize, f: impl FnOnce(&mut App, usize) -> Option<R>) -> Op
     .flatten()
 }
 
+/// Current row of a UIA item in `pane`: same load generation and an entry with exactly that
+/// name. `None` once it is gone.
+fn uia_row_of_item(pane: &Pane, item: &qx_win::uia::UiaItem) -> Option<usize> {
+    (item.generation == pane.generation).then_some(())?;
+    let entry = pane.listing().find_index_by_name(&item.name)?;
+    let e = pane.listing().get(entry)?;
+    (pane.listing().name_utf16(e) == item.name.as_slice()).then_some(())?;
+    pane.view().row_of_entry(entry)
+}
+
 fn pane_hwnd(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
 }
@@ -2494,14 +2500,21 @@ impl qx_win::uia::UiaListSource for AppUia {
         invalidate_rect(pane_hwnd(hwnd), None);
     }
 
-    fn invoke(&self, hwnd: isize, _row: usize, item: qx_win::uia::UiaItem) {
+    fn row_of_item(&self, hwnd: isize, item: &qx_win::uia::UiaItem) -> Option<usize> {
+        with_pane(hwnd, |app, idx| uia_row_of_item(&app.panes[idx], item))
+    }
+
+    fn invoke(&self, hwnd: isize, _row: usize, item: qx_win::uia::UiaItem) -> bool {
+        // One request at a time: a second Invoke before the first is dispatched is rejected
+        // instead of silently replacing it.
         let stored = with_pane(hwnd, |app, idx| {
-            app.panes[idx].uia_invoke = Some(item);
-            Some(())
+            let slot = &mut app.panes[idx].uia_invoke;
+            slot.is_none().then(|| *slot = Some(item))
         });
         if stored.is_some() {
             post_message(pane_hwnd(hwnd), WM_APP_UIA_INVOKE, WPARAM(0), LPARAM(0));
         }
+        stored.is_some()
     }
 
     fn scroll_into_view(&self, hwnd: isize, row: usize) {
@@ -4023,21 +4036,12 @@ mod tests {
         qx_win::uia::disconnect_all();
     }
 
-    /// A row provider obtained before a re-sort must not open the item that moved into its row:
-    /// its Invoke fails with UIA_E_ELEMENTNOTAVAILABLE. A fresh provider opens its own item,
-    /// and a request whose generation or item no longer matches activates nothing.
-    #[test]
-    fn uia_invoke_after_reorder_opens_the_original_item_or_fails() {
-        use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        };
-        use windows::Win32::UI::Accessibility::*;
-
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _com = ComInit::sta().unwrap();
-        let dir = TempDir::create("qx-uia-invoke", 0);
-        std::fs::create_dir(dir.0.join("b_dir")).unwrap();
-        std::fs::create_dir(dir.0.join("c_dir")).unwrap();
+    /// Opens a single-pane window on a fresh folder holding the folders `names`.
+    fn uia_test_window(tag: &str, names: &[&str]) -> (TempDir, OwnedWindow, isize) {
+        let dir = TempDir::create(tag, 0);
+        for n in names {
+            std::fs::create_dir(dir.0.join(n)).unwrap();
+        }
         let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
         let main_win = create_main_window(
             StartupConfig {
@@ -4049,19 +4053,38 @@ mod tests {
             true,
         )
         .unwrap();
-        let ready = || {
+        let want = names.len();
+        assert!(wait_until(Duration::from_secs(5), || {
             APP.with_borrow(|s| {
                 s.as_ref()
-                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 2)
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == want)
             })
-        };
-        assert!(wait_until(Duration::from_secs(5), ready));
+        }));
         let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
-        let pane_path = || {
-            APP.with_borrow(|s| {
-                String::from_utf16_lossy(&s.as_ref().unwrap().panes[0].active_tab().path_display)
-            })
+        (dir, main_win, pane_hwnd)
+    }
+
+    fn pane0_path() -> String {
+        APP.with_borrow(|s| {
+            String::from_utf16_lossy(&s.as_ref().unwrap().panes[0].active_tab().path_display)
+        })
+    }
+
+    /// Row and cell providers kept from before a re-sort stay bound to THEIR item (A = b_dir):
+    /// after B (c_dir) moves into A's old row they never report B's name, leave B selected and
+    /// unopened, and the old cell's focus and its parent's Invoke act on A, not B. Once A's load is gone (the pane
+    /// navigated), the old providers fail with UIA_E_ELEMENTNOTAVAILABLE. Requests whose
+    /// generation or item no longer match activate nothing.
+    #[test]
+    fn uia_invoke_after_reorder_opens_the_original_item_or_fails() {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         };
+        use windows::Win32::UI::Accessibility::*;
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let (_dir, main_win, pane_hwnd) = uia_test_window("qx-uia-invoke", &["b_dir", "c_dir"]);
 
         // Stale requests straight to the source: wrong generation, then an item that is gone.
         let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
@@ -4076,28 +4099,46 @@ mod tests {
                 name: "gone_dir".encode_utf16().collect(),
             },
         ] {
-            qx_win::uia::UiaListSource::invoke(&UIA_SOURCE, pane_hwnd, 0, item);
+            assert!(qx_win::uia::UiaListSource::invoke(
+                &UIA_SOURCE,
+                pane_hwnd,
+                0,
+                item
+            ));
             pump_pending_messages();
             assert!(
-                !pane_path().ends_with("_dir"),
+                !pane0_path().ends_with("_dir"),
                 "stale request must activate nothing"
             );
         }
 
-        let client = std::thread::spawn(move || -> windows::core::Result<(i32, String)> {
+        let client = std::thread::spawn(move || -> windows::core::Result<Vec<String>> {
             // SAFETY: test-only UIA client on its own MTA thread.
             unsafe {
                 CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let txt = |b: windows::core::BSTR| String::from_utf16_lossy(&b);
                 let uia: IUIAutomation =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
                 let list = uia.ElementFromHandle(HWND(pane_hwnd as *mut core::ffi::c_void))?;
                 let grid: IUIAutomationGridPattern = list.GetCurrentPatternAs(UIA_GridPatternId)?;
+                let selection: IUIAutomationSelectionPattern =
+                    list.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+                let selected = || -> windows::core::Result<String> {
+                    let sel = selection.GetCurrentSelection()?;
+                    Ok(if sel.Length()? == 0 {
+                        "none".into()
+                    } else {
+                        txt(sel.GetElement(0)?.CurrentName()?)
+                    })
+                };
                 let walker = uia.ControlViewWalker()?;
                 let row_at = |r: i32| walker.GetParentElement(&grid.GetItem(r, 0)?);
-                // Grid row 0 holds b_dir now (name ascending: b_dir, c_dir).
-                let old_b: IUIAutomationInvokePattern =
-                    row_at(0)?.GetCurrentPatternAs(UIA_InvokePatternId)?;
-                // Re-sort: Name header again = descending, so c_dir moves into row 0.
+                let mut out = Vec::new();
+
+                // Keep A's row and A's name cell (grid row 0: b_dir, c_dir by name ascending).
+                let old_row = row_at(0)?;
+                let old_cell = grid.GetItem(0, 0)?;
+                // Re-sort: Name header again = descending, so B (c_dir) moves into row 0.
                 let table: IUIAutomationTablePattern =
                     list.GetCurrentPatternAs(UIA_TablePatternId)?;
                 let name_head: IUIAutomationInvokePattern = table
@@ -4105,32 +4146,209 @@ mod tests {
                     .GetElement(0)?
                     .GetCurrentPatternAs(UIA_InvokePatternId)?;
                 name_head.Invoke()?;
-                let stale = old_b.Invoke().map_or_else(|e| e.code().0, |()| 0);
-                // A fresh provider for b_dir (now row 1) opens it.
-                let fresh = row_at(1)?;
-                let fresh_name = String::from_utf16_lossy(&fresh.CurrentName()?);
+                // Select B through a fresh provider.
+                let b_sel: IUIAutomationSelectionItemPattern =
+                    row_at(0)?.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+                b_sel.Select()?;
+                out.push(format!("selected:{}", selected()?));
+
+                // A's old providers report A, not B.
+                out.push(format!("old_row_name:{}", txt(old_row.CurrentName()?)));
+                out.push(format!("old_cell_name:{}", txt(old_cell.CurrentName()?)));
+                let old_sel: IUIAutomationSelectionItemPattern =
+                    old_row.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+                out.push(format!(
+                    "old_row_selected:{}",
+                    old_sel.CurrentIsSelected()?.as_bool()
+                ));
+                // Reading A's old providers leaves B selected. (RemoveFromSelection is not
+                // exercised through the client: UIA core focuses the element first, which here
+                // selects A by design.)
+                out.push(format!("after_reads:{}", selected()?));
+                // The old cell's SetFocus selects A (its own item), never B.
+                old_cell.SetFocus()?;
+                out.push(format!("after_cell_focus:{}", selected()?));
+                // The old cell's parent is A's row; invoking it opens A, not B.
+                let parent = walker.GetParentElement(&old_cell)?;
+                out.push(format!("cell_parent:{}", txt(parent.CurrentName()?)));
                 let inv: IUIAutomationInvokePattern =
-                    fresh.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                    parent.GetCurrentPatternAs(UIA_InvokePatternId)?;
                 inv.Invoke()?;
-                Ok((stale, fresh_name))
+                // After the pane navigated into A, A's old load is gone.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let gone = loop {
+                    match old_row.CurrentName() {
+                        Err(e) => break e.code().0,
+                        Ok(_) if std::time::Instant::now() > deadline => break 0,
+                        Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+                out.push(format!("gone:{gone:#x}"));
+                Ok(out)
             }
         });
         while !client.is_finished() {
             pump_pending_messages();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let (stale, fresh_name) = client.join().unwrap().unwrap();
-        assert_eq!(
-            stale, UIA_E_ELEMENTNOTAVAILABLE as i32,
-            "stale provider must fail"
-        );
-        assert!(fresh_name.starts_with("b_dir"), "{fresh_name}");
+        let out = client.join().unwrap().unwrap();
+        let find = |k: &str| {
+            out.iter()
+                .find(|l| l.starts_with(k))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(find("selected:").starts_with("selected:c_dir"), "{out:?}");
         assert!(
-            wait_until(Duration::from_secs(5), || pane_path().ends_with("b_dir")),
-            "the fresh provider must open b_dir, got {}",
-            pane_path()
+            find("old_row_name:").starts_with("old_row_name:b_dir"),
+            "{out:?}"
+        );
+        assert_eq!(find("old_cell_name:"), "old_cell_name:b_dir", "{out:?}");
+        assert_eq!(
+            find("old_row_selected:"),
+            "old_row_selected:false",
+            "{out:?}"
+        );
+        assert!(
+            find("after_reads:").starts_with("after_reads:c_dir"),
+            "{out:?}"
+        );
+        assert!(
+            find("after_cell_focus:").starts_with("after_cell_focus:b_dir"),
+            "{out:?}"
+        );
+        assert!(
+            find("cell_parent:").starts_with("cell_parent:b_dir"),
+            "{out:?}"
+        );
+        assert_eq!(
+            find("gone:"),
+            format!("gone:{:#x}", UIA_E_ELEMENTNOTAVAILABLE as i32),
+            "{out:?}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || pane0_path().ends_with("b_dir")),
+            "the old cell's parent must open b_dir, got {}",
+            pane0_path()
         );
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
+    }
+
+    /// Two Invokes before the first is dispatched: the second is rejected (not merged or
+    /// swapped in), and only the first item opens.
+    #[test]
+    fn second_uia_invoke_before_dispatch_is_rejected() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let (_dir, main_win, pane_hwnd) = uia_test_window("qx-uia-twice", &["x_dir", "y_dir"]);
+        let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
+        let item = |n: &str| qx_win::uia::UiaItem {
+            generation,
+            name: n.encode_utf16().collect(),
+        };
+        let src = &UIA_SOURCE;
+        assert!(qx_win::uia::UiaListSource::invoke(
+            src,
+            pane_hwnd,
+            0,
+            item("x_dir")
+        ));
+        assert!(!qx_win::uia::UiaListSource::invoke(
+            src,
+            pane_hwnd,
+            1,
+            item("y_dir")
+        ));
+        pump_pending_messages();
+        assert!(
+            wait_until(Duration::from_secs(5), || pane0_path().ends_with("x_dir")),
+            "the first request must open x_dir, got {}",
+            pane0_path()
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+    }
+
+    /// A folder opened through a link is classified by where the opened handle really points:
+    /// the local-volume check sees the junction's TARGET (here faked as remote by the hook), and
+    /// then .exe/.ico rows take the type-icon path. A plain local folder keeps per-file icons.
+    #[test]
+    fn folder_behind_link_to_non_local_target_uses_type_icons() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-link-icons", 0);
+        let (target, link, local) = (
+            root.0.join("target"),
+            root.0.join("link"),
+            root.0.join("local"),
+        );
+        for d in [&target, &local] {
+            std::fs::create_dir(d).unwrap();
+            for f in ["a.exe", "b.ico"] {
+                std::fs::write(d.join(f), b"x").unwrap();
+            }
+        }
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_hook = seen.clone();
+        let hooks = qx_core::io_pool::IoTestHooks {
+            local_hook: Some(Arc::new(move |final_path: &[u16]| {
+                let p = String::from_utf16_lossy(final_path);
+                let remote = p.ends_with(r"\target");
+                seen_hook.lock().unwrap().push(p);
+                if remote {
+                    Some(false)
+                } else {
+                    qx_core::path::final_path_is_local(final_path)
+                }
+            })),
+            ..Default::default()
+        };
+        let wide = |p: &PathBuf| WidePath::from_os_str(p.as_os_str()).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wide(&link), wide(&local)],
+                slow_net_ms: 2_000,
+                io_hooks: hooks,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    a.panes[..2]
+                        .iter()
+                        .all(|p| !p.loading && p.view().len() == 2)
+                })
+            })
+        }));
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|p| p.ends_with(r"\target")), "{seen:?}");
+        assert!(!seen.iter().any(|p| p.ends_with(r"\link")), "{seen:?}");
+
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let mut buf = Vec::new();
+            for (pane, want_local) in [(&app.panes[0], false), (&app.panes[1], true)] {
+                let tab = pane.active_tab();
+                assert_eq!(tab.listing.local, Some(want_local));
+                for f in ["a.exe", "b.ico"] {
+                    let name: Vec<u16> = f.encode_utf16().collect();
+                    let path = crate::list_pane::per_file_icon_path(tab, &name, 0x20, &mut buf);
+                    assert_eq!(path.is_some(), want_local, "{f} local={want_local}");
+                }
+            }
+        });
+        shutdown_main_window(main_win);
     }
 }

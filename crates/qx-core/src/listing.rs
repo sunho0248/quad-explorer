@@ -37,6 +37,9 @@ pub struct Listing {
     entries: Vec<Entry>,
     names: Vec<u16>,
     keys: Vec<u8>,
+    /// Whether the folder really lives on a local volume, decided on the opened handle (links
+    /// resolved); `None` = unknown. Per-file icons are used only for `Some(true)`.
+    pub local: Option<bool>,
 }
 
 impl Listing {
@@ -49,6 +52,7 @@ impl Listing {
             entries: Vec::with_capacity(entries),
             names: Vec::with_capacity(name_units),
             keys: Vec::new(),
+            local: None,
         }
     }
 

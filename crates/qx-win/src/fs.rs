@@ -9,10 +9,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime, FindExInfoBasic,
-    FindExSearchNameMatch, FindFirstFileExW, GetDriveTypeW, GetFileAttributesExW,
-    GetFileExInfoStandard, GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileTimeToLocalFileTime,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetDriveTypeW, GetFileAttributesExW, GetFileExInfoStandard, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetFullPathNameW, OPEN_EXISTING, VOLUME_NAME_DOS,
     WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -46,6 +47,30 @@ const DRIVE_REMOTE: u32 = 4;
 pub fn is_remote_drive_root(root: &WideCStr) -> bool {
     // SAFETY: `root` is validated NUL-terminated UTF-16.
     unsafe { GetDriveTypeW(root.as_pcwstr()) == DRIVE_REMOTE }
+}
+
+/// The path an open `handle` really refers to, links and junctions resolved (`GetFinalPathNameByHandleW`),
+/// e.g. `\\?\C:\dir` or `\\?\UNC\server\share\dir`.
+pub fn final_path_of(handle: &WinHandle) -> Result<Vec<u16>, WinError> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `handle` is a valid open handle; `buf` is a writable UTF-16 buffer.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw(),
+                &mut buf,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0),
+            )
+        } as usize;
+        if n == 0 {
+            return Err(WinError::last());
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(buf);
+        }
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// Normalizes a Win32 path via `GetFullPathNameW` (returns UTF-16 without trailing NUL).

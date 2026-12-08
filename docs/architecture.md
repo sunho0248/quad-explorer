@@ -129,11 +129,13 @@ What the choice costs us, and the plan for it:
   (Invoke sorts; ItemStatus says "Sorted ascending/descending") and one ListItem per row
   (SelectionItem, Invoke = open, ScrollItem) with one Text cell per column (GridItem,
   TableItem). A row's Name carries the column values ("a.txt, Size: 1 KB, Modified: …, Type: …")
-  because Narrator reads the focused item's Name, not its cells. A row provider remembers the
-  item it was created for (pane load generation + file name); Invoke, Select and ScrollIntoView
-  fail with `UIA_E_ELEMENTNOTAVAILABLE` once another item sits in its row (after a sort, a
-  streamed batch or a watcher update), and the posted open request carries the same identity,
-  which the UI thread checks again before it activates anything. The providers are non-agile
+  because Narrator reads the focused item's Name, not its cells. Row and cell providers remember
+  the item they were created for (pane load generation + file name), and every property read,
+  navigation and action goes to that item's current row: after a sort, a streamed batch or a
+  watcher update they follow the item, and once it is gone (or the pane loaded another folder)
+  they fail with `UIA_E_ELEMENTNOTAVAILABLE`. The posted open request carries the same identity,
+  which the UI thread checks again before it activates anything; a pane holds one pending open,
+  and a second Invoke before it is dispatched fails with `UIA_E_INVALIDOPERATION`. The providers are non-agile
   COM objects on the UI thread (which is STA): UIA marshals every call there, so they read the
   pane state without locks. The provider exists only after a client asks for it, and events
   (selection, focus, structure changed) are raised only when a client listens, so there is no
@@ -338,12 +340,15 @@ detaches it like a stuck I/O worker.
    gives an index into the system image list from the extension alone, without opening the
    file. Cache: extension → index, LRU capped at 512. Drawing uses the system image list
    (owned by the shell, never destroyed by us). Per-file icons are loaded only for visible rows
-   on local drives, only for plain files (no folder, reparse point, offline or recall-on-access
+   in folders on a local volume, only for plain files (no folder, reparse point, offline or recall-on-access
    placeholder) of types whose icon is read from the file itself (`.exe`, `.ico`), into an
    `HICON` LRU capped at 256; eviction drops an `Icon` wrapper that calls `DestroyIcon`.
    Shortcuts (`.lnk`, `.url`) and every other type use the type icon with
    `SHGFI_USEFILEATTRIBUTES` (no file access): their icon handler would follow the icon location
-   the shortcut names, which can be a remote share. Network paths always use the type icon.
+   the shortcut names, which can be a remote share. "Local volume" is decided by the I/O worker
+   on the opened folder handle (`GetFinalPathNameByHandleW`, so links and junctions are resolved:
+   a `\\?\UNC\` target or a remote drive is not local) and stored on the listing; when that
+   check fails or is unknown, the type icon is used.
    A per-file request the bounded queue drops is forgotten, so revisiting its row asks again. The same `SHGetFileInfoW` call returns the type name for the Type column.
    Paint never waits: a missing icon is queued (at most 256 pending per-file jobs), the row is
    drawn with the folder/generic icon, and the shell thread posts `WM_APP` when results are in.

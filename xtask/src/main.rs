@@ -129,16 +129,17 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
     let mut conflicts = Vec::new();
     for (name, count, _) in FIXTURES {
         let dir = root.join(name);
-        let owned = fixture_marker(root, name).is_file()
-            && dir.is_dir()
-            && std::fs::read_dir(&dir)?.count() == count;
-        if dir.exists() && !owned {
-            conflicts.push(dir.display().to_string());
+        let marker = fixture_marker(root, name);
+        let owned = marker.is_file() && dir.is_dir() && std::fs::read_dir(&dir)?.count() == count;
+        // Either path existing without the other (or with a changed count) is not provably ours.
+        if (dir.exists() || marker.exists()) && !owned {
+            conflicts.push(format!("{} / {}", dir.display(), marker.display()));
         }
     }
     if !conflicts.is_empty() {
         return Err(format!(
-            "refusing to touch existing folders not made (or since changed) by `xtask fixtures`: {}.              Move them away or choose another root.",
+            "refusing to touch existing paths not made (or since changed) by `xtask fixtures`: {}. \
+             Move them away or choose another root.",
             conflicts.join(", ")
         )
         .into());
@@ -152,17 +153,26 @@ fn ensure_fixtures(root: &Path) -> Res<()> {
         let t = Instant::now();
         let tmp = root.join(format!(".{name}.building-{}-{unique}", std::process::id()));
         std::fs::create_dir(&tmp)?; // fails if it exists: the folder is ours alone
-        let built =
-            make_fixture_in(&tmp, count, entries).and_then(|()| Ok(std::fs::rename(&tmp, &dir)?));
+        let marker = fixture_marker(root, name);
+        let mut marker_ours = false;
+        let built = make_fixture_in(&tmp, count, entries)
+            .and_then(|()| {
+                // Exclusive: never overwrite a marker that appeared after the preflight check.
+                std::fs::File::create_new(&marker)?;
+                marker_ours = true;
+                Ok(std::fs::write(
+                    &marker,
+                    b"created by cargo xtask fixtures\n",
+                )?)
+            })
+            .and_then(|()| Ok(std::fs::rename(&tmp, &dir)?));
         if let Err(e) = built {
             let _ = std::fs::remove_dir_all(&tmp);
+            if marker_ours {
+                let _ = std::fs::remove_file(&marker);
+            }
             return Err(e);
         }
-        std::fs::write(
-            fixture_marker(root, name),
-            b"created by cargo xtask fixtures
-",
-        )?;
         println!(
             "Created {} ({count} entries) in {:.1} s",
             dir.display(),
@@ -756,13 +766,11 @@ fn churn_measured(m: &HashMap<String, Vec<f64>>, rows: f64) -> Result<(), String
         ));
     }
     for key in ["churn_type_evictions", "churn_file_evictions"] {
+        // Cumulative counts: every measured cycle must have evicted from this cache.
         let v = get(key);
-        let (Some(first), Some(last)) = (v.first(), v.last()) else {
-            return Err(format!("{key}: no samples"));
-        };
-        if v.len() != CHURN_CYCLES || last <= first {
+        if v.len() != CHURN_CYCLES || !v.windows(2).all(|w| w[1] > w[0]) {
             return Err(format!(
-                "{key}: {v:?}, no evictions during the measured cycles"
+                "{key}: {v:?}, want an eviction in every measured cycle"
             ));
         }
     }
@@ -968,6 +976,15 @@ mod tests {
         let mut no_evict = good.clone();
         full("churn_file_evictions", vec![5.0; 6], &mut no_evict);
         assert!(churn_measured(&no_evict, 1000.0).is_err());
+
+        // Evictions in only one measured cycle are not enough: each pair must increase.
+        let mut once = good.clone();
+        full(
+            "churn_type_evictions",
+            vec![10.0, 900.0, 900.0, 900.0, 900.0, 900.0],
+            &mut once,
+        );
+        assert!(churn_measured(&once, 1000.0).is_err());
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1018,6 +1035,38 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["f10k", "f1k.partial"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A user file at a marker path (`f1k.qx-fixture` without `f1k`) is a collision: both
+    /// commands stop before building anything, and the file's bytes survive.
+    #[test]
+    fn existing_marker_file_is_never_overwritten() {
+        let root = temp_root("marker");
+        let marker = root.join("f1k.qx-fixture");
+        std::fs::write(&marker, b"user notes").unwrap();
+        let root_s = root.to_str().unwrap().to_string();
+
+        let err = cmd_fixtures(std::slice::from_ref(&root_s))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("f1k.qx-fixture"), "{err}");
+        let err = cmd_perf(&[
+            "--exe".into(),
+            "unused.exe".into(),
+            "--fixtures".into(),
+            root_s,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("refusing"), "{err}");
+
+        assert_eq!(std::fs::read(&marker).unwrap(), b"user notes");
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["f1k.qx-fixture"], "nothing may be built next to it");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
