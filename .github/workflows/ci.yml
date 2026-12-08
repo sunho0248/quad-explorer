@@ -106,10 +106,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Fixtures (1k, 10k, 100k)
-        run: cargo xtask fixtures
+      # Fixtures live in the job's fresh temp dir, never in the cached target/ (xtask refuses
+      # to reuse folders it did not create in a way it can prove).
+      - name: Fixtures (1k, 10k, 100k, icons)
+        run: cargo xtask fixtures "${{ runner.temp }}/qx-fixtures"
       - name: Budgets (counts exact, times x3, B8 report-only)
-        run: cargo xtask perf --ci
+        run: cargo xtask perf --ci --fixtures "${{ runner.temp }}/qx-fixtures"
       - name: Upload perf report
         if: always()
         uses: actions/upload-artifact@v4
