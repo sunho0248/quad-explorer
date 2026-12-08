@@ -2439,7 +2439,12 @@ mod tests {
         assert_eq!(entered.load(Ordering::Acquire), 2);
 
         let t0 = Instant::now();
+        let watchdog = qx_win::test_watchdog::Watchdog::arm(
+            "IoPool::drop with stalled workers",
+            Duration::from_secs(5),
+        );
         drop(pool);
+        watchdog.disarm();
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "IoPool::drop hung waiting on stalled drive-letter/UNC workers ({:?})",
@@ -2460,6 +2465,10 @@ mod tests {
 
         let spawned = AtomicUsize::new(0);
         let t0 = Instant::now();
+        let watchdog = qx_win::test_watchdog::Watchdog::arm(
+            "IoPool::build after spawn failure",
+            Duration::from_secs(5),
+        );
         let res = IoPool::build(
             2,
             2,
@@ -2476,6 +2485,7 @@ mod tests {
             },
         );
 
+        watchdog.disarm();
         assert!(res.is_err(), "second worker spawn failure must return Err");
         assert!(
             t0.elapsed() < Duration::from_secs(2),

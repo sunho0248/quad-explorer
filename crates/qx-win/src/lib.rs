@@ -14,8 +14,12 @@ pub mod fs;
 pub mod gdi;
 pub mod handle;
 pub mod metrics;
+pub mod shell;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_watchdog;
 pub mod text;
 pub mod thread;
+pub mod uia;
 pub mod user;
 pub mod watch;
 pub mod wide;
@@ -389,10 +393,14 @@ mod tests {
     /// Fix 2 (round 2): When two watched slots complete in ONE `GetQueuedCompletionStatusEx` batch
     /// and the callback panics on the first event, `WatchPort` must have already accounted for the
     /// second slot so `WatchPort::drop` finishes cleanly during unwinding without hanging.
+    ///
+    /// Both packets are crafted and queued before the poll (`add_slot_with_posted_packet`), so the
+    /// single batch does not depend on file-system timing; a watchdog fails the test fast if
+    /// `Drop` hangs instead of waiting for it to return.
     #[test]
     fn watch_port_callback_panic_with_two_ready_slots_drops_cleanly() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
         let _guard = COUNTER_LOCK.lock().unwrap();
         let before = LiveCounters::snapshot();
@@ -407,27 +415,25 @@ mod tests {
             std::env::temp_dir().join(format!("qx-wp-panic-b-{}-{nanos}", std::process::id()));
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
-        let ext_a = WideCString::new(&format!("\\\\?\\{}", dir_a.display())).unwrap();
-        let ext_b = WideCString::new(&format!("\\\\?\\{}", dir_b.display())).unwrap();
+        let ext_a = WideCString::new(&format!(r"\\?\{}", dir_a.display())).unwrap();
+        let ext_b = WideCString::new(&format!(r"\\?\{}", dir_b.display())).unwrap();
 
         let batch_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let batch_seen_c = std::sync::Arc::clone(&batch_seen);
-        let t0 = Instant::now();
+        let watchdog = test_watchdog::Watchdog::arm(
+            "WatchPort::drop after callback panic",
+            Duration::from_secs(2),
+        );
         let panic_res = catch_unwind(AssertUnwindSafe(|| {
             let mut port = watch::WatchPort::new().unwrap();
             let batch_counter = port.last_batch_events_counter();
-            port.add_watch(1, fs::open_directory_for_watch(&ext_a).unwrap())
+            port.add_slot_with_posted_packet(1, fs::open_directory_for_watch(&ext_a).unwrap())
                 .unwrap();
-            port.add_watch(2, fs::open_directory_for_watch(&ext_b).unwrap())
+            port.add_slot_with_posted_packet(2, fs::open_directory_for_watch(&ext_b).unwrap())
                 .unwrap();
 
-            // Trigger synchronous NTFS changes in BOTH watched directories before polling so both
-            // completion packets sit in the IOCP queue and dequeue in a single batch.
-            let _ = std::fs::File::create_new(dir_a.join("a.txt")).unwrap();
-            let _ = std::fs::File::create_new(dir_b.join("b.txt")).unwrap();
-
-            // `poll_completions` accounts for BOTH slots before invoking the callback; panicking
-            // on the first event unwinds `port` and must complete `WatchPort::drop` without hanging.
+            // Both packets are already queued: one poll dequeues both, re-arms both slots with
+            // real reads, then the callback panics on the first event and `port` unwinds.
             let _ = port.poll_completions(2000, |_ev| {
                 batch_seen_c.store(
                     batch_counter.load(std::sync::atomic::Ordering::Acquire),
@@ -436,7 +442,7 @@ mod tests {
                 panic!("simulated callback panic on first packet of multi-slot batch");
             });
         }));
-        let elapsed = t0.elapsed();
+        watchdog.disarm();
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
@@ -445,11 +451,7 @@ mod tests {
         assert_eq!(
             batch_seen.load(std::sync::atomic::Ordering::Acquire),
             2,
-            "test must dequeue both slots in a single batch before panicking on the first"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "WatchPort::drop hung after callback panic: {elapsed:?}"
+            "both crafted packets must dequeue in one batch before the callback panics"
         );
         let after = LiveCounters::snapshot();
         assert_eq!(after, before);

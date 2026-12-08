@@ -1,0 +1,828 @@
+//! Minimal UI Automation provider for the custom-drawn file list (docs/architecture.md §1.2).
+//!
+//! Tree per list pane window:
+//! `List` (Selection, Grid, Table) -> `Header` -> 4 x `HeaderItem` (Invoke = sort), and
+//! `List` -> N x `ListItem` (SelectionItem, Invoke, ScrollItem) -> 4 x `Text` cell (GridItem,
+//! TableItem). Elements are created on demand and hold only the window handle and indices, so a
+//! 100,000-row folder costs nothing until a client asks, and nothing runs while idle.
+//!
+//! The data comes from the app through the safe `UiaListSource` trait. Providers are
+//! non-agile and report `ProviderOptions_UseComThreading`, so COM delivers every call on the UI
+//! (STA) thread that created the window; the app's source reads its UI-thread state there.
+
+// Win32 constant names (`UIA_NamePropertyId`, ...) are matched as patterns.
+#![allow(non_upper_case_globals)]
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_UNKNOWN};
+use windows::Win32::UI::Accessibility::*;
+use windows::core::{BSTR, Error, IUnknown, IUnknownImpl, Interface, Result, implement};
+
+/// Number of columns (Name, Size, Modified, Type).
+pub const COLUMNS: usize = 4;
+
+/// List-level data for one pane window.
+pub struct UiaList {
+    /// Accessible name of the list (for example the folder path).
+    pub name: Vec<u16>,
+    pub rows: usize,
+    pub selected: Option<usize>,
+    /// True when the list window has keyboard focus.
+    pub has_focus: bool,
+}
+
+/// One row: its accessible name (name plus column values, so screen readers speak the columns
+/// on focus), the cell texts, and its screen rectangle (`None` when scrolled out of view).
+pub struct UiaRow {
+    pub name: Vec<u16>,
+    pub cells: [Vec<u16>; COLUMNS],
+    pub selected: bool,
+    pub rect: Option<RECT>,
+}
+
+/// One column header: name, sort status text (empty if unsorted) and screen rectangle.
+pub struct UiaColumn {
+    pub name: Vec<u16>,
+    pub status: Vec<u16>,
+    pub rect: RECT,
+}
+
+/// What lies under a screen point.
+pub enum UiaHit {
+    Header(usize),
+    Row(usize),
+}
+
+/// App-side data and actions. Every method gets the list window as `isize` and must return
+/// `None` / do nothing if the window or row is gone (never panic).
+pub trait UiaListSource: Sync + 'static {
+    fn list(&self, hwnd: isize) -> Option<UiaList>;
+    fn row(&self, hwnd: isize, row: usize) -> Option<UiaRow>;
+    fn columns(&self, hwnd: isize) -> Option<[UiaColumn; COLUMNS]>;
+    fn hit_test(&self, hwnd: isize, screen_x: i32, screen_y: i32) -> Option<UiaHit>;
+    /// Selects (and focuses) `row`, or clears the selection.
+    fn select(&self, hwnd: isize, row: Option<usize>);
+    /// Opens `row` (asynchronously: the list may change).
+    fn invoke(&self, hwnd: isize, row: usize);
+    fn scroll_into_view(&self, hwnd: isize, row: usize);
+    /// Sorts by `column` (header item Invoke).
+    fn sort(&self, hwnd: isize, column: usize);
+    fn focus(&self, hwnd: isize);
+}
+
+#[derive(Clone, Copy)]
+struct Ctx {
+    hwnd: isize,
+    src: &'static dyn UiaListSource,
+}
+
+fn gone() -> Error {
+    Error::from_hresult(windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
+}
+
+fn var_i32(v: i32) -> VARIANT {
+    let mut out = VARIANT::default();
+    // SAFETY: writing the discriminant and matching union member of a fresh VARIANT.
+    unsafe {
+        let inner = &mut *out.Anonymous.Anonymous;
+        inner.vt = VT_I4;
+        inner.Anonymous.lVal = v;
+    }
+    out
+}
+
+fn var_bool(v: bool) -> VARIANT {
+    let mut out = VARIANT::default();
+    // SAFETY: as above; VARIANT_BOOL true is -1.
+    unsafe {
+        let inner = &mut *out.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_BOOL(if v { -1 } else { 0 });
+    }
+    out
+}
+
+fn var_str(s: &[u16]) -> VARIANT {
+    let mut out = VARIANT::default();
+    // SAFETY: as above; the caller (UIA) takes ownership of the BSTR and frees it.
+    unsafe {
+        let inner = &mut *out.Anonymous.Anonymous;
+        inner.vt = VT_BSTR;
+        inner.Anonymous.bstrVal = core::mem::ManuallyDrop::new(BSTR::from_wide(s));
+    }
+    out
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// `SAFEARRAY` of `VT_I4` runtime-id parts (`UiaAppendRuntimeId` first). Caller frees it.
+fn runtime_id(parts: &[i32]) -> Result<*mut SAFEARRAY> {
+    // SAFETY: creating a vector of `parts.len() + 1` i32 and filling every index in range.
+    unsafe {
+        let sa = SafeArrayCreateVector(VT_I4, 0, parts.len() as u32 + 1);
+        if sa.is_null() {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+            ));
+        }
+        let append = UiaAppendRuntimeId as i32;
+        SafeArrayPutElement(sa, &0, (&append as *const i32).cast())?;
+        for (i, p) in parts.iter().enumerate() {
+            let idx = i as i32 + 1;
+            SafeArrayPutElement(sa, &idx, (p as *const i32).cast())?;
+        }
+        Ok(sa)
+    }
+}
+
+/// `SAFEARRAY` of `VT_UNKNOWN` providers (each AddRef'd by `SafeArrayPutElement`).
+fn provider_array(items: &[IRawElementProviderSimple]) -> Result<*mut SAFEARRAY> {
+    // SAFETY: vector of `items.len()` IUnknown slots, each filled with a live interface pointer.
+    unsafe {
+        let sa = SafeArrayCreateVector(VT_UNKNOWN, 0, items.len() as u32);
+        if sa.is_null() {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+            ));
+        }
+        for (i, it) in items.iter().enumerate() {
+            let idx = i as i32;
+            let unk: IUnknown = it.cast()?;
+            SafeArrayPutElement(sa, &idx, unk.as_raw())?;
+        }
+        Ok(sa)
+    }
+}
+
+fn to_uia_rect(rc: Option<RECT>) -> UiaRect {
+    match rc {
+        Some(r) => UiaRect {
+            left: f64::from(r.left),
+            top: f64::from(r.top),
+            width: f64::from((r.right - r.left).max(0)),
+            height: f64::from((r.bottom - r.top).max(0)),
+        },
+        None => UiaRect::default(),
+    }
+}
+
+fn frag(p: IRawElementProviderSimple) -> Result<IRawElementProviderFragment> {
+    p.cast()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constructors
+
+fn list_el(ctx: Ctx) -> IRawElementProviderSimple {
+    ListElement { ctx }.into()
+}
+fn header_el(ctx: Ctx) -> IRawElementProviderSimple {
+    HeaderElement { ctx }.into()
+}
+fn header_item_el(ctx: Ctx, col: usize) -> IRawElementProviderSimple {
+    HeaderItemElement { ctx, col }.into()
+}
+fn row_el(ctx: Ctx, row: usize) -> IRawElementProviderSimple {
+    RowElement { ctx, row }.into()
+}
+fn cell_el(ctx: Ctx, row: usize, col: usize) -> IRawElementProviderSimple {
+    CellElement { ctx, row, col }.into()
+}
+
+const OPTIONS: ProviderOptions =
+    ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
+
+// ---------------------------------------------------------------------------------------------
+// List (fragment root)
+
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderFragment,
+    IRawElementProviderFragmentRoot,
+    ISelectionProvider,
+    IGridProvider,
+    ITableProvider,
+    Agile = false
+)]
+struct ListElement {
+    ctx: Ctx,
+}
+
+impl IRawElementProviderSimple_Impl for ListElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(OPTIONS)
+    }
+    fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if id == UIA_SelectionPatternId || id == UIA_GridPatternId || id == UIA_TablePatternId {
+            let me: IRawElementProviderSimple = self.to_interface();
+            return me.cast();
+        }
+        Err(Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let Some(list) = self.ctx.src.list(self.ctx.hwnd) else {
+            return Ok(VARIANT::default());
+        };
+        Ok(match id {
+            UIA_ControlTypePropertyId => var_i32(UIA_ListControlTypeId.0),
+            UIA_NamePropertyId => var_str(&list.name),
+            UIA_AutomationIdPropertyId => var_str(&wide("FileList")),
+            UIA_IsKeyboardFocusablePropertyId => var_bool(true),
+            UIA_HasKeyboardFocusPropertyId => var_bool(list.has_focus && list.selected.is_none()),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        // SAFETY: `hwnd` is the list window this provider was returned for.
+        unsafe { UiaHostProviderFromHwnd(HWND(self.ctx.hwnd as *mut core::ffi::c_void)) }
+    }
+}
+
+impl IRawElementProviderFragment_Impl for ListElement_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
+        match dir {
+            NavigateDirection_FirstChild => frag(header_el(self.ctx)),
+            NavigateDirection_LastChild if rows > 0 => frag(row_el(self.ctx, rows - 1)),
+            NavigateDirection_LastChild => frag(header_el(self.ctx)),
+            _ => Err(Error::empty()),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut()) // the host window provides it
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        Ok(UiaRect::default()) // the host window provides it
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        self.ctx.src.focus(self.ctx.hwnd);
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        let me: IRawElementProviderSimple = self.to_interface();
+        me.cast()
+    }
+}
+
+impl IRawElementProviderFragmentRoot_Impl for ListElement_Impl {
+    fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
+        match self.ctx.src.hit_test(self.ctx.hwnd, x as i32, y as i32) {
+            Some(UiaHit::Header(c)) => frag(header_item_el(self.ctx, c)),
+            Some(UiaHit::Row(r)) => frag(row_el(self.ctx, r)),
+            None => Err(Error::empty()),
+        }
+    }
+    fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
+        match list.selected {
+            Some(r) if r < list.rows => frag(row_el(self.ctx, r)),
+            _ => Err(Error::empty()),
+        }
+    }
+}
+
+impl ISelectionProvider_Impl for ListElement_Impl {
+    fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
+        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
+        match list.selected {
+            Some(r) if r < list.rows => provider_array(&[row_el(self.ctx, r)]),
+            _ => provider_array(&[]),
+        }
+    }
+    fn CanSelectMultiple(&self) -> Result<windows::core::BOOL> {
+        Ok(false.into())
+    }
+    fn IsSelectionRequired(&self) -> Result<windows::core::BOOL> {
+        Ok(false.into())
+    }
+}
+
+impl IGridProvider_Impl for ListElement_Impl {
+    fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
+        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
+        let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(column)) else {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        };
+        if r >= rows || c >= COLUMNS {
+            return Err(Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
+        Ok(cell_el(self.ctx, r, c))
+    }
+    fn RowCount(&self) -> Result<i32> {
+        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
+        Ok(i32::try_from(rows).unwrap_or(i32::MAX))
+    }
+    fn ColumnCount(&self) -> Result<i32> {
+        Ok(COLUMNS as i32)
+    }
+}
+
+impl ITableProvider_Impl for ListElement_Impl {
+    fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY> {
+        provider_array(&[])
+    }
+    fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY> {
+        let items: Vec<_> = (0..COLUMNS).map(|c| header_item_el(self.ctx, c)).collect();
+        provider_array(&items)
+    }
+    fn RowOrColumnMajor(&self) -> Result<RowOrColumnMajor> {
+        Ok(RowOrColumnMajor_RowMajor)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header and header items
+
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, Agile = false)]
+struct HeaderElement {
+    ctx: Ctx,
+}
+
+impl IRawElementProviderSimple_Impl for HeaderElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(OPTIONS)
+    }
+    fn GetPatternProvider(&self, _id: UIA_PATTERN_ID) -> Result<IUnknown> {
+        Err(Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        Ok(match id {
+            UIA_ControlTypePropertyId => var_i32(UIA_HeaderControlTypeId.0),
+            UIA_NamePropertyId => var_str(&wide("Columns")),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for HeaderElement_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
+        match dir {
+            NavigateDirection_Parent => frag(list_el(self.ctx)),
+            NavigateDirection_NextSibling if rows > 0 => frag(row_el(self.ctx, 0)),
+            NavigateDirection_FirstChild => frag(header_item_el(self.ctx, 0)),
+            NavigateDirection_LastChild => frag(header_item_el(self.ctx, COLUMNS - 1)),
+            _ => Err(Error::empty()),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        runtime_id(&[1])
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let cols = self.ctx.src.columns(self.ctx.hwnd).ok_or_else(gone)?;
+        Ok(to_uia_rect(Some(RECT {
+            left: cols[0].rect.left,
+            top: cols[0].rect.top,
+            right: cols[COLUMNS - 1].rect.right,
+            bottom: cols[0].rect.bottom,
+        })))
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        list_el(self.ctx).cast()
+    }
+}
+
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderFragment,
+    IInvokeProvider,
+    Agile = false
+)]
+struct HeaderItemElement {
+    ctx: Ctx,
+    col: usize,
+}
+
+impl IRawElementProviderSimple_Impl for HeaderItemElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(OPTIONS)
+    }
+    fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if id == UIA_InvokePatternId {
+            let me: IRawElementProviderSimple = self.to_interface();
+            return me.cast();
+        }
+        Err(Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let cols = self.ctx.src.columns(self.ctx.hwnd).ok_or_else(gone)?;
+        let col = cols.get(self.col).ok_or_else(gone)?;
+        Ok(match id {
+            UIA_ControlTypePropertyId => var_i32(UIA_HeaderItemControlTypeId.0),
+            UIA_NamePropertyId => var_str(&col.name),
+            UIA_ItemStatusPropertyId => var_str(&col.status),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for HeaderItemElement_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        match dir {
+            NavigateDirection_Parent => frag(header_el(self.ctx)),
+            NavigateDirection_NextSibling if self.col + 1 < COLUMNS => {
+                frag(header_item_el(self.ctx, self.col + 1))
+            }
+            NavigateDirection_PreviousSibling if self.col > 0 => {
+                frag(header_item_el(self.ctx, self.col - 1))
+            }
+            _ => Err(Error::empty()),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        runtime_id(&[2, self.col as i32])
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let cols = self.ctx.src.columns(self.ctx.hwnd).ok_or_else(gone)?;
+        Ok(to_uia_rect(cols.get(self.col).map(|c| c.rect)))
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        list_el(self.ctx).cast()
+    }
+}
+
+impl IInvokeProvider_Impl for HeaderItemElement_Impl {
+    fn Invoke(&self) -> Result<()> {
+        self.ctx.src.sort(self.ctx.hwnd, self.col);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rows
+
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderFragment,
+    ISelectionItemProvider,
+    IInvokeProvider,
+    IScrollItemProvider,
+    Agile = false
+)]
+struct RowElement {
+    ctx: Ctx,
+    row: usize,
+}
+
+impl IRawElementProviderSimple_Impl for RowElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(OPTIONS)
+    }
+    fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if id == UIA_SelectionItemPatternId
+            || id == UIA_InvokePatternId
+            || id == UIA_ScrollItemPatternId
+        {
+            let me: IRawElementProviderSimple = self.to_interface();
+            return me.cast();
+        }
+        Err(Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        Ok(match id {
+            UIA_ControlTypePropertyId => var_i32(UIA_ListItemControlTypeId.0),
+            UIA_NamePropertyId => var_str(&row.name),
+            UIA_IsKeyboardFocusablePropertyId => var_bool(true),
+            UIA_HasKeyboardFocusPropertyId => {
+                var_bool(list.has_focus && list.selected == Some(self.row))
+            }
+            UIA_IsOffscreenPropertyId => var_bool(row.rect.is_none()),
+            UIA_PositionInSetPropertyId => var_i32(i32::try_from(self.row + 1).unwrap_or(i32::MAX)),
+            UIA_SizeOfSetPropertyId => var_i32(i32::try_from(list.rows).unwrap_or(i32::MAX)),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for RowElement_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let rows = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?.rows;
+        if self.row >= rows {
+            return Err(gone());
+        }
+        match dir {
+            NavigateDirection_Parent => frag(list_el(self.ctx)),
+            NavigateDirection_NextSibling if self.row + 1 < rows => {
+                frag(row_el(self.ctx, self.row + 1))
+            }
+            NavigateDirection_PreviousSibling if self.row == 0 => frag(header_el(self.ctx)),
+            NavigateDirection_PreviousSibling => frag(row_el(self.ctx, self.row - 1)),
+            NavigateDirection_FirstChild => frag(cell_el(self.ctx, self.row, 0)),
+            NavigateDirection_LastChild => frag(cell_el(self.ctx, self.row, COLUMNS - 1)),
+            _ => Err(Error::empty()),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        runtime_id(&[3, i32::try_from(self.row).unwrap_or(i32::MAX)])
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        Ok(to_uia_rect(row.rect))
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        list_el(self.ctx).cast()
+    }
+}
+
+impl ISelectionItemProvider_Impl for RowElement_Impl {
+    fn Select(&self) -> Result<()> {
+        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        Ok(())
+    }
+    fn AddToSelection(&self) -> Result<()> {
+        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        Ok(())
+    }
+    fn RemoveFromSelection(&self) -> Result<()> {
+        let list = self.ctx.src.list(self.ctx.hwnd).ok_or_else(gone)?;
+        if list.selected == Some(self.row) {
+            self.ctx.src.select(self.ctx.hwnd, None);
+        }
+        Ok(())
+    }
+    fn IsSelected(&self) -> Result<windows::core::BOOL> {
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        Ok(row.selected.into())
+    }
+    fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
+        Ok(list_el(self.ctx))
+    }
+}
+
+impl IInvokeProvider_Impl for RowElement_Impl {
+    fn Invoke(&self) -> Result<()> {
+        self.ctx.src.invoke(self.ctx.hwnd, self.row);
+        Ok(())
+    }
+}
+
+impl IScrollItemProvider_Impl for RowElement_Impl {
+    fn ScrollIntoView(&self) -> Result<()> {
+        self.ctx.src.scroll_into_view(self.ctx.hwnd, self.row);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cells
+
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderFragment,
+    IGridItemProvider,
+    ITableItemProvider,
+    Agile = false
+)]
+struct CellElement {
+    ctx: Ctx,
+    row: usize,
+    col: usize,
+}
+
+impl IRawElementProviderSimple_Impl for CellElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(OPTIONS)
+    }
+    fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if id == UIA_GridItemPatternId || id == UIA_TableItemPatternId {
+            let me: IRawElementProviderSimple = self.to_interface();
+            return me.cast();
+        }
+        Err(Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let text = row.cells.get(self.col).ok_or_else(gone)?;
+        Ok(match id {
+            UIA_ControlTypePropertyId => var_i32(UIA_TextControlTypeId.0),
+            UIA_NamePropertyId => var_str(text),
+            UIA_IsOffscreenPropertyId => var_bool(row.rect.is_none()),
+            _ => VARIANT::default(),
+        })
+    }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for CellElement_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        match dir {
+            NavigateDirection_Parent => frag(row_el(self.ctx, self.row)),
+            NavigateDirection_NextSibling if self.col + 1 < COLUMNS => {
+                frag(cell_el(self.ctx, self.row, self.col + 1))
+            }
+            NavigateDirection_PreviousSibling if self.col > 0 => {
+                frag(cell_el(self.ctx, self.row, self.col - 1))
+            }
+            _ => Err(Error::empty()),
+        }
+    }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        runtime_id(&[
+            4,
+            i32::try_from(self.row).unwrap_or(i32::MAX),
+            self.col as i32,
+        ])
+    }
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let row = self.ctx.src.row(self.ctx.hwnd, self.row).ok_or_else(gone)?;
+        let cols = self.ctx.src.columns(self.ctx.hwnd).ok_or_else(gone)?;
+        Ok(to_uia_rect(row.rect.and_then(|r| {
+            cols.get(self.col).map(|c| RECT {
+                left: c.rect.left,
+                top: r.top,
+                right: c.rect.right,
+                bottom: r.bottom,
+            })
+        })))
+    }
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(core::ptr::null_mut())
+    }
+    fn SetFocus(&self) -> Result<()> {
+        self.ctx.src.select(self.ctx.hwnd, Some(self.row));
+        Ok(())
+    }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        list_el(self.ctx).cast()
+    }
+}
+
+impl IGridItemProvider_Impl for CellElement_Impl {
+    fn Row(&self) -> Result<i32> {
+        Ok(i32::try_from(self.row).unwrap_or(i32::MAX))
+    }
+    fn Column(&self) -> Result<i32> {
+        Ok(self.col as i32)
+    }
+    fn RowSpan(&self) -> Result<i32> {
+        Ok(1)
+    }
+    fn ColumnSpan(&self) -> Result<i32> {
+        Ok(1)
+    }
+    fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
+        Ok(list_el(self.ctx))
+    }
+}
+
+impl ITableItemProvider_Impl for CellElement_Impl {
+    fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        provider_array(&[])
+    }
+    fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY> {
+        provider_array(&[header_item_el(self.ctx, self.col)])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window plumbing and events
+
+/// The list provider for one window, kept by the pane so `WM_GETOBJECT` always returns the same
+/// object. Dropping it disconnects it from UIA clients.
+pub struct UiaRoot {
+    root: IRawElementProviderSimple,
+}
+
+impl UiaRoot {
+    pub fn new(hwnd: HWND, src: &'static dyn UiaListSource) -> Self {
+        Self {
+            root: list_el(Ctx {
+                hwnd: hwnd.0 as isize,
+                src,
+            }),
+        }
+    }
+
+    /// A reference to hand to `WM_GETOBJECT` / events without keeping app state borrowed.
+    pub fn handle(&self) -> UiaRootRef {
+        UiaRootRef(self.root.clone())
+    }
+}
+
+/// Cloned reference to a list provider (does not disconnect on drop).
+#[derive(Clone)]
+pub struct UiaRootRef(IRawElementProviderSimple);
+
+impl UiaRootRef {
+    /// Answers `WM_GETOBJECT`. Call with no app state borrowed: UIA may call back synchronously.
+    pub fn answer_get_object(&self, hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: standard `WM_GETOBJECT` reply for our own window with a live provider.
+        unsafe { UiaReturnRawElementProvider(hwnd, wp, lp, &self.0) }
+    }
+
+    /// Tells clients the rows changed (new folder, reload, sort). Cheap no-op without clients.
+    pub fn raise_children_invalidated(&self) {
+        if clients_listening() {
+            let mut id = [0i32; 0];
+            // SAFETY: valid provider; an empty runtime id is allowed for the root.
+            let _ = unsafe {
+                UiaRaiseStructureChangedEvent(
+                    &self.0,
+                    StructureChangeType_ChildrenInvalidated,
+                    id.as_mut_ptr(),
+                    0,
+                )
+            };
+        }
+    }
+}
+
+impl Drop for UiaRoot {
+    fn drop(&mut self) {
+        // SAFETY: disconnecting our own provider so clients drop their references.
+        let _ = unsafe { UiaDisconnectProvider(&self.root) };
+    }
+}
+
+/// True if any UIA client (for example Narrator) is listening for events.
+pub fn clients_listening() -> bool {
+    // SAFETY: no preconditions.
+    unsafe { UiaClientsAreListening() }.as_bool()
+}
+
+/// Announces that `row` of list `hwnd` is now selected (and focused, if the list has keyboard
+/// focus). No-op without clients.
+pub fn raise_row_selected(hwnd: HWND, src: &'static dyn UiaListSource, row: usize, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    let el = row_el(
+        Ctx {
+            hwnd: hwnd.0 as isize,
+            src,
+        },
+        row,
+    );
+    // SAFETY: valid provider for an existing row.
+    unsafe {
+        let _ = UiaRaiseAutomationEvent(&el, UIA_SelectionItem_ElementSelectedEventId);
+        if focused {
+            let _ = UiaRaiseAutomationEvent(&el, UIA_AutomationFocusChangedEventId);
+        }
+    }
+}
+
+/// Releases UIA's hold on `hwnd` (call on `WM_DESTROY`).
+pub fn release_window(hwnd: HWND) {
+    // SAFETY: documented cleanup call: null provider with wParam/lParam 0.
+    let _ = unsafe {
+        UiaReturnRawElementProvider(
+            hwnd,
+            WPARAM(0),
+            LPARAM(0),
+            None::<&IRawElementProviderSimple>,
+        )
+    };
+}
+
+/// Disconnects every provider of this process (call once at shutdown).
+pub fn disconnect_all() {
+    // SAFETY: no preconditions.
+    let _ = unsafe { UiaDisconnectAllProviders() };
+}
+
+/// `lParam` value of `WM_GETOBJECT` that asks for a UIA provider.
+pub const ROOT_OBJECT_ID: i32 = UiaRootObjectId;

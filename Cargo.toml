@@ -19,6 +19,7 @@ repository = "https://github.com/sunho0248/quad-explorer"
 [workspace.dependencies]
 log = { version = "0.4", features = ["std"] }
 windows = "0.101"
+windows-core = "0.101"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

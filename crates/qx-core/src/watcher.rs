@@ -927,9 +927,14 @@ mod tests {
 
             // Dropping `Watcher` while opener is uninterruptibly stalled must finish in bounded time!
             let t0 = Instant::now();
+            let watchdog = qx_win::test_watchdog::Watchdog::arm(
+                "Watcher::drop with a stalled open",
+                Duration::from_secs(5),
+            );
             drop(_healthy_w);
             drop(_stalled_w);
             drop(watcher);
+            watchdog.disarm();
             let elapsed = t0.elapsed();
             assert!(
                 elapsed < Duration::from_secs(1),

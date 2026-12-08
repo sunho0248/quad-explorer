@@ -60,7 +60,7 @@ impl Tab {
     /// Clears cached listing/view to reclaim memory when evicted as an excess hidden tab.
     pub fn evict_listing(&mut self) {
         self.listing = Listing::new();
-        self.view = View::default();
+        self.view.clear();
         self.listing_loaded = false;
     }
 }

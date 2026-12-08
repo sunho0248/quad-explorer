@@ -72,6 +72,10 @@ pub struct Icon {
     raw: HICON,
 }
 
+// SAFETY: an HICON is a process-wide USER handle usable from any thread; `Icon` owns it
+// exclusively, so moving it (e.g. from the shell thread to the UI thread) is sound.
+unsafe impl Send for Icon {}
+
 impl Icon {
     /// # Safety
     /// `raw` must be a valid, non-shared `HICON` created by the caller.
@@ -720,6 +724,37 @@ pub fn screen_to_client(hwnd: HWND, mut pt: POINT) -> POINT {
     pt
 }
 
+/// Converts a client RECT of `hwnd` to screen coordinates.
+pub fn client_rect_to_screen(hwnd: HWND, rc: RECT) -> RECT {
+    let mut pts = [
+        POINT {
+            x: rc.left,
+            y: rc.top,
+        },
+        POINT {
+            x: rc.right,
+            y: rc.bottom,
+        },
+    ];
+    // SAFETY: `pts` is a valid stack array of two POINTs.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pts[0]);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pts[1]);
+    }
+    RECT {
+        left: pts[0].x,
+        top: pts[0].y,
+        right: pts[1].x,
+        bottom: pts[1].y,
+    }
+}
+
+/// Paints `hwnd` now if it has an invalid region (sends `WM_PAINT` synchronously).
+pub fn update_window(hwnd: HWND) {
+    // SAFETY: `UpdateWindow` on a window handle has no memory-safety preconditions.
+    let _ = unsafe { windows::Win32::Graphics::Gdi::UpdateWindow(hwnd) };
+}
+
 pub fn dwm_flush() {
     // SAFETY: Standard compositor sync call.
     let _ = unsafe { DwmFlush() };
@@ -747,6 +782,54 @@ pub fn run_message_loop() {
     // SAFETY: Standard Win32 message pump.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Creates the calling thread's message queue (so `post_thread_wake` can reach it) and returns
+/// the thread id.
+pub fn init_thread_message_queue() -> u32 {
+    let mut msg = MSG::default();
+    // SAFETY: `PeekMessageW` with `PM_NOREMOVE` only forces queue creation.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+            &mut msg,
+            None,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+        );
+        windows::Win32::System::Threading::GetCurrentThreadId()
+    }
+}
+
+/// Posts a `WM_NULL` to thread `tid` to wake its `wait_for_thread_messages`.
+pub fn post_thread_wake(tid: u32) -> bool {
+    // SAFETY: Posting `WM_NULL` to a thread queue has no side effects beyond waking it.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+            tid,
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    }
+    .is_ok()
+}
+
+/// Waits up to `timeout_ms` for any message on this thread's queue, then dispatches every
+/// queued message (an STA thread must pump so COM and the shell can call back into it).
+pub fn wait_and_pump_thread_messages(timeout_ms: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    };
+    // SAFETY: Waiting on no handles with a message wake mask is valid; the pump is standard.
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

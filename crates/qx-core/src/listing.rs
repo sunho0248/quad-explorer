@@ -52,23 +52,46 @@ impl Listing {
         }
     }
 
-    /// Appends an entry whose UTF-16 name is copied into the contiguous name arena.
+    /// Appends an entry whose UTF-16 name is copied into the name arena and whose natural sort key
+    /// (`LCMapStringEx`, §2.3) is built into the key arena. Called on I/O workers during
+    /// enumeration, so the UI thread only sorts indices.
     pub fn push(&mut self, name_utf16: &[u16], size: u64, mtime: i64, attrs: u32) {
-        let Ok(name_offset) = u32::try_from(self.names.len()) else {
-            return;
-        };
         let name_len = u16::try_from(name_utf16.len()).unwrap_or(u16::MAX);
-        self.names
-            .extend_from_slice(&name_utf16[..name_len as usize]);
+        let name = &name_utf16[..name_len as usize];
+        let key_start = self.keys.len();
+        qx_win::text::append_sort_key(name, &mut self.keys);
+        if !self.push_entry(name, key_start, size, mtime, attrs) {
+            self.keys.truncate(key_start);
+        }
+    }
+
+    /// Appends an entry whose sort key bytes are already at `keys[key_start..]`.
+    fn push_entry(
+        &mut self,
+        name: &[u16],
+        key_start: usize,
+        size: u64,
+        mtime: i64,
+        attrs: u32,
+    ) -> bool {
+        let (Ok(name_offset), Ok(key_offset)) =
+            (u32::try_from(self.names.len()), u32::try_from(key_start))
+        else {
+            return false;
+        };
+        let key_len = u16::try_from(self.keys.len() - key_start).unwrap_or(0);
+        self.keys.truncate(key_start + key_len as usize);
+        self.names.extend_from_slice(name);
         self.entries.push(Entry {
             name_offset,
-            name_len,
-            key_len: 0,
-            key_offset: 0,
+            name_len: name.len() as u16,
+            key_len,
+            key_offset,
             attrs,
             size,
             mtime,
         });
+        true
     }
 
     /// Appends all entries from another listing chunk (used for incremental big-folder loads).
@@ -127,6 +150,14 @@ impl Listing {
         let start = entry.name_offset as usize;
         let end = start.saturating_add(entry.name_len as usize);
         self.names.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns the sort key bytes for `entry` (compare with `memcmp`), or empty if out of range.
+    #[inline]
+    pub fn key_bytes(&self, entry: &Entry) -> &[u8] {
+        let start = entry.key_offset as usize;
+        let end = start.saturating_add(entry.key_len as usize);
+        self.keys.get(start..end).unwrap_or(&[])
     }
 
     /// Total heap bytes currently allocated by this listing (entries + names + sort keys).
@@ -213,9 +244,12 @@ impl Listing {
                 None => self.entries.len(),
             };
             let mut compacted = Listing::with_capacity(kept, self.names.len());
+            compacted.keys.reserve(self.keys.len());
             for (i, e) in self.entries.iter().enumerate() {
                 if removed_mask.as_ref().is_none_or(|m| !m[i]) {
-                    compacted.push(self.name_utf16(e), e.size, e.mtime, e.attrs);
+                    let key_start = compacted.keys.len();
+                    compacted.keys.extend_from_slice(self.key_bytes(e));
+                    compacted.push_entry(self.name_utf16(e), key_start, e.size, e.mtime, e.attrs);
                 }
             }
             *self = compacted;
@@ -225,36 +259,140 @@ impl Listing {
     }
 }
 
-/// Ordered index view into a `Listing` (`Vec<u32>`).
+/// Ordered index view into a `Listing`: the rows a pane shows, sorted by `SortSpec` (§2.1, §2.3).
 ///
-/// Sorting and filtering in later PRs reorder `View` without mutating `Listing`.
+/// `name_order` keeps every entry in natural name order (sort key, then raw name, then index, so
+/// the order is total). Other columns sort on plain integers and break ties by the position in
+/// `name_order`, so every sort is stable and deterministic without comparing keys again.
 #[derive(Debug, Default, Clone)]
 pub struct View {
     indices: Vec<u32>,
+    name_order: Vec<u32>,
+    spec: SortSpec,
 }
 
 impl View {
+    /// Builds a view of every entry in `listing`, sorted by `spec`.
+    pub fn sorted(listing: &Listing, spec: SortSpec) -> Self {
+        let mut v = Self {
+            spec,
+            ..Self::default()
+        };
+        v.rebuild(listing);
+        v
+    }
+
+    /// Unsorted view in listing order (for tests and callers that sort later).
     pub fn identity(len: usize) -> Self {
         let count = u32::try_from(len).unwrap_or(u32::MAX);
         Self {
             indices: (0..count).collect(),
+            name_order: (0..count).collect(),
+            spec: SortSpec::default(),
         }
     }
 
-    pub fn extend_identity(&mut self, old_len: usize, new_len: usize) {
-        if new_len <= old_len {
+    /// Re-sorts every entry from scratch (after a listing was replaced or compacted).
+    pub fn rebuild(&mut self, listing: &Listing) {
+        let count = u32::try_from(listing.len()).unwrap_or(u32::MAX);
+        self.name_order.clear();
+        self.name_order.extend(0..count);
+        self.name_order
+            .sort_unstable_by(|&a, &b| cmp_name(listing, a, b));
+        self.derive(listing);
+    }
+
+    /// Merges entries `old_len..listing.len()` (a freshly appended batch) into the sorted view:
+    /// the batch is sorted on its own, then merged in O(n), so the list stays sorted while a big
+    /// folder loads and already-visible rows keep their relative order.
+    pub fn append(&mut self, listing: &Listing, old_len: usize) {
+        let (Ok(start), Ok(end)) = (u32::try_from(old_len), u32::try_from(listing.len())) else {
+            return;
+        };
+        if end <= start {
             return;
         }
-        self.indices.reserve(new_len - old_len);
-        for i in old_len..new_len {
-            if let Ok(idx) = u32::try_from(i) {
-                self.indices.push(idx);
+        let mut batch: Vec<u32> = (start..end).collect();
+        batch.sort_unstable_by(|&a, &b| cmp_name(listing, a, b));
+        let old = std::mem::take(&mut self.name_order);
+        let mut merged = Vec::with_capacity(old.len() + batch.len());
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < batch.len() {
+            if cmp_name(listing, batch[j], old[i]).is_lt() {
+                merged.push(batch[j]);
+                j += 1;
+            } else {
+                merged.push(old[i]);
+                i += 1;
             }
         }
+        merged.extend_from_slice(&old[i..]);
+        merged.extend_from_slice(&batch[j..]);
+        self.name_order = merged;
+        self.derive(listing);
     }
 
+    /// Changes the sort column/direction without re-comparing names.
+    pub fn set_sort(&mut self, listing: &Listing, spec: SortSpec) {
+        self.spec = spec;
+        self.derive(listing);
+    }
+
+    #[inline]
+    pub fn spec(&self) -> SortSpec {
+        self.spec
+    }
+
+    /// Recomputes `indices` from `name_order` for the current `spec`. Folders always come first.
+    fn derive(&mut self, listing: &Listing) {
+        self.indices.clear();
+        self.indices.reserve(self.name_order.len());
+        let desc = self.spec.descending;
+        let is_dir = |idx: u32| listing.get(idx as usize).is_some_and(Entry::is_dir);
+        if self.spec.column == SortColumn::Name {
+            for want_dir in [true, false] {
+                let group = self
+                    .name_order
+                    .iter()
+                    .copied()
+                    .filter(|&i| is_dir(i) == want_dir);
+                if desc {
+                    let start = self.indices.len();
+                    self.indices.extend(group);
+                    self.indices[start..].reverse();
+                } else {
+                    self.indices.extend(group);
+                }
+            }
+            return;
+        }
+        // (files after folders: 1 bit) (column value: 64 bits) (name position: 32 bits).
+        let mut keys: Vec<u128> = Vec::with_capacity(self.name_order.len());
+        for (pos, &idx) in self.name_order.iter().enumerate() {
+            let Some(e) = listing.get(idx as usize) else {
+                continue;
+            };
+            let dir = e.is_dir();
+            let primary = match self.spec.column {
+                SortColumn::Name => 0,
+                SortColumn::Size if dir => 0,
+                SortColumn::Size => e.size,
+                SortColumn::Modified => (e.mtime as u64) ^ (1 << 63),
+                SortColumn::Type if dir => 0,
+                SortColumn::Type => packed_extension(listing.name_utf16(e)),
+            };
+            let primary = if desc { !primary } else { primary };
+            keys.push((u128::from(!dir) << 127) | (u128::from(primary) << 32) | pos as u128);
+        }
+        keys.sort_unstable();
+        self.indices
+            .extend(keys.iter().map(|&k| self.name_order[(k as u32) as usize]));
+    }
+
+    /// Clears rows but keeps the sort spec (so a reload shows the same order).
     pub fn clear(&mut self) {
         self.indices.clear();
+        self.name_order.clear();
     }
 
     #[inline]
@@ -270,6 +408,120 @@ impl View {
     #[inline]
     pub fn entry_index(&self, row: usize) -> Option<usize> {
         self.indices.get(row).map(|&idx| idx as usize)
+    }
+
+    /// Returns the row showing listing entry `entry_idx` (linear scan).
+    pub fn row_of_entry(&self, entry_idx: usize) -> Option<usize> {
+        let target = u32::try_from(entry_idx).ok()?;
+        self.indices.iter().position(|&i| i == target)
+    }
+}
+
+/// Columns a pane can sort by (§2.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Type,
+}
+
+impl SortColumn {
+    pub const ALL: [SortColumn; 4] = [Self::Name, Self::Size, Self::Modified, Self::Type];
+}
+
+/// Sort column plus direction. Folders stay first in both directions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SortSpec {
+    pub column: SortColumn,
+    pub descending: bool,
+}
+
+impl SortSpec {
+    /// Header-click behavior: the same column flips direction, a new column starts ascending.
+    pub fn clicked(self, column: SortColumn) -> Self {
+        if self.column == column {
+            Self {
+                column,
+                descending: !self.descending,
+            }
+        } else {
+            Self {
+                column,
+                descending: false,
+            }
+        }
+    }
+}
+
+/// Natural name order: sort key bytes, then the raw UTF-16 name, then the entry index.
+#[inline]
+fn cmp_name(listing: &Listing, a: u32, b: u32) -> std::cmp::Ordering {
+    match (listing.get(a as usize), listing.get(b as usize)) {
+        (Some(ea), Some(eb)) => listing
+            .key_bytes(ea)
+            .cmp(listing.key_bytes(eb))
+            .then_with(|| listing.name_utf16(ea).cmp(listing.name_utf16(eb)))
+            .then(a.cmp(&b)),
+        _ => a.cmp(&b),
+    }
+}
+
+/// Packs the first 4 UTF-16 units of the extension (ASCII lowercased) into a big-endian `u64`, so
+/// comparing the integers compares extensions ordinally. Names without a dot have extension "".
+///
+/// shortcut: extensions longer than 4 units tie on their first 4 and fall back to name order;
+/// widen to `u128` if such extensions ever need exact grouping.
+pub fn packed_extension(name: &[u16]) -> u64 {
+    let Some(dot) = name.iter().rposition(|&c| c == u16::from(b'.')) else {
+        return 0;
+    };
+    let mut packed = 0u64;
+    for i in 0..4 {
+        let c = name.get(dot + 1 + i).copied().unwrap_or(0);
+        let c = if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+            c + 32
+        } else {
+            c
+        };
+        packed = (packed << 16) | u64::from(c);
+    }
+    packed
+}
+
+/// Returns the extension (after the last dot) of `name`, or empty.
+pub fn extension(name: &[u16]) -> &[u16] {
+    match name.iter().rposition(|&c| c == u16::from(b'.')) {
+        Some(dot) => &name[dot + 1..],
+        None => &[],
+    }
+}
+
+/// Builds an in-memory listing shaped like `cargo xtask fixtures` output (mixed Korean/English
+/// names, varied sizes and dates, 1 folder in 50) for perf checks.
+pub fn fixture_listing(count: usize) -> Listing {
+    let mut l = Listing::with_capacity(count, count * 20);
+    for i in 0..count {
+        let name: Vec<u16> = fixture_name(i).encode_utf16().collect();
+        let attrs = if i % 50 == 0 {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            0x20
+        };
+        let size = (i as u64).wrapping_mul(7919) % 900_000;
+        let mtime = 133_000_000_000_000_000 + (i as i64).wrapping_mul(104_729) % 10_000_000_000;
+        l.push(&name, size, mtime, attrs);
+    }
+    l
+}
+
+/// File name of fixture entry `i` (shared by `xtask fixtures` and `fixture_listing`).
+pub fn fixture_name(i: usize) -> String {
+    match i % 3 {
+        0 => format!("보고서_{i:05}_최종.xlsx"),
+        1 => format!("photo_{i:05}.jpg"),
+        _ => format!("Notes {} draft{}.txt", i % 997, i),
     }
 }
 
@@ -359,5 +611,313 @@ mod tests {
             b_upper.as_slice()
         );
         assert_eq!(listing.names.len(), b_upper.len() + c.len());
+    }
+
+    fn u16s(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn names_in_order(listing: &Listing, view: &View) -> Vec<String> {
+        (0..view.len())
+            .map(|r| {
+                let e = listing.get(view.entry_index(r).unwrap()).unwrap();
+                String::from_utf16_lossy(listing.name_utf16(e))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn natural_sort_folders_first_every_column_both_directions() {
+        let mut l = Listing::new();
+        // (name, size, mtime, attrs)
+        for (n, size, mtime, attrs) in [
+            ("file10.txt", 5, 300, 0x20),
+            ("file2.txt", 50, 100, 0x20),
+            ("File1.TXT", 50, 200, 0x20),
+            ("zeta", 0, 50, 0x10),
+            ("alpha", 0, 400, 0x10),
+            ("보고서 2.xlsx", 7, 250, 0x20),
+            ("readme", 1, 10, 0x20),
+        ] {
+            l.push(&u16s(n), size, mtime, attrs);
+        }
+        let by = |column, descending| {
+            names_in_order(&l, &View::sorted(&l, SortSpec { column, descending }))
+        };
+
+        assert_eq!(
+            by(SortColumn::Name, false)[..5],
+            ["alpha", "zeta", "File1.TXT", "file2.txt", "file10.txt"]
+        );
+        let name_desc = by(SortColumn::Name, true);
+        assert_eq!(name_desc[..2], ["zeta", "alpha"], "folders stay first");
+        assert_eq!(
+            name_desc[name_desc.len() - 3..],
+            ["file10.txt", "file2.txt", "File1.TXT"]
+        );
+
+        // Size: folders by name first, equal sizes (50) tie-break by natural name order.
+        assert_eq!(
+            by(SortColumn::Size, false),
+            [
+                "alpha",
+                "zeta",
+                "readme",
+                "file10.txt",
+                "보고서 2.xlsx",
+                "File1.TXT",
+                "file2.txt"
+            ]
+        );
+        assert_eq!(
+            by(SortColumn::Size, true),
+            [
+                "alpha",
+                "zeta",
+                "File1.TXT",
+                "file2.txt",
+                "보고서 2.xlsx",
+                "file10.txt",
+                "readme"
+            ]
+        );
+        assert_eq!(
+            by(SortColumn::Modified, false),
+            [
+                "zeta",
+                "alpha",
+                "readme",
+                "file2.txt",
+                "File1.TXT",
+                "보고서 2.xlsx",
+                "file10.txt"
+            ]
+        );
+        assert_eq!(by(SortColumn::Modified, true)[..2], ["alpha", "zeta"]);
+        // Type: "" < "txt" (case-insensitive) < "xlsx"; ties by name.
+        assert_eq!(
+            by(SortColumn::Type, false),
+            [
+                "alpha",
+                "zeta",
+                "readme",
+                "File1.TXT",
+                "file2.txt",
+                "file10.txt",
+                "보고서 2.xlsx"
+            ]
+        );
+        assert_eq!(
+            by(SortColumn::Type, true),
+            [
+                "alpha",
+                "zeta",
+                "보고서 2.xlsx",
+                "File1.TXT",
+                "file2.txt",
+                "file10.txt",
+                "readme"
+            ]
+        );
+    }
+
+    #[test]
+    fn appended_batches_merge_into_the_same_order_as_a_full_sort() {
+        let mut full = Listing::new();
+        let mut streamed = Listing::new();
+        let spec = SortSpec {
+            column: SortColumn::Size,
+            descending: true,
+        };
+        let mut view = View::sorted(&streamed, spec);
+        for batch in 0..5u64 {
+            let mut chunk = Listing::new();
+            for i in 0..200u64 {
+                let n = (i * 7919 + batch * 31) % 1000;
+                let name = u16s(&format!("item {n} b{batch}.dat"));
+                full.push(&name, n % 13, 0, if n % 17 == 0 { 0x10 } else { 0x20 });
+                chunk.push(&name, n % 13, 0, if n % 17 == 0 { 0x10 } else { 0x20 });
+            }
+            let old = streamed.len();
+            streamed.extend_from_chunk(&chunk);
+            view.append(&streamed, old);
+        }
+        assert_eq!(
+            names_in_order(&streamed, &view),
+            names_in_order(&full, &View::sorted(&full, spec))
+        );
+    }
+
+    #[test]
+    fn spec_click_toggles_direction_only_on_same_column() {
+        let s = SortSpec::default();
+        assert!(s.clicked(SortColumn::Name).descending);
+        let t = s.clicked(SortColumn::Size);
+        assert_eq!((t.column, t.descending), (SortColumn::Size, false));
+    }
+
+    /// §2.3: key order vs `StrCmpLogicalW` on a broad corpus. Known differences are listed and
+    /// documented in docs/architecture.md §2.3; any other difference fails the test.
+    #[test]
+    fn sort_key_order_matches_strcmplogicalw_except_documented_cases() {
+        let corpus = [
+            "file2.txt",
+            "file10.txt",
+            "file1.txt",
+            "File3.txt",
+            "file02.txt",
+            "file002.txt",
+            "a",
+            "A",
+            "b",
+            "B",
+            "_a",
+            "-a",
+            ".a",
+            "~a",
+            "!a",
+            "#a",
+            "(a)",
+            "[a]",
+            "a b",
+            "a  b",
+            "a-b",
+            "a_b",
+            "a.b",
+            "ab",
+            "a1",
+            "a01",
+            "a001",
+            "a1b",
+            "a01b",
+            "a10b",
+            "a9b",
+            "x99999999999999999999",
+            "x100000000000000000000",
+            "x0",
+            "x00",
+            "1",
+            "01",
+            "10",
+            "1.5",
+            "1.10",
+            "v1.2.10",
+            "v1.2.9",
+            "보고서",
+            "보고서 2",
+            "보고서 10",
+            "보고서2",
+            "가",
+            "나",
+            "다",
+            "ㄱ",
+            "한글a",
+            "한글A",
+            "한글1",
+            "日本",
+            "Ωmega",
+            "émile",
+            "emile",
+            "Zeta",
+            "zeta",
+            "Äpfel",
+            "apfel",
+            "photo_00001.jpg",
+            "photo_00010.jpg",
+            "보고서_00003_최종.xlsx",
+            "보고서_00030_최종.xlsx",
+            "😀smile",
+            "smile",
+        ];
+        let names: Vec<Vec<u16>> = corpus.iter().map(|s| u16s(s)).collect();
+        let mut l = Listing::new();
+        for n in &names {
+            l.push(n, 0, 0, 0x20);
+        }
+        let key_order = names_in_order(&l, &View::sorted(&l, SortSpec::default()));
+        let mut logical: Vec<&str> = corpus.to_vec();
+        logical.sort_by(|a, b| {
+            let wa = qx_win::WideCString::new(a).unwrap();
+            let wb = qx_win::WideCString::new(b).unwrap();
+            qx_win::text::compare_logical(&wa, &wb).then_with(|| a.cmp(b))
+        });
+        let pos = |order: &[String], s: &str| order.iter().position(|x| x == s).unwrap();
+        let logical_owned: Vec<String> = logical.iter().map(|s| s.to_string()).collect();
+        let mut diffs = Vec::new();
+        for (i, a) in corpus.iter().enumerate() {
+            for b in &corpus[i + 1..] {
+                let k = pos(&key_order, a) < pos(&key_order, b);
+                let g = pos(&logical_owned, a) < pos(&logical_owned, b);
+                if k != g {
+                    diffs.push(format!("{a} / {b}"));
+                }
+            }
+        }
+        let documented: &[&str] = &DOCUMENTED_ORDER_DIFFERENCES;
+        let unexpected: Vec<&String> = diffs
+            .iter()
+            .filter(|d| !documented.contains(&d.as_str()))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "undocumented order differences vs StrCmpLogicalW: {unexpected:?}\nall: {diffs:?}"
+        );
+    }
+
+    /// Pairs whose relative order differs between the sort keys and `StrCmpLogicalW`.
+    const DOCUMENTED_ORDER_DIFFERENCES: [&str; 0] = [];
+
+    /// Budget B4 (§5): re-sort 100,000 entries by name <= 15 ms, by size/date/type <= 5 ms.
+    /// `cargo test -p qx-core --release -- --ignored perf`.
+    #[test]
+    #[ignore = "perf budget, run in release"]
+    fn perf_resort_100k_within_b4() {
+        // `xtask perf --ci` sets 3: CI runners get 3x the time targets (§5).
+        let scale: f64 = std::env::var("QX_PERF_TIME_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0);
+        let l = crate::listing::fixture_listing(100_000);
+        let t = std::time::Instant::now();
+        let mut view = View::sorted(&l, SortSpec::default());
+        println!(
+            "full name sort of 100k (keys exist, part of B3): {:.2} ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        for (column, budget_ms) in [
+            (SortColumn::Name, 15.0 * scale),
+            (SortColumn::Size, 5.0 * scale),
+            (SortColumn::Modified, 5.0 * scale),
+            (SortColumn::Type, 5.0 * scale),
+        ] {
+            let mut runs = Vec::new();
+            for i in 0..7 {
+                // Start from another column so each run is a real re-sort.
+                view.set_sort(
+                    &l,
+                    SortSpec {
+                        column: SortColumn::Size,
+                        descending: true,
+                    },
+                );
+                let spec = SortSpec {
+                    column,
+                    descending: i % 2 == 1,
+                };
+                let t = std::time::Instant::now();
+                view.set_sort(&l, spec);
+                runs.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            runs.sort_by(f64::total_cmp);
+            let median = runs[3];
+            println!(
+                "B4 {column:?}: median {median:.2} ms, min {:.2} ms",
+                runs[0]
+            );
+            assert!(
+                median <= budget_ms,
+                "B4 {column:?} {median:.2} ms > {budget_ms} ms"
+            );
+        }
     }
 }
