@@ -979,4 +979,118 @@ mod tests {
             assert_eq!(refs(&obj), before, "destroying the array released it");
         }
     }
+
+    /// Direct provider test for `ISelectionItemProvider::RemoveFromSelection`:
+    /// - Calling it on an unselected row leaves the other selected row intact (including after a
+    ///   reorder moves another item into the old row index).
+    /// - Calling it on the selected row clears the selection.
+    /// - Calling it after the item disappears returns `UIA_E_ELEMENTNOTAVAILABLE`.
+    #[test]
+    fn remove_from_selection_only_clears_matching_pinned_item() {
+        use std::sync::{Mutex, OnceLock};
+
+        struct MockState {
+            generation: u64,
+            names: Vec<Vec<u16>>,
+            selected: Option<usize>,
+        }
+        struct MockSource;
+
+        static MOCK: OnceLock<Mutex<MockState>> = OnceLock::new();
+        fn state() -> &'static Mutex<MockState> {
+            MOCK.get_or_init(|| {
+                Mutex::new(MockState {
+                    generation: 1,
+                    names: vec![wide("alpha.txt"), wide("beta.txt")],
+                    selected: Some(1),
+                })
+            })
+        }
+
+        impl UiaListSource for MockSource {
+            fn list(&self, _hwnd: isize) -> Option<UiaList> {
+                let s = state().lock().unwrap();
+                Some(UiaList {
+                    name: wide("mock"),
+                    rows: s.names.len(),
+                    selected: s.selected,
+                    has_focus: true,
+                })
+            }
+            fn row(&self, _hwnd: isize, row: usize) -> Option<UiaRow> {
+                let s = state().lock().unwrap();
+                let name = s.names.get(row)?.clone();
+                Some(UiaRow {
+                    item: UiaItem {
+                        generation: s.generation,
+                        name: name.clone(),
+                    },
+                    name: name.clone(),
+                    cells: [name, Vec::new(), Vec::new(), Vec::new()],
+                    selected: s.selected == Some(row),
+                    rect: None,
+                })
+            }
+            fn row_of_item(&self, _hwnd: isize, item: &UiaItem) -> Option<usize> {
+                let s = state().lock().unwrap();
+                if s.generation != item.generation {
+                    return None;
+                }
+                s.names.iter().position(|n| n == &item.name)
+            }
+            fn columns(&self, _hwnd: isize) -> Option<[UiaColumn; COLUMNS]> {
+                None
+            }
+            fn hit_test(&self, _hwnd: isize, _x: i32, _y: i32) -> Option<UiaHit> {
+                None
+            }
+            fn select(&self, _hwnd: isize, row: Option<usize>) {
+                state().lock().unwrap().selected = row;
+            }
+            fn invoke(&self, _hwnd: isize, _row: usize, _item: UiaItem) -> bool {
+                true
+            }
+            fn scroll_into_view(&self, _hwnd: isize, _row: usize) {}
+            fn sort(&self, _hwnd: isize, _column: usize) {}
+            fn focus(&self, _hwnd: isize) {}
+        }
+
+        static SRC: MockSource = MockSource;
+        {
+            let mut s = state().lock().unwrap();
+            s.generation = 1;
+            s.names = vec![wide("alpha.txt"), wide("beta.txt")];
+            s.selected = Some(1); // beta.txt selected
+        }
+        let ctx = Ctx { hwnd: 1, src: &SRC };
+        let alpha_sel: ISelectionItemProvider = row_el(ctx, 0).cast().unwrap();
+        let beta_sel: ISelectionItemProvider = row_el(ctx, 1).cast().unwrap();
+
+        // SAFETY: Direct COM provider calls on our in-process `RowElement`.
+        unsafe {
+            // Removing selection from unselected alpha leaves beta selected.
+            alpha_sel.RemoveFromSelection().unwrap();
+            assert_eq!(state().lock().unwrap().selected, Some(1));
+
+            // Reorder: beta moves to row 0 (selected), alpha moves to row 1 (unselected).
+            {
+                let mut s = state().lock().unwrap();
+                s.names.swap(0, 1);
+                s.selected = Some(0);
+            }
+            // Old alpha provider (originally created at row 0!) resolves to alpha at row 1, so it
+            // MUST NOT deselect beta now sitting at row 0.
+            alpha_sel.RemoveFromSelection().unwrap();
+            assert_eq!(state().lock().unwrap().selected, Some(0));
+
+            // Old beta provider follows beta to row 0 and clears its selection.
+            beta_sel.RemoveFromSelection().unwrap();
+            assert_eq!(state().lock().unwrap().selected, None);
+
+            // After load generation changes, RemoveFromSelection reports element not available.
+            state().lock().unwrap().generation = 2;
+            let err = beta_sel.RemoveFromSelection().unwrap_err();
+            assert_eq!(err.code().0, UIA_E_ELEMENTNOTAVAILABLE as i32);
+        }
+    }
 }

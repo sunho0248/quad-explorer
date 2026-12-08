@@ -104,22 +104,40 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(1);
 const KEYS_STOPPED: u64 = u64::MAX;
 
 /// B11 sampler shared by the key-posting thread and the UI thread, with at most one key in
-/// flight. `posted_us` is 0 (no key pending), the post time of the pending key, or
+/// flight. Both threads measure against the same monotonic `epoch: Instant`. `posted_us` is 0
+/// (no key pending), the monotonic post timestamp (microseconds >= 1 since `epoch`), or
 /// `KEYS_STOPPED`; only the poster moves it off 0 to a post time, only the UI thread moves it
 /// back, so a send time is never overwritten before its key is handled.
-#[derive(Default)]
 struct KeySampler {
+    epoch: Instant,
     posted_us: AtomicU64,
     timed_out: AtomicBool,
 }
 
 impl KeySampler {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            posted_us: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    /// Monotonic microseconds since `self.epoch` (clamped to `1..KEYS_STOPPED` so `0` stays
+    /// reserved for "no key pending").
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        let raw = self.epoch.elapsed().as_micros();
+        (raw.min(u128::from(KEYS_STOPPED - 1)) as u64).max(1)
+    }
+
     /// Poster thread: post one key, wait until it is handled, repeat. Ends when sampling stops,
     /// a post fails, or a key is not handled within `timeout` (marked as timed out; that key
     /// stays pending so its handler, if it ever runs, still records its full wait).
     fn run(&self, timeout: Duration, mut post: impl FnMut() -> bool) {
+        let timeout_us = timeout.as_micros().min(u128::from(u64::MAX)) as u64;
         loop {
-            let t = now_us() as u64;
+            let t = self.elapsed_us();
             if self
                 .posted_us
                 .compare_exchange(0, t, Ordering::AcqRel, Ordering::Acquire)
@@ -133,9 +151,8 @@ impl KeySampler {
                     .compare_exchange(t, 0, Ordering::AcqRel, Ordering::Acquire);
                 return;
             }
-            let start = Instant::now();
             while self.posted_us.load(Ordering::Acquire) == t {
-                if start.elapsed() >= timeout {
+                if self.elapsed_us().saturating_sub(t) >= timeout_us {
                     self.timed_out.store(true, Ordering::Release);
                     return;
                 }
@@ -145,10 +162,16 @@ impl KeySampler {
         }
     }
 
-    /// UI thread, the key handler runs: the pending key's wait in ms, if a key is pending. A
-    /// wait at or past `KEY_TIMEOUT` times the run out and stops posting here, so it cannot slip
+    /// UI thread, the key handler runs: records the pending key's wait using the same monotonic
+    /// clock as the poster.
+    fn handled(&self) -> Option<f64> {
+        self.handled_at(self.elapsed_us())
+    }
+
+    /// Core of `handled`, accepting an explicit monotonic timestamp (`elapsed_us`) for unit tests.
+    /// A wait at or past `KEY_TIMEOUT` times the run out and stops posting here, so it cannot slip
     /// through when this acknowledgement beats the poster's next poll.
-    fn handled(&self, now_us: u64) -> Option<f64> {
+    fn handled_at(&self, now_us: u64) -> Option<f64> {
         let posted = self.posted_us.load(Ordering::Acquire);
         if posted == 0 || posted == KEYS_STOPPED {
             return None;
@@ -376,7 +399,7 @@ impl Probe {
         {
             return;
         }
-        let sampler = Arc::new(KeySampler::default());
+        let sampler = Arc::new(KeySampler::new());
         let poster = sampler.clone();
         std::thread::spawn(move || {
             let hwnd = windows::Win32::Foundation::HWND(pane as *mut core::ffi::c_void);
@@ -395,7 +418,7 @@ impl Probe {
 
     /// Pane 1's key handler is running: record how long the posted key waited.
     pub fn key_handled(&mut self) {
-        if let Some(ms) = self.keys.as_ref().and_then(|k| k.handled(now_us() as u64)) {
+        if let Some(ms) = self.keys.as_ref().and_then(|k| k.handled()) {
             self.key_ms.push(ms);
         }
         if self.keys_finishing {
@@ -508,7 +531,7 @@ mod tests {
     /// out, and the late key is recorded with its full wait, never as a short sample.
     #[test]
     fn delayed_key_is_a_timeout_and_a_long_sample() {
-        let sampler = Arc::new(KeySampler::default());
+        let sampler = Arc::new(KeySampler::new());
         let (tx, rx) = mpsc::channel();
         let poster = sampler.clone();
         let t = std::thread::spawn(move || {
@@ -519,7 +542,7 @@ mod tests {
         t.join().unwrap(); // the poster gave up after the timeout
         assert!(rx.try_recv().is_err(), "a second key was posted");
         assert!(sampler.timed_out.load(Ordering::Acquire));
-        let ms = sampler.handled(now_us() as u64).unwrap();
+        let ms = sampler.handled().unwrap();
         assert!(ms >= 150.0, "{ms}");
         assert!(sampler.try_stop());
     }
@@ -528,13 +551,15 @@ mod tests {
     /// notices: the run still times out and no further key is posted.
     #[test]
     fn late_ack_that_beats_the_poll_times_out() {
-        let sampler = Arc::new(KeySampler::default());
+        let sampler = Arc::new(KeySampler::new());
         let (tx, rx) = mpsc::channel();
         let poster = sampler.clone();
         let t =
             std::thread::spawn(move || poster.run(Duration::from_secs(60), || tx.send(()).is_ok()));
         rx.recv().unwrap();
-        let ms = sampler.handled(now_us() as u64 + 1_001_000).unwrap();
+        let ms = sampler
+            .handled_at(sampler.elapsed_us() + 1_001_000)
+            .unwrap();
         assert!(ms >= 1001.0, "{ms}");
         assert!(sampler.timed_out.load(Ordering::Acquire));
         t.join().unwrap(); // the poster stopped instead of posting the next key
@@ -548,14 +573,14 @@ mod tests {
     /// One key in flight at a time; stopping waits for the pending key, which is counted.
     #[test]
     fn one_key_in_flight_and_the_last_one_counts() {
-        let sampler = Arc::new(KeySampler::default());
+        let sampler = Arc::new(KeySampler::new());
         let (tx, rx) = mpsc::channel();
         let poster = sampler.clone();
         let t =
             std::thread::spawn(move || poster.run(Duration::from_secs(5), || tx.send(()).is_ok()));
         for _ in 0..3 {
             rx.recv().unwrap();
-            assert!(sampler.handled(now_us() as u64).is_some());
+            assert!(sampler.handled().is_some());
         }
         rx.recv().unwrap();
         assert!(!sampler.try_stop(), "stopped with a key pending");
@@ -564,13 +589,13 @@ mod tests {
             rx.try_recv().is_err(),
             "a second key was posted while one was pending"
         );
-        assert!(sampler.handled(now_us() as u64).unwrap() >= 30.0);
+        assert!(sampler.handled().unwrap() >= 30.0);
         while !sampler.try_stop() {
             rx.recv().unwrap();
-            sampler.handled(now_us() as u64);
+            sampler.handled();
         }
         t.join().unwrap();
         assert!(!sampler.timed_out.load(Ordering::Acquire));
-        assert_eq!(sampler.handled(now_us() as u64), None);
+        assert_eq!(sampler.handled(), None);
     }
 }

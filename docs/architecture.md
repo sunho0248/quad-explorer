@@ -561,7 +561,8 @@ Acceptance tests (PR 4):
   **manifest of streams actually written to the destination**, not with the list read at the
   start. That way a stream added during copying is caught.
 - Interruption: the process is killed at each step of a move (during copy, after verify, around
-  the deletion request). Afterwards no source exists without a complete copy at the destination.
+  the deletion request). Afterwards, for every source item, the source is intact OR the destination
+  has a verified complete copy.
 
 CI has one volume, so the tests force the cross-volume code path with a test switch. They also run
 by hand against a real second drive before each release.
