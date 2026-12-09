@@ -171,7 +171,9 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
   `WM_APP_DRAIN` (never more than one, posted or running) re-reads the current state for them once
   the outermost borrow ends, a close last, through the normal close path. Dropping input never
   leaves half-done state behind: a dropped button-up or capture change cancels any splitter,
-  column-divider or file drag (no resize, no drop) and releases our capture; a dropped scroll
+  column-divider or file drag (no resize, no drop) the moment the outermost borrow ends, before
+  any later mouse handler runs, and releases capture only while the window that took it for the
+  gesture still holds it, never another window's; a dropped scroll
   puts the scrollbar back on the view; a dropped UIA invoke frees its one-at-a-time reservation.
   If the main window is
   already gone, teardown completes as soon as the borrow ends, exactly once. Everything else gets
