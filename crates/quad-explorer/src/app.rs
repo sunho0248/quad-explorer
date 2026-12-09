@@ -8161,159 +8161,258 @@ mod tests {
         let main_hwnd_raw = main_win.hwnd().0 as isize;
         let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
         let pane_hwnd_w = HWND(pane_hwnd as *mut core::ffi::c_void);
-        set_focus(pane_hwnd_w);
-        let focused_before = qx_win::user::get_focus() == Some(pane_hwnd_w);
-        let (tx_selected, rx_selected) = std::sync::mpsc::channel::<()>();
-        let (tx_continue, rx_continue) = std::sync::mpsc::channel::<()>();
+        let in_ci = std::env::var_os("CI")
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+        let max_focus_attempts: u32 = if in_ci { 3 } else { 1 };
+        enum FocusReq {
+            Prepare { reset_selection: bool },
+            CheckPaneFocus,
+        }
+        enum FocusResp {
+            Prepared {
+                focused_before: bool,
+            },
+            PaneFocus {
+                focused_after_select: bool,
+                fg_at_pane_focus: bool,
+                provider_focused: Option<String>,
+            },
+        }
+        struct FocusProbe {
+            selected: String,
+            row2_has_focus: bool,
+            focused_before: bool,
+            fg_before_select: bool,
+            fg_after_select: bool,
+            fg_after_row_focus: bool,
+            focused_after_select: bool,
+            fg_at_pane_focus: bool,
+            desktop_fg_held: bool,
+            desktop_focused: Option<String>,
+            provider_focused: Option<String>,
+            attempts: u32,
+        }
+        impl FocusProbe {
+            fn all_foreground_held(&self) -> bool {
+                self.focused_before
+                    && self.fg_before_select
+                    && self.fg_after_select
+                    && self.fg_after_row_focus
+                    && self.fg_at_pane_focus
+                    && self.desktop_fg_held
+            }
+        }
+        let (tx_req, rx_req) = std::sync::mpsc::channel::<FocusReq>();
+        let (tx_resp, rx_resp) = std::sync::mpsc::channel::<FocusResp>();
 
-        let client = std::thread::spawn(move || -> windows::core::Result<Vec<String>> {
-            // SAFETY: test-only UIA client on its own MTA thread.
-            unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                let txt = |b: windows::core::BSTR| String::from_utf16_lossy(&b);
-                let uia: IUIAutomation =
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-                let list = uia.ElementFromHandle(HWND(pane_hwnd as *mut core::ffi::c_void))?;
-                let mut out = vec![
-                    format!("list:{}", list.CurrentControlType()?.0),
-                    format!("name:{}", txt(list.CurrentName()?)),
-                    format!(
-                        "list_focusable:{}",
-                        list.CurrentIsKeyboardFocusable()?.as_bool()
-                    ),
-                ];
-                let all = list.FindAll(TreeScope_Children, &uia.CreateTrueCondition()?)?;
-                let mut kinds = Vec::new();
-                for i in 0..all.Length()? {
-                    let e = all.GetElement(i)?;
-                    kinds.push(e.CurrentControlType()?.0);
-                    if e.CurrentControlType()? == UIA_ListItemControlTypeId {
-                        out.push(format!("item:{}", txt(e.CurrentName()?)));
+        let client = std::thread::spawn(
+            move || -> windows::core::Result<(Vec<String>, FocusProbe)> {
+                // SAFETY: test-only UIA client on its own MTA thread.
+                unsafe {
+                    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                    let txt = |b: windows::core::BSTR| String::from_utf16_lossy(&b);
+                    let uia: IUIAutomation =
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                    let list = uia.ElementFromHandle(HWND(pane_hwnd as *mut core::ffi::c_void))?;
+                    let mut out = vec![
+                        format!("list:{}", list.CurrentControlType()?.0),
+                        format!("name:{}", txt(list.CurrentName()?)),
+                        format!(
+                            "list_focusable:{}",
+                            list.CurrentIsKeyboardFocusable()?.as_bool()
+                        ),
+                    ];
+                    let all = list.FindAll(TreeScope_Children, &uia.CreateTrueCondition()?)?;
+                    let mut kinds = Vec::new();
+                    for i in 0..all.Length()? {
+                        let e = all.GetElement(i)?;
+                        kinds.push(e.CurrentControlType()?.0);
+                        if e.CurrentControlType()? == UIA_ListItemControlTypeId {
+                            out.push(format!("item:{}", txt(e.CurrentName()?)));
+                        }
                     }
-                }
-                out.push(format!("kinds:{kinds:?}"));
-                let grid: IUIAutomationGridPattern = list.GetCurrentPatternAs(UIA_GridPatternId)?;
-                out.push(format!(
-                    "grid:{}x{}",
-                    grid.CurrentRowCount()?,
-                    grid.CurrentColumnCount()?
-                ));
-                out.push(format!(
-                    "cell11:{}",
-                    txt(grid.GetItem(1, 1)?.CurrentName()?)
-                ));
-                let table: IUIAutomationTablePattern =
-                    list.GetCurrentPatternAs(UIA_TablePatternId)?;
-                let heads = table.GetCurrentColumnHeaders()?;
-                let mut names = Vec::new();
-                for i in 0..heads.Length()? {
-                    let h = heads.GetElement(i)?;
-                    names.push(format!(
-                        "{}={}",
-                        txt(h.CurrentName()?),
-                        txt(h.CurrentItemStatus()?)
+                    out.push(format!("kinds:{kinds:?}"));
+                    let grid: IUIAutomationGridPattern =
+                        list.GetCurrentPatternAs(UIA_GridPatternId)?;
+                    out.push(format!(
+                        "grid:{}x{}",
+                        grid.CurrentRowCount()?,
+                        grid.CurrentColumnCount()?
                     ));
-                }
-                out.push(format!("headers:{}", names.join("|")));
-                let cell_header: IUIAutomationTableItemPattern = grid
-                    .GetItem(2, 3)?
-                    .GetCurrentPatternAs(UIA_TableItemPatternId)?;
-                out.push(format!(
-                    "cell23header:{}",
-                    txt(cell_header
-                        .GetCurrentColumnHeaderItems()?
-                        .GetElement(0)?
-                        .CurrentName()?)
-                ));
-
-                // Select row 2 through SelectionItem; the list's selection and focus follow.
-                let row2 = grid.GetItem(2, 0)?.GetCachedParent().or_else(|_| {
-                    uia.ControlViewWalker()?
-                        .GetParentElement(&grid.GetItem(2, 0)?)
-                })?;
-                out.push(format!(
-                    "row2_focusable:{}",
-                    row2.CurrentIsKeyboardFocusable()?.as_bool()
-                ));
-                let sel: IUIAutomationSelectionItemPattern =
-                    row2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
-                let main_hwnd_w = HWND(main_hwnd_raw as *mut core::ffi::c_void);
-                let owns_foreground = || {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_w
-                };
-                // Bracket Select and `CurrentHasKeyboardFocus` with immediate foreground checks:
-                // Windows removes keyboard focus if another app takes the foreground mid-test.
-                let fg_before_select = owns_foreground();
-                sel.Select()?;
-                let fg_after_select = owns_foreground();
-                let selection: IUIAutomationSelectionPattern =
-                    list.GetCurrentPatternAs(UIA_SelectionPatternId)?;
-                let current = selection.GetCurrentSelection()?;
-                out.push(format!(
-                    "selected:{}",
-                    txt(current.GetElement(0)?.CurrentName()?)
-                ));
-                let row2_has_focus = row2.CurrentHasKeyboardFocus()?.as_bool();
-                let fg_after_row_focus = owns_foreground();
-                out.push(format!("row2_has_focus:{row2_has_focus}"));
-                if fg_before_select && fg_after_select && fg_after_row_focus {
-                    out.push("select_foreground_held:true".into());
-                }
-                // `GetFocusedElement()` queries the single desktop-wide foreground window. Check
-                // foreground ownership immediately before and immediately after the lookup so an
-                // unrelated foreground window can neither fail the call nor be checked as our row.
-                if owns_foreground() {
-                    let focused_res = uia.GetFocusedElement().and_then(|e| e.CurrentName());
-                    if owns_foreground() {
-                        out.push("foreground_held:true".into());
-                        out.push(format!("focused:{}", txt(focused_res?)));
+                    out.push(format!(
+                        "cell11:{}",
+                        txt(grid.GetItem(1, 1)?.CurrentName()?)
+                    ));
+                    let table: IUIAutomationTablePattern =
+                        list.GetCurrentPatternAs(UIA_TablePatternId)?;
+                    let heads = table.GetCurrentColumnHeaders()?;
+                    let mut names = Vec::new();
+                    for i in 0..heads.Length()? {
+                        let h = heads.GetElement(i)?;
+                        names.push(format!(
+                            "{}={}",
+                            txt(h.CurrentName()?),
+                            txt(h.CurrentItemStatus()?)
+                        ));
                     }
-                }
-                // Pause before sorting so the UI thread can query our live provider's
-                // `IRawElementProviderFragmentRoot::GetFocus()` directly.
-                let _ = tx_selected.send(());
-                let _ = rx_continue.recv();
+                    out.push(format!("headers:{}", names.join("|")));
+                    let cell_header: IUIAutomationTableItemPattern = grid
+                        .GetItem(2, 3)?
+                        .GetCurrentPatternAs(UIA_TableItemPatternId)?;
+                    out.push(format!(
+                        "cell23header:{}",
+                        txt(cell_header
+                            .GetCurrentColumnHeaderItems()?
+                            .GetElement(0)?
+                            .CurrentName()?)
+                    ));
 
-                // Invoke the "Size" header: rows re-sort by size (file10 = 5 B before file2 = 20 B).
-                let size_head: IUIAutomationInvokePattern = heads
-                    .GetElement(1)?
-                    .GetCurrentPatternAs(UIA_InvokePatternId)?;
-                size_head.Invoke()?;
-                out.push(format!(
-                    "after-sort-row1:{}",
-                    txt(grid.GetItem(1, 0)?.CurrentName()?)
-                ));
-                Ok(out)
-            }
-        });
-        let mut provider_focused: Option<String> = None;
-        let mut focused_after_select = false;
-        let mut fg_at_pane_focus = false;
-        let mut checked_focus = false;
+                    // Select row 2 through SelectionItem; the list's selection and focus follow.
+                    let row2 = grid.GetItem(2, 0)?.GetCachedParent().or_else(|_| {
+                        uia.ControlViewWalker()?
+                            .GetParentElement(&grid.GetItem(2, 0)?)
+                    })?;
+                    out.push(format!(
+                        "row2_focusable:{}",
+                        row2.CurrentIsKeyboardFocusable()?.as_bool()
+                    ));
+                    let sel: IUIAutomationSelectionItemPattern =
+                        row2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+                    let selection: IUIAutomationSelectionPattern =
+                        list.GetCurrentPatternAs(UIA_SelectionPatternId)?;
+                    let main_hwnd_w = HWND(main_hwnd_raw as *mut core::ffi::c_void);
+                    let owns_foreground = || {
+                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                            == main_hwnd_w
+                    };
+                    // Bracket Select, `CurrentHasKeyboardFocus`, `GetFocusedElement`, and UI-thread
+                    // `get_focus` with immediate foreground checks: Windows removes keyboard focus
+                    // if another app takes the foreground mid-test. In CI, retry up to
+                    // `max_focus_attempts` times (re-taking foreground on each attempt) so a transient
+                    // focus blip does not flake while CI still requires all focus assertions to run.
+                    let mut probe = None;
+                    for attempt in 1..=max_focus_attempts {
+                        let _ = tx_req.send(FocusReq::Prepare {
+                            reset_selection: attempt > 1,
+                        });
+                        let focused_before = match rx_resp.recv() {
+                            Ok(FocusResp::Prepared { focused_before }) => focused_before,
+                            _ => unreachable!("unexpected UI focus response"),
+                        };
+                        let fg_before_select = owns_foreground();
+                        sel.Select()?;
+                        let fg_after_select = owns_foreground();
+                        let current = selection.GetCurrentSelection()?;
+                        let selected = txt(current.GetElement(0)?.CurrentName()?);
+                        let row2_has_focus = row2.CurrentHasKeyboardFocus()?.as_bool();
+                        let fg_after_row_focus = owns_foreground();
+                        // `GetFocusedElement()` queries the single desktop-wide foreground window.
+                        // Check foreground ownership immediately before and immediately after the
+                        // lookup so an unrelated foreground window can neither fail the call nor be
+                        // checked as our row.
+                        let (desktop_fg_held, desktop_focused) = if owns_foreground() {
+                            let focused_res = uia.GetFocusedElement().and_then(|e| e.CurrentName());
+                            if owns_foreground() {
+                                (true, Some(txt(focused_res?)))
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
+                        };
+                        // Pause before sorting (or retrying) so the UI thread can check pane focus
+                        // and query our live provider's `IRawElementProviderFragmentRoot::GetFocus()`.
+                        let _ = tx_req.send(FocusReq::CheckPaneFocus);
+                        let (focused_after_select, fg_at_pane_focus, provider_focused) =
+                            match rx_resp.recv() {
+                                Ok(FocusResp::PaneFocus {
+                                    focused_after_select,
+                                    fg_at_pane_focus,
+                                    provider_focused,
+                                }) => (focused_after_select, fg_at_pane_focus, provider_focused),
+                                _ => unreachable!("unexpected UI focus response"),
+                            };
+                        let candidate = FocusProbe {
+                            selected,
+                            row2_has_focus,
+                            focused_before,
+                            fg_before_select,
+                            fg_after_select,
+                            fg_after_row_focus,
+                            focused_after_select,
+                            fg_at_pane_focus,
+                            desktop_fg_held,
+                            desktop_focused,
+                            provider_focused,
+                            attempts: attempt,
+                        };
+                        let held = candidate.all_foreground_held();
+                        probe = Some(candidate);
+                        if held {
+                            break;
+                        }
+                        if attempt < max_focus_attempts {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    let probe = probe.expect("at least one focus attempt runs");
+
+                    // Invoke the "Size" header: rows re-sort by size (file10 = 5 B before file2 = 20 B).
+                    let size_head: IUIAutomationInvokePattern = heads
+                        .GetElement(1)?
+                        .GetCurrentPatternAs(UIA_InvokePatternId)?;
+                    size_head.Invoke()?;
+                    out.push(format!(
+                        "after-sort-row1:{}",
+                        txt(grid.GetItem(1, 0)?.CurrentName()?)
+                    ));
+                    Ok((out, probe))
+                }
+            },
+        );
         let main_hwnd_ui = main_win.hwnd();
-        let ui_owns_foreground = || {
-            // SAFETY: `GetForegroundWindow` has no preconditions.
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_ui
-            }
-        };
+        let ui_owns_foreground = || qx_win::user::get_foreground_window() == Some(main_hwnd_ui);
         while !client.is_finished() {
             pump_pending_messages();
-            if !checked_focus && rx_selected.try_recv().is_ok() {
-                checked_focus = true;
-                let fg_before_check = ui_owns_foreground();
-                focused_after_select = qx_win::user::get_focus() == Some(pane_hwnd_w);
-                fg_at_pane_focus = fg_before_check && ui_owns_foreground();
-                let root = APP.with_borrow(|s| {
-                    s.as_ref()
-                        .and_then(|a| a.panes[0].uia.as_ref().map(qx_win::uia::UiaRoot::handle))
-                });
-                provider_focused = root.and_then(|r| r.focused_child_name());
-                let _ = tx_continue.send(());
+            while let Ok(req) = rx_req.try_recv() {
+                match req {
+                    FocusReq::Prepare { reset_selection } => {
+                        if reset_selection {
+                            APP.with_borrow_mut(|s| {
+                                if let Some(app) = s.as_mut() {
+                                    let _ = app.panes[0].select_row(None, &app.theme);
+                                }
+                            });
+                        }
+                        if in_ci {
+                            qx_win::user::set_foreground_window(main_hwnd_ui);
+                        }
+                        set_focus(pane_hwnd_w);
+                        pump_pending_messages();
+                        let focused_before = qx_win::user::get_focus() == Some(pane_hwnd_w);
+                        let _ = tx_resp.send(FocusResp::Prepared { focused_before });
+                    }
+                    FocusReq::CheckPaneFocus => {
+                        let fg_before_check = ui_owns_foreground();
+                        let focused_after_select = qx_win::user::get_focus() == Some(pane_hwnd_w);
+                        let fg_at_pane_focus = fg_before_check && ui_owns_foreground();
+                        let root = APP.with_borrow(|s| {
+                            s.as_ref().and_then(|a| {
+                                a.panes[0].uia.as_ref().map(qx_win::uia::UiaRoot::handle)
+                            })
+                        });
+                        let provider_focused = root.and_then(|r| r.focused_child_name());
+                        let _ = tx_resp.send(FocusResp::PaneFocus {
+                            focused_after_select,
+                            fg_at_pane_focus,
+                            provider_focused,
+                        });
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let out = client.join().unwrap().unwrap();
+        let (out, probe) = client.join().unwrap().unwrap();
         let find = |k: &str| {
             out.iter()
                 .find(|l| l.starts_with(k))
@@ -8352,37 +8451,67 @@ mod tests {
         );
         assert_eq!(find("cell23header:"), "cell23header:Type");
         assert!(
-            find("selected:").starts_with("selected:file10.txt"),
-            "{out:?}"
+            probe.selected.starts_with("file10.txt"),
+            "selected={:?} ({out:?})",
+            probe.selected
         );
         // Unconditional focus checks via our live provider: work regardless of whether another
         // application owns the desktop's foreground window.
         assert!(
-            provider_focused
+            probe
+                .provider_focused
                 .as_deref()
                 .is_some_and(|n| n.starts_with("file10.txt")),
-            "provider GetFocus() must return the selected row, got {provider_focused:?}"
+            "provider GetFocus() must return the selected row, got {:?}",
+            probe.provider_focused
         );
-        // Windows removes keyboard focus when another app takes the foreground on an interactive
-        // desktop; assert pane and row focus retention only when our window owned the foreground
-        // right before and right after Select (always true in CI).
-        if focused_before && find("select_foreground_held:") == "select_foreground_held:true" {
-            assert_eq!(find("row2_has_focus:"), "row2_has_focus:true", "{out:?}");
-            if fg_at_pane_focus {
-                assert!(
-                    focused_after_select,
-                    "selecting a row via UIA must keep keyboard focus on the pane"
-                );
-            }
+        // Share one guard across the pane, row, and desktop focus assertions so none can run
+        // without the others. Windows removes keyboard focus when another app takes the foreground
+        // on an interactive desktop; in CI, require foreground ownership (after bounded retries)
+        // so these focus assertions can never be silently skipped.
+        let foreground_focus_ran = probe.all_foreground_held();
+        {
+            use std::io::Write;
+            let status = if foreground_focus_ran {
+                "ran"
+            } else {
+                "skipped"
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "[uia-focus] foreground_focus_assertions={status} (pane+row+desktop, ci={in_ci}, attempts={}/{max_focus_attempts})",
+                probe.attempts
+            );
         }
-        // `IUIAutomation::GetFocusedElement()` queries the single desktop-wide foreground window,
-        // which Windows Foreground Lock Timeout prevents a background test from stealing on an
-        // interactive desktop. Assert it whenever our window owned the foreground immediately
-        // before and immediately after the lookup (CI).
-        if find("foreground_held:") == "foreground_held:true" {
+        if foreground_focus_ran {
             assert!(
-                find("focused:").starts_with("focused:file10.txt"),
-                "{out:?}"
+                probe.row2_has_focus,
+                "selected row must report UIA keyboard focus: {out:?}"
+            );
+            assert!(
+                probe.focused_after_select,
+                "selecting a row via UIA must keep keyboard focus on the pane"
+            );
+            assert!(
+                probe
+                    .desktop_focused
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("file10.txt")),
+                "desktop GetFocusedElement() must return the selected row, got {:?} ({out:?})",
+                probe.desktop_focused
+            );
+        } else if in_ci {
+            panic!(
+                "CI requires foreground ownership for UIA pane/row/desktop focus assertions \
+                 (attempts={}/{max_focus_attempts}, focused_before={}, fg_before_select={}, \
+                 fg_after_select={}, fg_after_row_focus={}, fg_at_pane_focus={}, desktop_fg_held={})",
+                probe.attempts,
+                probe.focused_before,
+                probe.fg_before_select,
+                probe.fg_after_select,
+                probe.fg_after_row_focus,
+                probe.fg_at_pane_focus,
+                probe.desktop_fg_held,
             );
         }
         assert_eq!(find("after-sort-row1:"), "after-sort-row1:file10.txt");
