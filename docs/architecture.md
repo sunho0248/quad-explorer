@@ -169,7 +169,11 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
   of order or change meaning; close, file-op and config wake-ups, repaints, size, DPI, focus,
   activation and capture changes, and the app's own `WM_APP_*` notifications are noted, and one
   `WM_APP_DRAIN` (never more than one, posted or running) re-reads the current state for them once
-  the outermost borrow ends, a close last, through the normal close path. If the main window is
+  the outermost borrow ends, a close last, through the normal close path. Dropping input never
+  leaves half-done state behind: a dropped button-up or capture change cancels any splitter,
+  column-divider or file drag (no resize, no drop) and releases our capture; a dropped scroll
+  puts the scrollbar back on the view; a dropped UIA invoke frees its one-at-a-time reservation.
+  If the main window is
   already gone, teardown completes as soon as the borrow ends, exactly once. Everything else gets
   native handling. Such messages are counted, and UI tests fail on a non-zero count.
 

@@ -152,8 +152,12 @@ struct Deferred {
     focus_changed: Cell<bool>,
     activated: Cell<bool>,
     dpi_changed: Cell<bool>,
-    /// `(hwnd, msg, wParam)`: `DEFERRED_REPAINT`, `WM_SIZE` and `WM_CAPTURECHANGED` (re-read from
-    /// the window), or one of our own posted `WM_APP_*` notifications (posted again).
+    /// A button-up or capture change was dropped: a splitter, column-divider or file drag (or
+    /// an EDIT's mouse selection) may still think the button is down.
+    cancel_gesture: Cell<bool>,
+    /// `(hwnd, msg, wParam)`: `DEFERRED_REPAINT` and `WM_SIZE` (re-read from the window),
+    /// `WM_VSCROLL` (scrollbar re-synced to the view), `WM_APP_UIA_INVOKE` (its reservation is
+    /// discarded), or one of our own posted `WM_APP_*` notifications (posted again).
     pending: RefCell<Vec<(isize, u32, usize)>>,
 }
 
@@ -166,6 +170,7 @@ impl Deferred {
             || self.focus_changed.get()
             || self.activated.get()
             || self.dpi_changed.get()
+            || self.cancel_gesture.get()
             || !self.pending.borrow().is_empty()
     }
 
@@ -181,6 +186,7 @@ impl Deferred {
             &self.focus_changed,
             &self.activated,
             &self.dpi_changed,
+            &self.cancel_gesture,
         ] {
             flag.set(false);
         }
@@ -243,9 +249,12 @@ enum WndKind {
 ///
 /// - User input and commands (keyboard, mouse, scrolling, `WM_COMMAND`, context menus, UIA
 ///   invokes) are dropped: replayed later they could run out of order, change meaning or hit
-///   another pane or folder set. The user repeats them.
+///   another pane or folder set. The user repeats them. What only their handler would have
+///   undone is noted: a button-up (cancel the gesture), a scroll (re-sync the scrollbar), an
+///   invoke (discard its reservation).
 /// - Close, file-op and config wake-ups, repaints, size, DPI, focus, activation and capture
-///   changes, and our own `WM_APP_*` notifications are noted; the drain re-reads current state.
+///   changes (a capture change cancels the gesture), and our own `WM_APP_*` notifications are
+///   noted; the drain re-reads current state.
 /// - Everything else gets immediate native handling.
 fn handle_while_busy(
     kind: WndKind,
@@ -284,6 +293,14 @@ fn handle_while_busy(
             w::WM_COMMAND | w::WM_CONTEXTMENU | w::WM_VSCROLL | WM_APP_UIA_INVOKE
         );
     if user_input {
+        let _ = DEFERRED.try_with(|d| match msg {
+            // Only the dropped handler would have ended the gesture or taken the reservation.
+            w::WM_LBUTTONUP | w::WM_RBUTTONUP | w::WM_MBUTTONUP | w::WM_XBUTTONUP => {
+                d.cancel_gesture.set(true)
+            }
+            w::WM_VSCROLL | WM_APP_UIA_INVOKE if kind == WndKind::Pane => d.note(hwnd, msg, 0),
+            _ => {}
+        });
         qx_core::logging::debug_nonblocking(
             module_path!(),
             &format!("dropped user input {msg:#06x} that arrived while app state was borrowed"),
@@ -344,8 +361,8 @@ fn handle_while_busy(
                 d.note(hwnd, w::WM_SIZE, 0);
                 Then::Native
             }
-            w::WM_CAPTURECHANGED if kind == WndKind::Pane => {
-                d.note(hwnd, w::WM_CAPTURECHANGED, 0);
+            w::WM_CAPTURECHANGED if kind != WndKind::Edit => {
+                d.cancel_gesture.set(true);
                 Then::Native
             }
             w::WM_DPICHANGED if main => {
@@ -375,8 +392,8 @@ fn handle_while_busy(
 /// path. `drain_posted` stays set until it returns, so a modal prompt inside cannot start a
 /// second drain; work deferred meanwhile gets a new drain afterwards.
 fn run_deferred(main_hwnd: HWND) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetCapture};
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CAPTURECHANGED, WM_SIZE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SIZE, WM_VSCROLL};
     #[cfg(test)]
     tests::note_drain_enter();
     if DEFERRED
@@ -385,20 +402,26 @@ fn run_deferred(main_hwnd: HWND) {
     {
         return; // a drain is already running further up this stack
     }
-    let Ok((fileop, config, close, focus, activated, dpi, pending)) = DEFERRED.try_with(|d| {
-        d.drain_posted.set(true);
-        (
-            d.fileop_wake.take(),
-            d.config_wake.take(),
-            d.close_requested.take(),
-            d.focus_changed.take(),
-            d.activated.take(),
-            d.dpi_changed.take(),
-            d.pending.take(),
-        )
-    }) else {
+    let Ok((fileop, config, close, focus, activated, dpi, gesture, pending)) =
+        DEFERRED.try_with(|d| {
+            d.drain_posted.set(true);
+            (
+                d.fileop_wake.take(),
+                d.config_wake.take(),
+                d.close_requested.take(),
+                d.focus_changed.take(),
+                d.activated.take(),
+                d.dpi_changed.take(),
+                d.cancel_gesture.take(),
+                d.pending.take(),
+            )
+        })
+    else {
         return;
     };
+    if gesture {
+        cancel_gestures(main_hwnd);
+    }
     if fileop {
         drain_file_op_events();
     }
@@ -418,12 +441,29 @@ fn run_deferred(main_hwnd: HWND) {
                 // SAFETY: our own live window; the size is its current client size.
                 unsafe { SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(size))) };
             }
-            // SAFETY: `GetCapture` has no preconditions.
-            WM_CAPTURECHANGED if unsafe { GetCapture() } != hwnd => {
-                // SAFETY: our own live pane; the handler reads no parameters.
-                unsafe { SendMessageW(hwnd, WM_CAPTURECHANGED, None, None) };
+            WM_VSCROLL => {
+                // The thumb may sit where a dropped track left it: put it back on the view.
+                let sync = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    let pane = app.panes.iter().find(|p| p.hwnd() == hwnd)?;
+                    Some(pane.scroll_sync(&app.theme))
+                });
+                if let Some(s) = sync {
+                    s.apply();
+                }
             }
-            WM_CAPTURECHANGED => {}
+            WM_APP_UIA_INVOKE => {
+                // Only its handler takes the reservation, and a new Invoke is refused while it
+                // is held, so this is the dropped request's item: discard it, unactivated.
+                APP.with_borrow_mut(|slot| {
+                    if let Some(p) = slot
+                        .as_mut()
+                        .and_then(|a| a.panes.iter_mut().find(|p| p.hwnd() == hwnd))
+                    {
+                        p.uia_invoke = None;
+                    }
+                });
+            }
             msg => {
                 post_message(hwnd, msg, WPARAM(wp), LPARAM(0));
             }
@@ -459,6 +499,30 @@ fn run_deferred(main_hwnd: HWND) {
     tests::note_drain_exit();
     // Work deferred while this drain ran (e.g. during a modal prompt) gets the next drain.
     after_app_release();
+}
+
+/// After a button-up or capture change was dropped: ends any splitter, column-divider or file
+/// drag without a further resize or a drop, and releases capture still held by one of our
+/// windows (an EDIT's mouse selection included). The drain is a posted message, retrieved
+/// before any newer input, so no gesture started after the dropped one can be cut short here.
+fn cancel_gestures(main_hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+    let splitter = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.dragging_col = None;
+        app.dragging_splitter.take()
+    });
+    cancel_internal_drag();
+    // SAFETY: `GetCapture` has no preconditions.
+    let cap = unsafe { GetCapture() };
+    // SAFETY: `IsChild` accepts any handle values.
+    if !cap.is_invalid() && (cap == main_hwnd || unsafe { IsChild(main_hwnd, cap) }.as_bool()) {
+        release_capture();
+    }
+    if splitter.is_some() && is_live_window(main_hwnd) {
+        invalidate_rect(main_hwnd, None);
+    }
 }
 
 /// After focus moved while `APP` was borrowed: applies what the focus handlers would have, from
@@ -10618,6 +10682,319 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         quits
+    }
+
+    fn lp_xy(x: i32, y: i32) -> LPARAM {
+        LPARAM(((y as u16 as isize) << 16) | x as u16 as isize)
+    }
+
+    fn capture_holder() -> HWND {
+        // SAFETY: `GetCapture` has no preconditions.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
+    }
+
+    fn send(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) {
+        // SAFETY: our own window; mouse messages carry no pointers.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp)) };
+    }
+
+    /// Two panes side by side: pane 0 lists two files, pane 1 one folder `sub`.
+    fn two_pane_gesture_window(tag: &str) -> (TempDir, TempDir, OwnedWindow, HWND, HWND, HWND) {
+        let src = TempDir::create(&format!("{tag}-src"), 2);
+        let dst = TempDir::create(&format!("{tag}-dst"), 0);
+        std::fs::create_dir(dst.0.join("sub")).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![
+                    WidePath::from_os_str(src.0.as_os_str()).unwrap(),
+                    WidePath::from_os_str(dst.0.as_os_str()).unwrap(),
+                ],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    a.panes[..2]
+                        .iter()
+                        .all(|p| !p.loading && !p.view().is_empty())
+                })
+            })
+        }));
+        let (main, p0, p1) = APP.with_borrow(|s| {
+            let a = s.as_ref().unwrap();
+            (a.main_hwnd, a.panes[0].hwnd(), a.panes[1].hwnd())
+        });
+        (src, dst, main_win, main, p0, p1)
+    }
+
+    /// Delivers a button-up while `APP` is borrowed (it is dropped), then lets the drain run.
+    fn drop_button_up_then_drain(hwnd: HWND, pt: LPARAM, done: impl Fn() -> bool) {
+        APP.with_borrow_mut(|_| send(hwnd, WM_LBUTTONUP, 0, pt));
+        assert!(
+            wait_until(Duration::from_secs(2), || done()
+                && capture_holder().is_invalid()),
+            "the drain did not cancel the gesture and release capture"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+    }
+
+    /// A splitter drag whose button-up is dropped under a borrow ends: the layout keeps the
+    /// position it was dragged to, capture is released, and the next move resizes nothing.
+    #[test]
+    fn splitter_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-split");
+        let (sx, sy, w) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let geom =
+                app.layout
+                    .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
+            let vs = geom
+                .splitters
+                .iter()
+                .find(|sp| sp.axis == SplitterAxis::Vertical)
+                .unwrap();
+            (
+                (vs.rect.left + vs.rect.right) / 2,
+                vs.rect.top + 10,
+                app.client_w,
+            )
+        });
+        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
+        assert_eq!(capture_holder(), main);
+        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        assert!(split < 0.4, "the drag moved the splitter (got {split})");
+
+        drop_button_up_then_drain(main, lp_xy(w * 3 / 10, sy), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none())
+        });
+        send(main, WM_MOUSEMOVE, 0, lp_xy(w * 7 / 10, sy));
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
+            split,
+            "a move after the cancelled drag resized the panes"
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A column-divider drag whose button-up is dropped under a borrow ends: the widths stay
+    /// as dragged, capture is released, and the next move changes no width.
+    #[test]
+    fn column_divider_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-col");
+        let (x, y) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let pane = &app.panes[0];
+            let y = (app.theme.nav_bottom + app.theme.header_height) / 2;
+            let x = (0..pane.client_w)
+                .find(|&x| {
+                    pane.hit_test(x, y, &app.theme) == PaneHit::ColumnDivider(SortColumn::Size)
+                })
+                .expect("a Size column divider");
+            (x, y)
+        });
+        let widths = || APP.with_borrow(|s| s.as_ref().unwrap().panes[0].column_widths);
+        let start = widths();
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 40, y));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
+        assert_eq!(capture_holder(), p0);
+        let dragged = widths();
+        assert_ne!(dragged, start, "the drag widened the column");
+
+        drop_button_up_then_drain(p0, lp_xy(x - 40, y), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
+        });
+        send(p0, WM_MOUSEMOVE, 0, lp_xy(x - 90, y));
+        assert_eq!(
+            widths(),
+            dragged,
+            "a move after the cancelled drag resized a column"
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A file drag whose button-up is dropped under a borrow ends with no drop: no file moves,
+    /// the drop target and drag state are cleared, capture is released, and the next move
+    /// highlights no target.
+    #[test]
+    fn file_drag_with_button_up_dropped_while_app_borrowed_commits_no_drop() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (src, dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-busy-filedrag");
+        let row0 = |i: usize| {
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let pane = &app.panes[i];
+                (0..pane.client_h)
+                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                    .expect("row 0")
+            })
+        };
+        let (y0, y1) = (row0(0), row0(1));
+        // Pane 1's `sub` row, in pane 0's client coordinates (the drag tracks with capture).
+        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+        let highlights = || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .unwrap()
+                    .panes
+                    .iter()
+                    .map(|p| p.drop_highlight)
+                    .collect::<Vec<_>>()
+            })
+        };
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+        assert!(APP.with_borrow(|s| {
+            s.as_ref()
+                .unwrap()
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.target_dir.is_some())
+        }));
+        assert_eq!(
+            highlights()[1],
+            Some(Some(0)),
+            "pane 1's folder is the drop target"
+        );
+        assert_eq!(capture_holder(), p0);
+
+        drop_button_up_then_drain(p0, lp_xy(over_sub.x, over_sub.y), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
+        });
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "drop target left highlighted"
+        );
+        send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "a move updated a drop target"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        wait_until(Duration::from_millis(300), || false);
+        assert_eq!(
+            std::fs::read_dir(&src.0).unwrap().count(),
+            2,
+            "a drop was committed"
+        );
+        assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A UIA Invoke whose `WM_APP_UIA_INVOKE` is dropped under a borrow opens nothing and frees
+    /// its reservation: a fresh Invoke on the same pane is accepted and opens its item.
+    #[test]
+    fn dropped_uia_invoke_frees_its_reservation() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let (_dir, main_win, pane) = uia_test_window("qx-busy-uia", &["x_dir"]);
+        let pane_h = HWND(pane as *mut core::ffi::c_void);
+        let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
+        let item = || qx_win::uia::UiaItem {
+            generation,
+            name: "x_dir".encode_utf16().collect(),
+        };
+        let src = &UIA_SOURCE;
+        assert!(qx_win::uia::UiaListSource::invoke(src, pane, 0, item()));
+        assert_eq!(
+            dispatch_while_app_borrowed(
+                pane_h,
+                WM_APP_UIA_INVOKE,
+                || {},
+                Duration::from_millis(50)
+            ),
+            1
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].uia_invoke.is_none())
+        }));
+        wait_until(Duration::from_millis(200), || false);
+        assert!(
+            !pane0_path().ends_with("x_dir"),
+            "the dropped Invoke opened its item"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+
+        assert!(
+            qx_win::uia::UiaListSource::invoke(src, pane, 0, item()),
+            "a fresh Invoke was refused: the dropped one kept its reservation"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || pane0_path().ends_with("x_dir")),
+            "the fresh Invoke must open x_dir, got {}",
+            pane0_path()
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+    }
+
+    /// A scroll dropped under a borrow (say the end of a thumb track) leaves no scrollbar
+    /// out of step with the list: the drain puts the thumb back on the view.
+    #[test]
+    fn dropped_scroll_resyncs_the_scrollbar_to_the_view() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetScrollPos, SB_THUMBPOSITION, SB_VERT};
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::create("qx-busy-scroll", 300);
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+        let (pane, sync) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            (app.panes[0].hwnd(), app.panes[0].scroll_sync(&app.theme))
+        });
+        assert!(
+            sync.max_range > sync.page as i32 * 2,
+            "the list must scroll"
+        );
+        // Where a native thumb track leaves the thumb before the app's handler answers.
+        qx_win::user::set_vscroll_info(pane, sync.max_range, sync.page, sync.max_range / 2);
+        // SAFETY: our own pane.
+        let pos = || unsafe { GetScrollPos(pane, SB_VERT) };
+        assert_ne!(pos(), sync.pos);
+
+        APP.with_borrow_mut(|_| send(pane, WM_VSCROLL, SB_THUMBPOSITION.0 as usize, LPARAM(0)));
+        assert!(
+            wait_until(Duration::from_secs(2), || pos() == sync.pos),
+            "scrollbar left at {} while the view is at {}",
+            pos(),
+            sync.pos
+        );
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].scroll_y()),
+            sync.pos,
+            "the dropped scroll moved the view"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
     /// A Delete keystroke that arrives while `APP` is borrowed is dropped, not replayed later
