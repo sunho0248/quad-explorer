@@ -8158,16 +8158,11 @@ mod tests {
                     .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 3)
             })
         }));
-        let main_hwnd = main_win.hwnd();
+        let main_hwnd_raw = main_win.hwnd().0 as isize;
         let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
         let pane_hwnd_w = HWND(pane_hwnd as *mut core::ffi::c_void);
         set_focus(pane_hwnd_w);
-        let is_foreground = || {
-            // SAFETY: `GetForegroundWindow` has no preconditions.
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd }
-        };
         let focused_before = qx_win::user::get_focus() == Some(pane_hwnd_w);
-        let foreground_before = is_foreground();
         let (tx_selected, rx_selected) = std::sync::mpsc::channel::<()>();
         let (tx_continue, rx_continue) = std::sync::mpsc::channel::<()>();
 
@@ -8254,13 +8249,19 @@ mod tests {
                     "row2_has_focus:{}",
                     row2.CurrentHasKeyboardFocus()?.as_bool()
                 ));
-                // `GetFocusedElement()` queries the single desktop-wide foreground window. Only
-                // run it when our window actually owns the foreground, so an unrelated foreground
-                // element on an interactive desktop cannot fail a background run.
-                if foreground_before
-                    && let Ok(name) = uia.GetFocusedElement().and_then(|e| e.CurrentName())
-                {
-                    out.push(format!("focused:{}", txt(name)));
+                // `GetFocusedElement()` queries the single desktop-wide foreground window. Check
+                // foreground ownership immediately before and immediately after the lookup so an
+                // unrelated foreground window can neither fail the call nor be checked as our row.
+                let main_hwnd_w = HWND(main_hwnd_raw as *mut core::ffi::c_void);
+                let owns_foreground = || {
+                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_w
+                };
+                if owns_foreground() {
+                    let focused_res = uia.GetFocusedElement().and_then(|e| e.CurrentName());
+                    if owns_foreground() {
+                        out.push("foreground_held:true".into());
+                        out.push(format!("focused:{}", txt(focused_res?)));
+                    }
                 }
                 // Pause before sorting so the UI thread can query our live provider's
                 // `IRawElementProviderFragmentRoot::GetFocus()` directly.
@@ -8281,14 +8282,12 @@ mod tests {
         });
         let mut provider_focused: Option<String> = None;
         let mut focused_after_select = false;
-        let mut foreground_after_select = false;
         let mut checked_focus = false;
         while !client.is_finished() {
             pump_pending_messages();
             if !checked_focus && rx_selected.try_recv().is_ok() {
                 checked_focus = true;
                 focused_after_select = qx_win::user::get_focus() == Some(pane_hwnd_w);
-                foreground_after_select = is_foreground();
                 let root = APP.with_borrow(|s| {
                     s.as_ref()
                         .and_then(|a| a.panes[0].uia.as_ref().map(qx_win::uia::UiaRoot::handle))
@@ -8357,8 +8356,9 @@ mod tests {
         }
         // `IUIAutomation::GetFocusedElement()` queries the single desktop-wide foreground window,
         // which Windows Foreground Lock Timeout prevents a background test from stealing on an
-        // interactive desktop. Assert it whenever our window actually holds the foreground (CI).
-        if foreground_before && foreground_after_select {
+        // interactive desktop. Assert it whenever our window owned the foreground immediately
+        // before and immediately after the lookup (CI).
+        if find("foreground_held:") == "foreground_held:true" {
             assert!(
                 find("focused:").starts_with("focused:file10.txt"),
                 "{out:?}"
