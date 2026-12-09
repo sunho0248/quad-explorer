@@ -14,8 +14,8 @@ soak = []
 
 [dependencies]
 log.workspace = true
-qx-core = { path = "../qx-core" }
-qx-win = { path = "../qx-win" }
+qx-core = { version = "0.1.0", path = "../qx-core" }
+qx-win = { version = "0.1.0", path = "../qx-win" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -31,5 +31,5 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
 ] }
-qx-core = { path = "../qx-core", features = ["test-hooks"] }
-qx-win = { path = "../qx-win", features = ["test-helpers"] }
+qx-core = { version = "0.1.0", path = "../qx-core", features = ["test-hooks"] }
+qx-win = { version = "0.1.0", path = "../qx-win", features = ["test-helpers"] }

@@ -13,8 +13,8 @@ test-hooks = ["qx-win/test-helpers"]
 
 [dependencies]
 log.workspace = true
-qx-win = { path = "../qx-win" }
+qx-win = { version = "0.1.0", path = "../qx-win" }
 toml.workspace = true
 
 [dev-dependencies]
-qx-win = { path = "../qx-win", features = ["test-helpers"] }
+qx-win = { version = "0.1.0", path = "../qx-win", features = ["test-helpers"] }
