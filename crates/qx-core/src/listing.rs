@@ -1045,8 +1045,10 @@ mod tests {
             (SortColumn::Modified, 5.0 * scale),
             (SortColumn::Type, 5.0 * scale),
         ] {
-            let mut runs = Vec::new();
-            for i in 0..7 {
+            // One discarded warm-up run, then the median of 21 (7 let one short stall decide it).
+            const RUNS: usize = 21;
+            let mut runs = Vec::with_capacity(RUNS);
+            for i in 0..=RUNS {
                 // Start from another column so each run is a real re-sort.
                 view.set_sort(
                     &l,
@@ -1061,12 +1063,14 @@ mod tests {
                 };
                 let t = std::time::Instant::now();
                 view.set_sort(&l, spec);
-                runs.push(t.elapsed().as_secs_f64() * 1000.0);
+                if i > 0 {
+                    runs.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
             }
             runs.sort_by(f64::total_cmp);
-            let median = runs[3];
+            let median = runs[RUNS / 2];
             println!(
-                "B4 {column:?}: median {median:.2} ms, min {:.2} ms",
+                "B4 {column:?}: median {median:.2} ms, min {:.2} ms (n={RUNS})",
                 runs[0]
             );
             assert!(

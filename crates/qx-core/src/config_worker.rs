@@ -714,7 +714,8 @@ fn run_startup_load(
         }
         Some(out)
     } else {
-        None
+        // Not read, but whether it exists still decides create-only vs replace on close.
+        Some(LoadOutcome::existence_only(&paths.session_path))
     };
 
     ConfigStartupResult {

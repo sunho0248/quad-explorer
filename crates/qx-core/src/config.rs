@@ -151,6 +151,19 @@ impl<T: Default> LoadOutcome<T> {
             warnings: Vec::new(),
         }
     }
+
+    /// Whether `path` exists, without reading it, with the same `existed`/`write_protected`
+    /// verdicts a full load gives for a missing, non-regular or uninspectable path.
+    pub fn existence_only(path: &Path) -> Self {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::missing(),
+            meta => Self {
+                existed: true,
+                write_protected: !meta.is_ok_and(|m| m.file_type().is_file()),
+                ..Self::missing()
+            },
+        }
+    }
 }
 
 /// Logical 96-DPI column widths for Size, Modified, and Type (Name fills remaining space).

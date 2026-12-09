@@ -25,6 +25,56 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::icons::{IconCache, RowIcon};
 use crate::theme::Theme;
 
+/// System-image-list icons a paint left to draw: `(list, index, x, y)`.
+type DeferredIcons = Vec<(qx_win::shell::SysImageList, i32, i32, i32)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called before each deferred icon draw, where `ImageList_Draw` may pump messages.
+    pub static BEFORE_ICON_DRAW: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// The end of a `Pane::paint` that must run with `APP` released: `ImageList_Draw` on the shell's
+/// system image list can pump COM messages, which re-enter our window procedures.
+pub struct PendingPaint {
+    paint_dc: PaintDc,
+    back_buffer: BackBuffer,
+    clip: RECT,
+    icons: DeferredIcons,
+    w: i32,
+    h: i32,
+}
+
+impl PendingPaint {
+    /// Draws the deferred icons into the back buffer, presents it, and ends the paint. Returns
+    /// the back buffer for `Pane::restore_back_buffer`.
+    pub fn finish(self) -> BackBuffer {
+        let Self {
+            paint_dc,
+            back_buffer,
+            clip,
+            icons,
+            w,
+            h,
+        } = self;
+        let dc = back_buffer.dc();
+        {
+            let _saved = dc.save();
+            dc.intersect_clip_rect(clip);
+            for (list, index, x, y) in icons {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_ICON_DRAW.get() {
+                    hook();
+                }
+                list.draw(dc, index, x, y);
+            }
+        }
+        paint_dc.present_from(dc, w, h);
+        drop(paint_dc);
+        back_buffer
+    }
+}
+
 /// Window class name for custom virtualized list panes.
 pub const PANE_CLASS_NAME: &str = "QxListPane";
 
@@ -1266,16 +1316,22 @@ impl Pane {
         self.select_row(row, theme)
     }
 
-    /// Renders this pane via its GDI back buffer, using blit scrolling when only `scroll_y` changed.
-    pub fn paint(&mut self, theme: &Theme, icons: &mut IconCache) {
+    /// Renders this pane via its GDI back buffer, using blit scrolling when only `scroll_y` changed,
+    /// for a paint the caller began (`BeginPaint` sends messages, so it runs before `APP` is
+    /// borrowed). Returns `Some` when system-image-list icons remain: the caller must call
+    /// `PendingPaint::finish` after releasing `APP`, then hand the buffer back.
+    #[must_use]
+    pub fn paint(
+        &mut self,
+        paint_dc: PaintDc,
+        theme: &Theme,
+        icons: &mut IconCache,
+    ) -> Option<PendingPaint> {
         let hwnd = self.hwnd();
-        let Ok(paint_dc) = PaintDc::begin(hwnd) else {
-            return;
-        };
         let w = self.client_w;
         let h = self.client_h;
         if w <= 0 || h <= 0 {
-            return;
+            return None;
         }
 
         let resized = match &mut self.back_buffer {
@@ -1285,7 +1341,7 @@ impl Pane {
                     self.back_buffer = Some(bb);
                     true
                 }
-                Err(_) => return,
+                Err(_) => return None,
             },
         };
         if resized {
@@ -1293,9 +1349,9 @@ impl Pane {
             self.last_painted_scroll_y = None;
         }
 
-        let Some(bb) = self.back_buffer.as_ref() else {
-            return;
-        };
+        let bb = self.back_buffer.as_ref()?;
+        let mut deferred = DeferredIcons::new();
+        let mut clip = RECT::default();
         let dc = bb.dc();
         let list_top = theme.header_height.min(h);
         let list_h = (h - list_top).max(0);
@@ -1330,7 +1386,8 @@ impl Pane {
                     bottom: list_top + up,
                 }
             };
-            self.paint_rows_in_strip(dc, theme, list_top, strip, icons);
+            self.paint_rows_in_strip(dc, theme, list_top, strip, icons, &mut deferred);
+            clip = strip;
             #[cfg(test)]
             {
                 self.last_paint_was_blit = true;
@@ -1352,9 +1409,17 @@ impl Pane {
             {
                 self.paint_status_body(dc, theme, list_rect);
             } else {
-                self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons);
+                self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons, &mut deferred);
+                clip = list_rect;
             }
             if self.drop_highlight == Some(None) && list_rect.bottom > list_rect.top + 4 {
+                // Deferred icons are drawn later: keep them inside this border.
+                clip = RECT {
+                    left: clip.left + 1,
+                    top: clip.top + 1,
+                    right: clip.right - 1,
+                    bottom: clip.bottom - 1,
+                };
                 let _p = dc.select(&theme.active_border_pen);
                 dc.draw_line(
                     list_rect.left,
@@ -1390,7 +1455,28 @@ impl Pane {
         self.last_painted_scroll_y = Some(scroll_y);
         self.full_repaint = false;
 
-        paint_dc.present_from(dc, w, h);
+        if deferred.is_empty() {
+            paint_dc.present_from(dc, w, h);
+            return None;
+        }
+        Some(PendingPaint {
+            paint_dc,
+            back_buffer: self.back_buffer.take()?,
+            clip,
+            icons: deferred,
+            w,
+            h,
+        })
+    }
+
+    /// Hands back the buffer from `PendingPaint::finish`. Returns `false` (dropping it) when a
+    /// paint nested inside `finish` already made a newer one: the caller should repaint.
+    pub fn restore_back_buffer(&mut self, bb: BackBuffer) -> bool {
+        if self.back_buffer.is_some() {
+            return false;
+        }
+        self.back_buffer = Some(bb);
+        true
     }
 
     fn paint_tab_bar(&self, dc: &MemDc, theme: &Theme, w: i32) {
@@ -1693,6 +1779,7 @@ impl Pane {
         list_top: i32,
         strip: RECT,
         icons: &mut IconCache,
+        deferred: &mut DeferredIcons,
     ) {
         if strip.right <= strip.left || strip.bottom <= strip.top {
             return;
@@ -1768,7 +1855,7 @@ impl Pane {
             let path_arg = per_file_icon_path(tab, name, entry.attrs, &mut full_path);
             let icon_y = y + (row_h - theme.icon_size) / 2;
             match icons.row_icon(name, entry.attrs, path_arg) {
-                RowIcon::System(list, index) => list.draw(dc, index, name_col.left, icon_y),
+                RowIcon::System(list, index) => deferred.push((list, index, name_col.left, icon_y)),
                 RowIcon::File(icon) => icon.draw(dc, name_col.left, icon_y, theme.icon_size),
                 RowIcon::None => {}
             }

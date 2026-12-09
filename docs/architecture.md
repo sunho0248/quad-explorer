@@ -160,8 +160,12 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
   capacity > 0 (and always leave room for the terminator), row and column indices within the
   current model. An out-of-range index means "draw nothing", never a panic or an out-of-bounds
   write.
-- Never hold a `RefCell` borrow of app state across a call that can re-enter the window procedure
-  (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`).
+- Never hold a `RefCell` borrow of app state across a call that can send or pump messages
+  (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`, `SetMenu`, `SetWindowTextW`,
+  `BeginPaint`, `MessageBoxW`, `ImageList_Draw` on the shell's image list, other shell and COM
+  calls): take what is needed, drop the borrow, then call (or `PostMessageW` it). A message that
+  still arrives while app state is borrowed gets default handling and is counted; UI tests fail
+  on a non-zero count.
 
 ## 2. File system core
 

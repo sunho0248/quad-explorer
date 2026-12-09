@@ -783,6 +783,24 @@ pub fn run_modal_dialog_loop(dialog_hwnd: HWND, done: &std::cell::Cell<bool>) {
     }
 }
 
+/// The `WNDPROC` registered for `hwnd`'s window class: for a control subclassed with
+/// `subclass_window`, the control's own procedure. Lets a subclass forward a message without
+/// looking up its saved procedure in application state.
+pub fn class_window_proc(hwnd: HWND) -> WNDPROC {
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_WNDPROC, GetClassLongPtrW};
+    // SAFETY: `hwnd` is a window handle; `GetClassLongPtrW` returns 0 on failure.
+    let raw = unsafe { GetClassLongPtrW(hwnd, GCLP_WNDPROC) };
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: a non-zero `GCLP_WNDPROC` is the class's window procedure.
+    Some(unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(
+            raw,
+        )
+    })
+}
+
 /// Forwards a message to a saved original `WNDPROC`.
 ///
 /// # Safety
