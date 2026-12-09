@@ -2,12 +2,12 @@
 //! change watching, slow-network handling, and Win32 message plumbing.
 //!
 //! All `unsafe` in `quad-explorer` is confined to Win32 window procedures and `WM_NOTIFY`
-//! plumbing (`notify.rs`). `APP` (`RefCell<Option<App>>`) is NEVER held borrowed across any
+//! plumbing (`notify.rs`). `APP` (`RefCell<Option<App>>`, borrowed only through `AppAccess`) is NEVER held borrowed across any
 //! Win32 call that can synchronously re-enter a window procedure (`SendMessageW`, `CreateWindowExW`,
 //! `DestroyWindow`, `SetWindowPos`, `DeferWindowPos`, `ShowWindow`, `SetFocus`, `SetWindowTextW`,
 //! `RedrawWindow`, `UpdateWindow`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -58,8 +58,8 @@ use crate::file_ops_ui::{
 };
 use crate::icons::IconCache;
 use crate::list_pane::{
-    InlineRename, NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingPaint,
-    PendingWatchReconcile, SLOW_NET_TIMER_ID,
+    InlineRename, NavBarMetrics, PANE_CLASS_NAME, Pane, PaneHit, PaneUiSync, PendingWatchReconcile,
+    SLOW_NET_TIMER_ID,
 };
 use crate::notify::{
     NmGoUp, NmPaneActivated, NmRowActivated, PaneNotifyAction, QXN_GO_UP, QXN_PANE_ACTIVATED,
@@ -84,26 +84,334 @@ const WM_APP_CAPTURE_REFUSED: u32 = WM_APP + 7;
 const WM_APP_SOAK: u32 = WM_APP + 8;
 /// Posted by `ConfigWorker` whenever an off-UI-thread config load or save finishes.
 const WM_APP_CONFIG: u32 = WM_APP + 9;
-/// Posted to a pane whose `WM_PAINT` arrived while `APP` was borrowed: repaint it later.
-const WM_APP_REPAINT: u32 = WM_APP + 10;
+/// Posted to the main window once `APP` is released while work deferred by `handle_while_busy`
+/// waits in `DEFERRED`.
+const WM_APP_DRAIN: u32 = WM_APP + 10;
+/// Marker in `Deferred::messages` for a `WM_PAINT` that got default handling: replayed as an
+/// invalidation.
+const DEFERRED_REPAINT: u32 = WM_APP + 11;
 
-/// Messages that reached a window procedure while `APP` was mutably borrowed, i.e. a Win32 call
-/// made under the borrow sent or pumped messages. They get default handling instead of aborting
-/// on a double borrow; UI tests assert this stays 0 so every such call site gets fixed.
+/// Messages that reached a window procedure while `APP` was borrowed, i.e. a Win32 call made
+/// under the borrow sent or pumped messages. `handle_while_busy` defers or default-handles them
+/// instead of aborting on a double borrow; UI tests assert this stays 0 so such call sites get
+/// fixed.
 static REENTRANT_APP_MESSAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// `true` when `APP` cannot be borrowed mutably right now (see `REENTRANT_APP_MESSAGES`).
-fn app_busy(msg: u32) -> bool {
-    let busy = APP
-        .try_with(|cell| cell.try_borrow_mut().is_err())
-        .unwrap_or(true);
-    if busy && REENTRANT_APP_MESSAGES.fetch_add(1, Ordering::Relaxed) == 0 {
+/// `APP`'s cell. Every borrow goes through `AppAccess`, which runs `after_app_release` when the
+/// borrow ends, so work deferred while `APP` was borrowed is always picked up.
+struct AppSlot(RefCell<Option<App>>);
+
+trait AppAccess {
+    fn with_borrow<R>(&'static self, f: impl FnOnce(&Option<App>) -> R) -> R;
+    fn with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> R;
+    /// `None` instead of a panic when `APP` is already borrowed (or the thread is exiting).
+    fn try_with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> Option<R>;
+}
+
+impl AppAccess for std::thread::LocalKey<AppSlot> {
+    fn with_borrow<R>(&'static self, f: impl FnOnce(&Option<App>) -> R) -> R {
+        let out = self.with(|s| f(&s.0.borrow()));
+        after_app_release();
+        out
+    }
+
+    fn with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> R {
+        let out = self.with(|s| f(&mut s.0.borrow_mut()));
+        after_app_release();
+        out
+    }
+
+    fn try_with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> Option<R> {
+        let out = self
+            .try_with(|s| s.0.try_borrow_mut().ok().map(|mut slot| f(&mut slot)))
+            .ok()
+            .flatten();
+        after_app_release();
+        out
+    }
+}
+
+fn app_is_borrowed() -> bool {
+    APP.try_with(|s| s.0.try_borrow_mut().is_err())
+        .unwrap_or(true)
+}
+
+/// A message `handle_while_busy` deferred, replayed by `run_deferred`.
+struct DeferredMsg {
+    hwnd: isize,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    /// `WM_DPICHANGED`'s suggested rectangle (its `lParam` points at it only during the send).
+    rect: Option<RECT>,
+}
+
+/// Work that arrived while `APP` was borrowed. Kept outside `APP` so recording it never needs a
+/// borrow; drained by `WM_APP_DRAIN`, posted once when the outermost borrow ends.
+#[derive(Default)]
+struct Deferred {
+    main_hwnd: Cell<isize>,
+    close_requested: Cell<bool>,
+    fileop_wake: Cell<bool>,
+    config_wake: Cell<bool>,
+    /// The main window got `WM_DESTROY` under a borrow (never expected; debug builds assert).
+    destroyed: Cell<bool>,
+    drain_posted: Cell<bool>,
+    messages: RefCell<Vec<DeferredMsg>>,
+}
+
+impl Deferred {
+    fn has_work(&self) -> bool {
+        self.close_requested.get()
+            || self.fileop_wake.get()
+            || self.config_wake.get()
+            || self.destroyed.get()
+            || !self.messages.borrow().is_empty()
+    }
+
+    fn reset(&self, main_hwnd: isize) {
+        self.main_hwnd.set(main_hwnd);
+        self.close_requested.set(false);
+        self.fileop_wake.set(false);
+        self.config_wake.set(false);
+        self.destroyed.set(false);
+        self.drain_posted.set(false);
+        self.messages.borrow_mut().clear();
+    }
+
+    fn push(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_SIZE};
+        let hwnd = hwnd.0 as isize;
+        let rect = (msg == WM_DPICHANGED && lp.0 != 0)
+            // SAFETY: a non-null `WM_DPICHANGED` `lParam` points at the suggested `RECT`.
+            .then(|| unsafe { *(lp.0 as *const RECT) });
+        let mut v = self.messages.borrow_mut();
+        // Wake-ups, sizes and repaints only need their latest copy; a mouse move only merges
+        // with one right before it so button and move order is kept.
+        let latest_only = matches!(
+            msg,
+            WM_SIZE | DEFERRED_REPAINT | WM_APP_LOADED | WM_APP_WATCH | WM_APP_ICONS
+        );
+        let same = |m: &&mut DeferredMsg| m.hwnd == hwnd && m.msg == msg;
+        let prev = if latest_only {
+            v.iter_mut().find(same)
+        } else if msg == WM_MOUSEMOVE {
+            v.last_mut().filter(same)
+        } else {
+            None
+        };
+        if let Some(m) = prev {
+            (m.wp, m.lp, m.rect) = (wp.0, lp.0, rect);
+        } else {
+            v.push(DeferredMsg {
+                hwnd,
+                msg,
+                wp: wp.0,
+                lp: lp.0,
+                rect,
+            });
+        }
+    }
+}
+
+thread_local! {
+    static APP: AppSlot = const { AppSlot(RefCell::new(None)) };
+    static DEFERRED: Deferred = Deferred::default();
+}
+
+/// Runs after every `APP` borrow: once the outermost one has ended and work was deferred during
+/// it, posts one `WM_APP_DRAIN` to the main window.
+fn after_app_release() {
+    let _ = DEFERRED.try_with(|d| {
+        if d.drain_posted.get() || !d.has_work() || app_is_borrowed() {
+            return;
+        }
+        let main = HWND(d.main_hwnd.get() as *mut core::ffi::c_void);
+        if d.destroyed.replace(false) {
+            // The window is already gone, so nothing can be posted to it: finish now.
+            finish_main_window(main);
+        } else if !main.is_invalid() && post_message(main, WM_APP_DRAIN, WPARAM(0), LPARAM(0)) {
+            d.drain_posted.set(true);
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WndKind {
+    Main,
+    Pane,
+    /// A subclassed `EDIT` (address bar or inline rename).
+    Edit,
+}
+
+/// Handles `msg` without touching `APP` when `APP` is borrowed (a Win32 call made under the
+/// borrow sent or pumped messages); `None` when `APP` is free. Close, file-op and config wake-ups
+/// set flags and every other message that carries state (input, focus, size, timers, commands,
+/// app messages) is recorded; `WM_APP_DRAIN` replays them all once the borrow ends. Only stateless
+/// messages get default handling now.
+fn handle_while_busy(
+    kind: WndKind,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging as w;
+    let default = || {
+        if kind == WndKind::Edit {
+            // SAFETY: the class procedure is the EDIT control's own `WNDPROC`.
+            unsafe { call_window_proc(class_window_proc(hwnd), hwnd, msg, wp, lp) }
+        } else {
+            // SAFETY: default handling for a stateless message.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    };
+    match APP.try_with(|s| s.0.try_borrow_mut().is_err()) {
+        Ok(false) => return None,
+        Ok(true) => {}
+        // Thread teardown: app state is gone, so there is nothing to defer for.
+        Err(_) => return Some(default()),
+    }
+    if REENTRANT_APP_MESSAGES.fetch_add(1, Ordering::Relaxed) == 0 {
         qx_core::logging::warn_nonblocking(
             module_path!(),
-            &format!("message {msg:#06x} re-entered the UI while app state was borrowed"),
+            &format!("message {msg:#06x} re-entered the UI while app state was borrowed; deferred"),
         );
     }
-    busy
+    let main = kind == WndKind::Main;
+    let replayable = (WM_APP..0xC000).contains(&msg)
+        || (w::WM_KEYFIRST..=w::WM_KEYLAST).contains(&msg)
+        || (w::WM_MOUSEFIRST..=w::WM_MOUSELAST).contains(&msg)
+        || matches!(
+            msg,
+            w::WM_TIMER
+                | w::WM_SIZE
+                | w::WM_SETFOCUS
+                | w::WM_KILLFOCUS
+                | w::WM_ACTIVATE
+                | w::WM_COMMAND
+                | w::WM_CAPTURECHANGED
+                | w::WM_DPICHANGED
+                | w::WM_CONTEXTMENU
+                | w::WM_VSCROLL
+        );
+    let handled = DEFERRED
+        .try_with(|d| match msg {
+            w::WM_CLOSE if main => {
+                d.close_requested.set(true);
+                true
+            }
+            WM_APP_FILEOP if main => {
+                d.fileop_wake.set(true);
+                true
+            }
+            WM_APP_CONFIG if main => {
+                d.config_wake.set(true);
+                true
+            }
+            WM_APP_DRAIN if main => {
+                // Re-posted when the borrow ends; the flags it drains are still set.
+                d.drain_posted.set(false);
+                true
+            }
+            w::WM_DESTROY if main => {
+                debug_assert!(false, "main window destroyed while APP was borrowed");
+                d.destroyed.set(true);
+                true
+            }
+            w::WM_DESTROY if kind == WndKind::Pane => {
+                qx_win::uia::release_window(hwnd);
+                false
+            }
+            w::WM_PAINT => {
+                // Default handling validates the region; the repaint is replayed.
+                d.push(hwnd, DEFERRED_REPAINT, WPARAM(0), LPARAM(0));
+                false
+            }
+            _ if replayable => {
+                d.push(hwnd, msg, wp, lp);
+                true
+            }
+            _ => false,
+        })
+        .unwrap_or(false);
+    Some(if handled { LRESULT(0) } else { default() })
+}
+
+/// `WM_APP_DRAIN`: handles what arrived while `APP` was borrowed, in order: file-op and config
+/// events, recorded messages, then a requested close through the normal close path.
+fn run_deferred(main_hwnd: HWND) {
+    let Ok((fileop, config, close, messages)) = DEFERRED.try_with(|d| {
+        d.drain_posted.set(false);
+        (
+            d.fileop_wake.take(),
+            d.config_wake.take(),
+            d.close_requested.take(),
+            d.messages.take(),
+        )
+    }) else {
+        return;
+    };
+    if fileop {
+        drain_file_op_events();
+    }
+    if config {
+        drain_config_events();
+    }
+    for m in messages {
+        replay_deferred(m);
+    }
+    if close {
+        close_main_window(main_hwnd);
+    }
+}
+
+fn replay_deferred(m: DeferredMsg) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SendMessageW, WM_KILLFOCUS, WM_SETFOCUS,
+    };
+    let hwnd = HWND(m.hwnd as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` accepts any handle value.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let focused = qx_win::user::get_focus() == Some(hwnd);
+    match m.msg {
+        DEFERRED_REPAINT => invalidate_rect(hwnd, None),
+        // Focus changes that are stale by now are dropped.
+        WM_SETFOCUS if !focused => {}
+        WM_KILLFOCUS if focused => {}
+        msg => {
+            let mut rect = m.rect;
+            let lp = rect
+                .as_mut()
+                .map_or(LPARAM(m.lp), |r| LPARAM(r as *mut RECT as isize));
+            // SAFETY: `hwnd` is a live window of this thread; `lp` is the original value or
+            // points at the copied `WM_DPICHANGED` rectangle that outlives the call.
+            unsafe { SendMessageW(hwnd, msg, Some(WPARAM(m.wp)), Some(lp)) };
+        }
+    }
+}
+
+/// Ends a paint (`EndPaint`) — always with `APP` released.
+fn end_paint(paint_dc: PaintDc) {
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_END_PAINT.get() {
+        hook();
+    }
+    debug_assert!(!app_is_borrowed(), "EndPaint while APP was borrowed");
+    drop(paint_dc);
+}
+
+/// The normal close path: `DefWindowProcW`'s `WM_CLOSE` handling destroys the window (`OwnedWindow`
+/// skips a handle that is already gone), and `WM_DESTROY` saves the session and quits.
+fn close_main_window(hwnd: HWND) {
+    debug_assert!(
+        !app_is_borrowed(),
+        "main window closed while APP was borrowed"
+    );
+    // SAFETY: `hwnd` is our main window.
+    unsafe { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
 }
 
 #[cfg(feature = "soak")]
@@ -533,10 +841,6 @@ impl App {
             .as_ref()
             .is_some_and(|base| self.session_toml().as_ref() != Some(base))
     }
-}
-
-thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
 fn set_focus_if_foreground(main_hwnd: HWND, target: HWND) {
@@ -1129,6 +1433,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     };
 
     APP.with_borrow_mut(|slot| *slot = Some(app));
+    DEFERRED.with(|d| d.reset(raw_hwnd as isize));
     config_hwnd_slot.store(raw_hwnd, Ordering::Release);
     if config_pending {
         // Post once in case `StartupLoaded` arrived between our last `try_recv()` and storing
@@ -2756,9 +3061,8 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
 }
 
 extern "system" fn rename_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if app_busy(msg) {
-        // SAFETY: the class procedure is the EDIT control's own `WNDPROC`.
-        return unsafe { call_window_proc(class_window_proc(hwnd), hwnd, msg, wp, lp) };
+    if let Some(r) = handle_while_busy(WndKind::Edit, hwnd, msg, wp, lp) {
+        return r;
     }
     let pane_id = get_window_user_data(hwnd) as usize;
     let orig = APP.with_borrow(|slot| {
@@ -3096,6 +3400,11 @@ fn drain_file_op_events() {
                 dpi,
                 pending,
             } => {
+                #[cfg(test)]
+                if let Some(answer) = tests::ANSWER_PROMPT.get() {
+                    pending.reply(answer(&pending.prompt));
+                    continue;
+                }
                 let reply = match &pending.prompt {
                     FileOpPrompt::Conflict {
                         src_name,
@@ -4062,9 +4371,8 @@ fn dispatch_command(cmd: usize) {
 }
 
 extern "system" fn address_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if app_busy(msg) {
-        // SAFETY: the class procedure is the EDIT control's own `WNDPROC`.
-        return unsafe { call_window_proc(class_window_proc(hwnd), hwnd, msg, wp, lp) };
+    if let Some(r) = handle_while_busy(WndKind::Edit, hwnd, msg, wp, lp) {
+        return r;
     }
     let pane_id = get_window_user_data(hwnd) as usize;
     let orig = APP.with_borrow(|slot| {
@@ -4140,12 +4448,19 @@ extern "system" fn address_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 }
 
 extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if app_busy(msg) {
-        // SAFETY: default handling for a message that re-entered while `APP` was borrowed.
-        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    if let Some(r) = handle_while_busy(WndKind::Main, hwnd, msg, wp, lp) {
+        return r;
     }
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            close_main_window(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_DRAIN => {
+            run_deferred(hwnd);
+            LRESULT(0)
+        }
         WM_SETFOCUS => {
             let target = APP.with_borrow(|slot| {
                 let app = slot.as_ref()?;
@@ -4234,6 +4549,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     &app.theme,
                 );
             });
+            end_paint(paint_dc);
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -4570,51 +4886,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Snapshot session BEFORE tearing down panes while child state and window placement
-            // are still intact, then run validated session save off the UI thread with bounded
-            // shutdown wait (`ConfigWorker::shutdown_and_save`). Never call the blocking file
-            // logger on the UI thread during shutdown.
-            let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
-                let save = slot.as_ref().and_then(|app| {
-                    // Write `session.toml` on close ONLY if the persisted snapshot differs from
-                    // the baseline, so neither input events nor an unchanged restored session can
-                    // overwrite another instance's file. A file proven absent at startup is
-                    // created create-only (never replacing one another instance made meanwhile).
-                    let create_only = !app.saved_session_exists;
-                    let may_persist_session = create_only || app.session_snapshot_changed();
-                    if app.save_session_on_exit
-                        && !app.config_pending
-                        && !app.session_write_protected
-                        && may_persist_session
-                    {
-                        let path_opt = app.config_paths.as_ref().map(|p| p.session_path.clone());
-                        if path_opt.is_some() || app.resolve_default_config {
-                            Some((path_opt, snapshot_session(app, hwnd), create_only))
-                        } else {
-                            None
-                        }
-                    } else {
-                        if app.save_session_on_exit && app.config_pending {
-                            qx_core::logging::warn_nonblocking(
-                                module_path!(),
-                                "skipping session.toml save because startup config load did not finish before shutdown",
-                            );
-                        }
-                        None
-                    }
-                });
-                let worker = slot.as_mut().and_then(|app| app.config_worker.take());
-                if let Some(app) = slot.as_ref() {
-                    app.alive.store(false, Ordering::Release);
-                }
-                (save, worker, slot.take())
-            });
-            drop(taken);
-            if let Some(ref mut worker) = config_worker {
-                let _ = worker.shutdown_and_save(session_save);
-            }
-            drop(config_worker);
-            post_quit_message(0);
+            finish_main_window(hwnd);
             LRESULT(0)
         }
         _ => {
@@ -4624,20 +4896,65 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
-extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if app_busy(msg) {
-        if msg == WM_PAINT {
-            post_message(hwnd, WM_APP_REPAINT, WPARAM(0), LPARAM(0));
+/// Main-window teardown for `WM_DESTROY`: saves the session off the UI thread with a bounded
+/// wait, drops app state, and quits the message loop.
+fn finish_main_window(hwnd: HWND) {
+    #[cfg(test)]
+    tests::MAIN_DESTROYS.set(tests::MAIN_DESTROYS.get() + 1);
+    // Snapshot session BEFORE tearing down panes while child state and window placement
+    // are still intact, then run validated session save off the UI thread with bounded
+    // shutdown wait (`ConfigWorker::shutdown_and_save`). Never call the blocking file
+    // logger on the UI thread during shutdown.
+    let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
+        let save = slot.as_ref().and_then(|app| {
+            // Write `session.toml` on close ONLY if the persisted snapshot differs from
+            // the baseline, so neither input events nor an unchanged restored session can
+            // overwrite another instance's file. A file proven absent at startup is
+            // created create-only (never replacing one another instance made meanwhile).
+            let create_only = !app.saved_session_exists;
+            let may_persist_session = create_only || app.session_snapshot_changed();
+            if app.save_session_on_exit
+                && !app.config_pending
+                && !app.session_write_protected
+                && may_persist_session
+            {
+                let path_opt = app.config_paths.as_ref().map(|p| p.session_path.clone());
+                if path_opt.is_some() || app.resolve_default_config {
+                    Some((path_opt, snapshot_session(app, hwnd), create_only))
+                } else {
+                    None
+                }
+            } else {
+                if app.save_session_on_exit && app.config_pending {
+                    qx_core::logging::warn_nonblocking(
+                        module_path!(),
+                        "skipping session.toml save because startup config load did not finish before shutdown",
+                    );
+                }
+                None
+            }
+        });
+        let worker = slot.as_mut().and_then(|app| app.config_worker.take());
+        if let Some(app) = slot.as_ref() {
+            app.alive.store(false, Ordering::Release);
         }
-        // SAFETY: default handling for a message that re-entered while `APP` was borrowed.
-        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        (save, worker, slot.take())
+    });
+    drop(taken);
+    if let Some(ref mut worker) = config_worker {
+        let _ = worker.shutdown_and_save(session_save);
+    }
+    drop(config_worker);
+    post_quit_message(0);
+    let _ = DEFERRED.try_with(|d| d.reset(0));
+}
+
+extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = handle_while_busy(WndKind::Pane, hwnd, msg, wp, lp) {
+        return r;
     }
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_APP_REPAINT => {
-            invalidate_rect(hwnd, None);
-            LRESULT(0)
-        }
         WM_SIZE => {
             close_all_inline_renames();
             let w = (lp.0 & 0xFFFF) as i16 as i32;
@@ -4657,16 +4974,15 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let Ok(paint_dc) = PaintDc::begin(hwnd) else {
                 return LRESULT(0);
             };
-            let painted = APP.with_borrow_mut(|slot| {
+            let pending = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
                 let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                Some(pane.paint(paint_dc, &app.theme, &mut app.icons))
+                pane.paint(&app.theme, &mut app.icons)
             });
-            let Some(pending) = painted else {
-                return LRESULT(0);
-            };
-            // Icons are drawn and the frame presented with `APP` released (may pump messages).
-            let back_buffer = pending.map(PendingPaint::finish);
+            // Icons are drawn, the frame presented and the paint ended with `APP` released
+            // (`ImageList_Draw` may pump messages).
+            let back_buffer = pending.map(|p| p.finish(&paint_dc));
+            end_paint(paint_dc);
             let (uia_events, stale) = APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_mut()
                     && let Some(pane) = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)
@@ -4726,15 +5042,16 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_GETOBJECT => {
             if lp.0 as i32 == qx_win::uia::ROOT_OBJECT_ID {
-                let root = APP.with(|cell| {
-                    let mut slot = cell.try_borrow_mut().ok()?;
-                    let pane = slot.as_mut()?.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                    Some(
-                        pane.uia
-                            .get_or_insert_with(|| qx_win::uia::UiaRoot::new(hwnd, &UIA_SOURCE))
-                            .handle(),
-                    )
-                });
+                let root = APP
+                    .try_with_borrow_mut(|slot| {
+                        let pane = slot.as_mut()?.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                        Some(
+                            pane.uia
+                                .get_or_insert_with(|| qx_win::uia::UiaRoot::new(hwnd, &UIA_SOURCE))
+                                .handle(),
+                        )
+                    })
+                    .flatten();
                 if let Some(root) = root {
                     return root.answer_get_object(hwnd, wp, lp);
                 }
@@ -5320,13 +5637,11 @@ struct AppUia;
 static UIA_SOURCE: AppUia = AppUia;
 
 fn with_pane<R>(hwnd: isize, f: impl FnOnce(&mut App, usize) -> Option<R>) -> Option<R> {
-    APP.try_with(|cell| {
-        let mut slot = cell.try_borrow_mut().ok()?;
+    APP.try_with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let idx = app.panes.iter().position(|p| p.hwnd().0 as isize == hwnd)?;
         f(app, idx)
     })
-    .ok()
     .flatten()
 }
 
@@ -6033,6 +6348,18 @@ mod tests {
     };
 
     pub(crate) use super::UI_TEST_LOCK;
+    type AnswerPrompt = fn(&FileOpPrompt) -> PromptReply;
+
+    thread_local! {
+        /// Main-window `WM_DESTROY`s handled on this thread.
+        pub(super) static MAIN_DESTROYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Called right before every `EndPaint`.
+        pub(super) static BEFORE_END_PAINT: std::cell::Cell<Option<fn()>> =
+            const { std::cell::Cell::new(None) };
+        /// Answers file-op prompts instead of showing the modal dialog.
+        pub(super) static ANSWER_PROMPT: std::cell::Cell<Option<AnswerPrompt>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     struct TempDir(PathBuf);
 
@@ -6090,9 +6417,10 @@ mod tests {
         let pending = APP.with_borrow_mut(|slot| {
             let app = slot.as_mut().unwrap();
             let icons = &mut app.icons;
-            app.panes[0].paint(paint_dc, &app.theme, icons)
+            app.panes[0].paint(&app.theme, icons)
         });
-        let bb = pending.map(PendingPaint::finish);
+        let bb = pending.map(|p| p.finish(&paint_dc));
+        end_paint(paint_dc);
         APP.with_borrow_mut(|slot| {
             let p = &mut slot.as_mut().unwrap().panes[0];
             if let Some(bb) = bb {
@@ -7801,7 +8129,7 @@ mod tests {
         }
         fn pump_like_com() {
             assert!(
-                APP.with(|c| c.try_borrow_mut().is_ok()),
+                !app_is_borrowed(),
                 "a system-image-list icon was drawn while APP was borrowed"
             );
             DRAWS.set(DRAWS.get() + 1);
@@ -9863,6 +10191,321 @@ mod tests {
             shutdown_main_window(main_win);
         }
 
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// Holds `APP` borrowed (as a Win32 call that pumps would) while every queued `msg` for
+    /// `hwnd` is dispatched; keeps pumping until `msg` has been quiet for `quiet` after the first.
+    /// Returns how many were dispatched.
+    fn dispatch_while_app_borrowed(
+        hwnd: HWND,
+        msg: u32,
+        before_pump: impl FnOnce(),
+        quiet: Duration,
+    ) -> usize {
+        APP.with_borrow_mut(|_| {
+            before_pump();
+            let (start, mut last, mut n) = (Instant::now(), Instant::now(), 0);
+            while start.elapsed() < Duration::from_secs(10) && (n == 0 || last.elapsed() < quiet) {
+                let mut m = MSG::default();
+                // SAFETY: standard filtered pump of our own window's message.
+                if unsafe { PeekMessageW(&mut m, Some(hwnd), msg, msg, PM_REMOVE) }.as_bool() {
+                    // SAFETY: dispatching a message just removed from this thread's queue.
+                    unsafe { DispatchMessageW(&m) };
+                    n += 1;
+                    last = Instant::now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            n
+        })
+    }
+
+    fn is_window(hwnd: HWND) -> bool {
+        // SAFETY: `IsWindow` accepts any handle value.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+    }
+
+    /// `WM_CLOSE` while `APP` is borrowed is deferred, then closes through the normal path: the
+    /// changed session is saved, the window is destroyed once and the loop is told to quit once.
+    #[test]
+    fn close_while_app_borrowed_saves_session_destroys_once_and_quits_once() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-close-cfg", 0);
+        let dir = TempDir::create("qx-busy-close", 1);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                cli_override: false,
+                config_paths: Some(paths.clone()),
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+            })
+        }));
+        switch_layout(LayoutMode::TwoSideBySide);
+        pump_pending_messages();
+        let hwnd = main_win.hwnd();
+        MAIN_DESTROYS.set(0);
+
+        APP.with_borrow_mut(|_| {
+            // SAFETY: our own window; `WM_CLOSE` carries no pointers.
+            let r = unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert_eq!(r, LRESULT(0));
+        });
+        assert!(
+            is_window(hwnd),
+            "a close under a borrow must be deferred, not executed"
+        );
+        assert_eq!(MAIN_DESTROYS.get(), 0);
+
+        let mut quits = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut gone_at = None;
+        while Instant::now() < deadline
+            && gone_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(200))
+        {
+            let mut m = MSG::default();
+            // SAFETY: standard non-blocking pump that also observes `WM_QUIT`.
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if m.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    quits += 1;
+                } else {
+                    // SAFETY: dispatching a message just removed from this thread's queue.
+                    unsafe { DispatchMessageW(&m) };
+                }
+            }
+            if gone_at.is_none() && !is_window(hwnd) {
+                gone_at = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_window(hwnd), "the deferred close never ran");
+        assert_eq!(
+            MAIN_DESTROYS.get(),
+            1,
+            "the main window must be destroyed exactly once"
+        );
+        assert_eq!(
+            quits, 1,
+            "the message loop must be told to quit exactly once"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        let saved = SessionState::load(&paths.session_path);
+        assert!(saved.existed, "the changed session was not saved");
+        assert_eq!(saved.value.layout, LayoutMode::TwoSideBySide);
+
+        shutdown_main_window(main_win);
+        assert_eq!(MAIN_DESTROYS.get(), 1);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The file-op worker's wake for a conflict prompt is dispatched while `APP` is borrowed and
+    /// nothing wakes the UI again (the worker waits for the answer): the prompt is still shown.
+    #[test]
+    fn file_op_prompt_woken_while_app_borrowed_is_still_shown_and_answered() {
+        thread_local! {
+            static PROMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn overwrite(prompt: &FileOpPrompt) -> PromptReply {
+            assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
+            PROMPTS.set(PROMPTS.get() + 1);
+            PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
+                choice: qx_core::file_ops::ConflictChoice::Overwrite,
+                apply_to_all: false,
+            })
+        }
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-busy-prompt", 0);
+        let (src, dst) = (root.0.join("src"), root.0.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
+        let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_src.clone(), wp_dst.clone()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+            })
+        }));
+        PROMPTS.set(0);
+        ANSWER_PROMPT.set(Some(overwrite));
+
+        submit_file_op(FileOpRequest::Copy {
+            items: vec![(wp_src, "a.txt".encode_utf16().collect())],
+            dst_dir: wp_dst,
+        });
+        let wakes = dispatch_while_app_borrowed(
+            main_win.hwnd(),
+            WM_APP_FILEOP,
+            || {},
+            Duration::from_millis(500),
+        );
+        assert!(wakes > 0, "the worker never woke the UI");
+        assert_eq!(PROMPTS.get(), 0, "nothing may run while APP is borrowed");
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), wakes);
+
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
+            }),
+            "the deferred prompt was never shown, so the worker never got its reply"
+        );
+        assert_eq!(PROMPTS.get(), 1);
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"new");
+        ANSWER_PROMPT.set(None);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The startup config load completes while `APP` is borrowed and its only wake is dispatched
+    /// then: it still applies (`config_pending` clears), a size change sent then is replayed, and
+    /// a later close saves the changed session.
+    #[test]
+    fn startup_config_woken_while_app_borrowed_still_applies_and_close_saves() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-config-cfg", 0);
+        let dir = TempDir::create("qx-busy-config", 1);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                cli_override: false,
+                config_paths: Some(paths.clone()),
+                config_hooks,
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let hwnd = main_win.hwnd();
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+
+        let wakes = dispatch_while_app_borrowed(
+            hwnd,
+            WM_APP_CONFIG,
+            || {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+                // SAFETY: our own window; `WM_SIZE` carries no pointers.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(0)),
+                        Some(LPARAM((300 << 16) | 640)),
+                    )
+                };
+            },
+            Duration::from_millis(300),
+        );
+        assert!(wakes > 0, "the config worker never woke the UI");
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), wakes + 1);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }),
+            "the deferred config completion was never applied"
+        );
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().client_w),
+            640,
+            "WM_SIZE was lost"
+        );
+        switch_layout(LayoutMode::TwoSideBySide);
+        pump_pending_messages();
+        shutdown_main_window(main_win);
+        let saved = SessionState::load(&paths.session_path);
+        assert!(
+            saved.existed,
+            "close after the deferred config load did not save"
+        );
+        assert_eq!(saved.value.layout, LayoutMode::TwoSideBySide);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A pane with nothing to draw icons for (empty folder) ends its paint with `APP` released.
+    #[test]
+    fn pane_paint_without_icons_ends_paint_with_app_released() {
+        thread_local! {
+            static ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn check() {
+            assert!(!app_is_borrowed(), "EndPaint ran while APP was borrowed");
+            ENDS.set(ENDS.get() + 1);
+        }
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-noicon-paint", 0);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                ..StartupConfig::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+        let pane = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+        ENDS.set(0);
+        BEFORE_END_PAINT.set(Some(check));
+        invalidate_rect(pane, None);
+        qx_win::user::update_window(pane);
+        BEFORE_END_PAINT.set(None);
+        assert!(ENDS.get() > 0, "the pane never painted");
+        shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }

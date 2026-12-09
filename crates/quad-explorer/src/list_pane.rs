@@ -37,7 +37,6 @@ thread_local! {
 /// The end of a `Pane::paint` that must run with `APP` released: `ImageList_Draw` on the shell's
 /// system image list can pump COM messages, which re-enter our window procedures.
 pub struct PendingPaint {
-    paint_dc: PaintDc,
     back_buffer: BackBuffer,
     clip: RECT,
     icons: DeferredIcons,
@@ -46,11 +45,10 @@ pub struct PendingPaint {
 }
 
 impl PendingPaint {
-    /// Draws the deferred icons into the back buffer, presents it, and ends the paint. Returns
-    /// the back buffer for `Pane::restore_back_buffer`.
-    pub fn finish(self) -> BackBuffer {
+    /// Draws the deferred icons into the back buffer and presents it to `paint_dc`. Returns the
+    /// back buffer for `Pane::restore_back_buffer`.
+    pub fn finish(self, paint_dc: &PaintDc) -> BackBuffer {
         let Self {
-            paint_dc,
             back_buffer,
             clip,
             icons,
@@ -70,7 +68,6 @@ impl PendingPaint {
             }
         }
         paint_dc.present_from(dc, w, h);
-        drop(paint_dc);
         back_buffer
     }
 }
@@ -1316,17 +1313,13 @@ impl Pane {
         self.select_row(row, theme)
     }
 
-    /// Renders this pane via its GDI back buffer, using blit scrolling when only `scroll_y` changed,
-    /// for a paint the caller began (`BeginPaint` sends messages, so it runs before `APP` is
-    /// borrowed). Returns `Some` when system-image-list icons remain: the caller must call
-    /// `PendingPaint::finish` after releasing `APP`, then hand the buffer back.
+    /// Renders this pane into its GDI back buffer, using blit scrolling when only `scroll_y`
+    /// changed. Returns the frame to present (`None`: nothing to present). The caller begins and
+    /// ends the paint and calls `PendingPaint::finish` with `APP` released (`BeginPaint`,
+    /// `EndPaint` and the deferred `ImageList_Draw`s may send or pump messages), then hands the
+    /// buffer back with `restore_back_buffer`.
     #[must_use]
-    pub fn paint(
-        &mut self,
-        paint_dc: PaintDc,
-        theme: &Theme,
-        icons: &mut IconCache,
-    ) -> Option<PendingPaint> {
+    pub fn paint(&mut self, theme: &Theme, icons: &mut IconCache) -> Option<PendingPaint> {
         let hwnd = self.hwnd();
         let w = self.client_w;
         let h = self.client_h;
@@ -1455,12 +1448,7 @@ impl Pane {
         self.last_painted_scroll_y = Some(scroll_y);
         self.full_repaint = false;
 
-        if deferred.is_empty() {
-            paint_dc.present_from(dc, w, h);
-            return None;
-        }
         Some(PendingPaint {
-            paint_dc,
             back_buffer: self.back_buffer.take()?,
             clip,
             icons: deferred,

@@ -164,8 +164,10 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
   (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`, `SetMenu`, `SetWindowTextW`,
   `BeginPaint`, `MessageBoxW`, `ImageList_Draw` on the shell's image list, other shell and COM
   calls): take what is needed, drop the borrow, then call (or `PostMessageW` it). A message that
-  still arrives while app state is borrowed gets default handling and is counted; UI tests fail
-  on a non-zero count.
+  still arrives while app state is borrowed is never dropped: close, file-op and config wake-ups
+  set flags, other state-carrying messages are recorded, and one `WM_APP_DRAIN` posted when the
+  outermost borrow ends replays them (a close goes through the normal close path); only stateless
+  messages get default handling. Such messages are counted, and UI tests fail on a non-zero count.
 
 ## 2. File system core
 
