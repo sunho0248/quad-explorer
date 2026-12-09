@@ -81,9 +81,13 @@ mod tests {
     /// Serializes tests that assert process-wide debug resource counters return to baseline.
     pub(crate) static COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
+    fn lock_counters() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn gdi_wrappers_return_counters_to_baseline() {
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         {
@@ -138,7 +142,7 @@ mod tests {
 
     #[test]
     fn handles_menus_com_and_threads_return_to_baseline() {
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         {
@@ -185,7 +189,7 @@ mod tests {
 
     #[test]
     fn owned_window_create_and_drop_returns_to_baseline() {
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         let class_name = WideCString::new("QxWinUnitTestClass").unwrap();
@@ -226,7 +230,7 @@ mod tests {
 
     #[test]
     fn repeated_set_menu_destroys_detached_menus_without_user_object_leak() {
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before_counters = LiveCounters::snapshot();
 
         let class_name = WideCString::new("QxWinMenuReplaceTestClass").unwrap();
@@ -327,7 +331,7 @@ mod tests {
     fn watch_port_enforces_pinning_on_close_and_drop_returns_counters_to_baseline() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         let nanos = SystemTime::now()
@@ -404,7 +408,7 @@ mod tests {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         let nanos = SystemTime::now()
@@ -463,6 +467,11 @@ mod tests {
     fn stat_entry_with_name_returns_exact_on_disk_casing() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
+        // `stat_entry_with_name` opens a `FindHandle`, which moves the debug `find_handles`
+        // counter other tests snapshot: hold `COUNTER_LOCK` so they cannot race.
+        let _guard = lock_counters();
+        let before = LiveCounters::snapshot();
+
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -482,6 +491,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(LiveCounters::snapshot(), before);
     }
 
     #[test]
@@ -490,7 +500,7 @@ mod tests {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
-        let _guard = COUNTER_LOCK.lock().unwrap();
+        let _guard = lock_counters();
         let before = LiveCounters::snapshot();
 
         {

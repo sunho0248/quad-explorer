@@ -887,6 +887,25 @@ impl UiaRootRef {
             };
         }
     }
+
+    /// Queries this provider's `IRawElementProviderFragmentRoot::GetFocus()` directly and returns
+    /// the focused child's `UIA_NamePropertyId`, independent of the desktop's foreground window.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn focused_child_name(&self) -> Option<String> {
+        let root: IRawElementProviderFragmentRoot = self.0.cast().ok()?;
+        // SAFETY: calling our own live COM provider on its owning STA thread.
+        unsafe {
+            let frag = root.GetFocus().ok()?;
+            let simple: IRawElementProviderSimple = frag.cast().ok()?;
+            let var = simple.GetPropertyValue(UIA_NamePropertyId).ok()?;
+            let inner = &*var.Anonymous.Anonymous;
+            if inner.vt == VT_BSTR {
+                Some(String::from_utf16_lossy(&inner.Anonymous.bstrVal))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 impl Drop for UiaRoot {
@@ -993,6 +1012,7 @@ mod tests {
             generation: u64,
             names: Vec<Vec<u16>>,
             selected: Option<usize>,
+            has_focus: bool,
         }
         struct MockSource;
 
@@ -1003,6 +1023,7 @@ mod tests {
                     generation: 1,
                     names: vec![wide("alpha.txt"), wide("beta.txt")],
                     selected: Some(1),
+                    has_focus: true,
                 })
             })
         }
@@ -1014,7 +1035,7 @@ mod tests {
                     name: wide("mock"),
                     rows: s.names.len(),
                     selected: s.selected,
-                    has_focus: true,
+                    has_focus: s.has_focus,
                 })
             }
             fn row(&self, _hwnd: isize, row: usize) -> Option<UiaRow> {
@@ -1061,13 +1082,46 @@ mod tests {
             s.generation = 1;
             s.names = vec![wide("alpha.txt"), wide("beta.txt")];
             s.selected = Some(1); // beta.txt selected
+            s.has_focus = true;
         }
         let ctx = Ctx { hwnd: 1, src: &SRC };
-        let alpha_sel: ISelectionItemProvider = row_el(ctx, 0).cast().unwrap();
-        let beta_sel: ISelectionItemProvider = row_el(ctx, 1).cast().unwrap();
+        let list_simple = list_el(ctx);
+        let list_root: IRawElementProviderFragmentRoot = list_simple.cast().unwrap();
+        let alpha_simple = row_el(ctx, 0);
+        let beta_simple = row_el(ctx, 1);
+        let alpha_sel: ISelectionItemProvider = alpha_simple.cast().unwrap();
+        let beta_sel: ISelectionItemProvider = beta_simple.cast().unwrap();
+        let prop_bool = |el: &IRawElementProviderSimple, id| -> bool {
+            // SAFETY: direct COM property read on our in-process provider.
+            unsafe {
+                let v = el.GetPropertyValue(id).unwrap();
+                let inner = &*v.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_BOOL);
+                inner.Anonymous.boolVal.as_bool()
+            }
+        };
+        let focused_name = || -> Option<String> {
+            // SAFETY: direct COM GetFocus + Name read on our in-process provider.
+            unsafe {
+                let frag = list_root.GetFocus().ok()?;
+                let simple: IRawElementProviderSimple = frag.cast().ok()?;
+                let v = simple.GetPropertyValue(UIA_NamePropertyId).ok()?;
+                let inner = &*v.Anonymous.Anonymous;
+                (inner.vt == VT_BSTR).then(|| String::from_utf16_lossy(&inner.Anonymous.bstrVal))
+            }
+        };
 
-        // SAFETY: Direct COM provider calls on our in-process `RowElement`.
+        // SAFETY: Direct COM provider calls on our in-process `RowElement` and `ListElement`.
         unsafe {
+            // Focus properties follow `has_focus` and `selected`.
+            assert_eq!(focused_name().as_deref(), Some("beta.txt"));
+            assert!(!prop_bool(&list_simple, UIA_HasKeyboardFocusPropertyId));
+            assert!(!prop_bool(&alpha_simple, UIA_HasKeyboardFocusPropertyId));
+            assert!(prop_bool(&beta_simple, UIA_HasKeyboardFocusPropertyId));
+            state().lock().unwrap().has_focus = false;
+            assert!(!prop_bool(&beta_simple, UIA_HasKeyboardFocusPropertyId));
+            state().lock().unwrap().has_focus = true;
+
             // Removing selection from unselected alpha leaves beta selected.
             alpha_sel.RemoveFromSelection().unwrap();
             assert_eq!(state().lock().unwrap().selected, Some(1));
@@ -1083,9 +1137,11 @@ mod tests {
             alpha_sel.RemoveFromSelection().unwrap();
             assert_eq!(state().lock().unwrap().selected, Some(0));
 
-            // Old beta provider follows beta to row 0 and clears its selection.
+            // Old beta provider follows beta to row 0 and clears its selection; focus returns to list.
             beta_sel.RemoveFromSelection().unwrap();
             assert_eq!(state().lock().unwrap().selected, None);
+            assert_eq!(focused_name(), None);
+            assert!(prop_bool(&list_simple, UIA_HasKeyboardFocusPropertyId));
 
             // After load generation changes, RemoveFromSelection reports element not available.
             state().lock().unwrap().generation = 2;

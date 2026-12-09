@@ -6821,6 +6821,51 @@ mod tests {
         );
     }
 
+    /// Blocks `ConfigWorker`'s startup read until `release()` is called.
+    struct ConfigGate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl ConfigGate {
+        fn new() -> (Self, qx_core::config_worker::ConfigTestHooks) {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+            (Self(gate), hooks)
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+
+    /// Waits until process-wide OS `(GDI, USER)` object counts stay unchanged for `quiet`
+    /// (bounded by `max_wait`), so asynchronous one-time Windows subsystem initialization from
+    /// earlier tests cannot land between a test's before/after resource snapshots.
+    fn settle_os_gui_counts(quiet: Duration, max_wait: Duration) {
+        let start = Instant::now();
+        let mut last = qx_win::metrics::current_process_gui_counts();
+        let mut stable_since = Instant::now();
+        while start.elapsed() < max_wait && stable_since.elapsed() < quiet {
+            std::thread::sleep(Duration::from_millis(25));
+            let cur = qx_win::metrics::current_process_gui_counts();
+            if cur != last {
+                last = cur;
+                stable_since = Instant::now();
+            }
+        }
+    }
+
     #[test]
     fn open_close_panes_and_folders_returns_debug_counters_to_baseline() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7235,12 +7280,14 @@ mod tests {
         let dir = TempDir::create("qx-1000-tabs", 10);
         let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
 
-        // Warm up windowing/OS subsystems once so baseline reflects steady state.
+        // Warm up windowing/OS subsystems with the same two-pane + tab open/close shape, then
+        // wait for process-wide OS GDI/USER counts to settle (prior tests can trigger async
+        // one-time Windows subsystem initialization that finishes ~300 ms later).
         {
             let warm = create_main_window(
                 StartupConfig {
-                    layout: LayoutMode::Single,
-                    paths: vec![path.clone()],
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path.clone(), path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
                     ..StartupConfig::default()
@@ -7249,10 +7296,23 @@ mod tests {
             )
             .unwrap();
             let _ = wait_until(Duration::from_secs(3), || {
-                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
             });
+            for i in 0..10usize {
+                let pane_idx = i & 1;
+                open_tab_in_pane(pane_idx, Some(path.clone()));
+                let active_tab =
+                    APP.with_borrow(|s| s.as_ref().unwrap().panes[pane_idx].tabs.active_index());
+                close_tab_in_pane(pane_idx, active_tab);
+            }
+            pump_pending_messages();
             shutdown_main_window(warm);
         }
+        qx_win::uia::disconnect_all();
+        settle_os_gui_counts(Duration::from_millis(400), Duration::from_secs(2));
 
         let before = qx_win::LiveCounters::snapshot();
         let (gdi_before, user_before) = qx_win::metrics::current_process_gui_counts();
@@ -8098,8 +8158,18 @@ mod tests {
                     .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 3)
             })
         }));
+        let main_hwnd = main_win.hwnd();
         let pane_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd().0 as isize);
-        set_focus(HWND(pane_hwnd as *mut core::ffi::c_void));
+        let pane_hwnd_w = HWND(pane_hwnd as *mut core::ffi::c_void);
+        set_focus(pane_hwnd_w);
+        let is_foreground = || {
+            // SAFETY: `GetForegroundWindow` has no preconditions.
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd }
+        };
+        let focused_before = qx_win::user::get_focus() == Some(pane_hwnd_w);
+        let foreground_before = is_foreground();
+        let (tx_selected, rx_selected) = std::sync::mpsc::channel::<()>();
+        let (tx_continue, rx_continue) = std::sync::mpsc::channel::<()>();
 
         let client = std::thread::spawn(move || -> windows::core::Result<Vec<String>> {
             // SAFETY: test-only UIA client on its own MTA thread.
@@ -8112,6 +8182,10 @@ mod tests {
                 let mut out = vec![
                     format!("list:{}", list.CurrentControlType()?.0),
                     format!("name:{}", txt(list.CurrentName()?)),
+                    format!(
+                        "list_focusable:{}",
+                        list.CurrentIsKeyboardFocusable()?.as_bool()
+                    ),
                 ];
                 let all = list.FindAll(TreeScope_Children, &uia.CreateTrueCondition()?)?;
                 let mut kinds = Vec::new();
@@ -8162,6 +8236,10 @@ mod tests {
                     uia.ControlViewWalker()?
                         .GetParentElement(&grid.GetItem(2, 0)?)
                 })?;
+                out.push(format!(
+                    "row2_focusable:{}",
+                    row2.CurrentIsKeyboardFocusable()?.as_bool()
+                ));
                 let sel: IUIAutomationSelectionItemPattern =
                     row2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
                 sel.Select()?;
@@ -8173,9 +8251,17 @@ mod tests {
                     txt(current.GetElement(0)?.CurrentName()?)
                 ));
                 out.push(format!(
+                    "row2_has_focus:{}",
+                    row2.CurrentHasKeyboardFocus()?.as_bool()
+                ));
+                out.push(format!(
                     "focused:{}",
                     txt(uia.GetFocusedElement()?.CurrentName()?)
                 ));
+                // Pause before sorting so the UI thread can query our live provider's
+                // `IRawElementProviderFragmentRoot::GetFocus()` directly.
+                let _ = tx_selected.send(());
+                let _ = rx_continue.recv();
 
                 // Invoke the "Size" header: rows re-sort by size (file10 = 5 B before file2 = 20 B).
                 let size_head: IUIAutomationInvokePattern = heads
@@ -8189,8 +8275,23 @@ mod tests {
                 Ok(out)
             }
         });
+        let mut provider_focused: Option<String> = None;
+        let mut focused_after_select = false;
+        let mut foreground_after_select = false;
+        let mut checked_focus = false;
         while !client.is_finished() {
             pump_pending_messages();
+            if !checked_focus && rx_selected.try_recv().is_ok() {
+                checked_focus = true;
+                focused_after_select = qx_win::user::get_focus() == Some(pane_hwnd_w);
+                foreground_after_select = is_foreground();
+                let root = APP.with_borrow(|s| {
+                    s.as_ref()
+                        .and_then(|a| a.panes[0].uia.as_ref().map(qx_win::uia::UiaRoot::handle))
+                });
+                provider_focused = root.and_then(|r| r.focused_child_name());
+                let _ = tx_continue.send(());
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         let out = client.join().unwrap().unwrap();
@@ -8206,6 +8307,8 @@ mod tests {
             "{out:?}"
         );
         assert!(find("name:").contains("Pane 1 files"), "{out:?}");
+        assert_eq!(find("list_focusable:"), "list_focusable:true", "{out:?}");
+        assert_eq!(find("row2_focusable:"), "row2_focusable:true", "{out:?}");
         let items: Vec<&String> = out.iter().filter(|l| l.starts_with("item:")).collect();
         assert_eq!(items.len(), 3, "{out:?}");
         assert!(items[0].starts_with("item:a_dir, Modified: "), "{out:?}");
@@ -8233,10 +8336,26 @@ mod tests {
             find("selected:").starts_with("selected:file10.txt"),
             "{out:?}"
         );
+        // Unconditional focus checks via our live provider: work regardless of whether another
+        // application owns the desktop's foreground window.
         assert!(
-            find("focused:").starts_with("focused:file10.txt"),
-            "{out:?}"
+            provider_focused
+                .as_deref()
+                .is_some_and(|n| n.starts_with("file10.txt")),
+            "provider GetFocus() must return the selected row, got {provider_focused:?}"
         );
+        if focused_before && focused_after_select {
+            assert_eq!(find("row2_has_focus:"), "row2_has_focus:true", "{out:?}");
+        }
+        // `IUIAutomation::GetFocusedElement()` queries the single desktop-wide foreground window,
+        // which Windows Foreground Lock Timeout prevents a background test from stealing on an
+        // interactive desktop. Assert it whenever our window actually holds the foreground (CI).
+        if foreground_before && foreground_after_select {
+            assert!(
+                find("focused:").starts_with("focused:file10.txt"),
+                "{out:?}"
+            );
+        }
         assert_eq!(find("after-sort-row1:"), "after-sort-row1:file10.txt");
         APP.with_borrow(|s| {
             let p = &s.as_ref().unwrap().panes[0];
@@ -8457,54 +8576,92 @@ mod tests {
         qx_win::uia::disconnect_all();
     }
 
-    /// Two Invokes before the first is dispatched: the second is rejected (not merged or
-    /// swapped in), and only the first item opens.
+    /// `pane.uia_invoke` holds a single reservation: a second Invoke before dispatch is rejected,
+    /// an Invoke whose `WM_APP_UIA_INVOKE` is dropped while `APP` is borrowed opens nothing and
+    /// frees its reservation, and a fresh Invoke then opens only its own item.
     #[test]
-    fn second_uia_invoke_before_dispatch_is_rejected() {
+    fn uia_invoke_reservation_rejects_second_and_frees_when_dropped() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _com = ComInit::sta().unwrap();
-        let (_dir, main_win, pane_hwnd) = uia_test_window("qx-uia-twice", &["x_dir", "y_dir"]);
+        let (_dir, main_win, pane) = uia_test_window("qx-uia-resv", &["x_dir", "y_dir"]);
+        let pane_h = HWND(pane as *mut core::ffi::c_void);
         let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
         let item = |n: &str| qx_win::uia::UiaItem {
             generation,
             name: n.encode_utf16().collect(),
         };
         let src = &UIA_SOURCE;
+
+        // 1. Reserve for x_dir; a second Invoke before dispatch is rejected.
         assert!(qx_win::uia::UiaListSource::invoke(
             src,
-            pane_hwnd,
+            pane,
             0,
             item("x_dir")
         ));
         assert!(!qx_win::uia::UiaListSource::invoke(
             src,
-            pane_hwnd,
+            pane,
+            1,
+            item("y_dir")
+        ));
+
+        // 2. Drop the pending WM_APP_UIA_INVOKE under an APP borrow: nothing opens and the
+        //    reservation clears.
+        assert_eq!(
+            dispatch_while_app_borrowed(
+                pane_h,
+                WM_APP_UIA_INVOKE,
+                || {},
+                Duration::from_millis(50)
+            ),
+            1
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].uia_invoke.is_none())
+        }));
+        wait_until(Duration::from_millis(200), || false);
+        assert!(
+            !pane0_path().ends_with("x_dir") && !pane0_path().ends_with("y_dir"),
+            "the dropped Invoke opened an item"
+        );
+        // The pump also delivers sent messages (UIA clients, COM), so count at least the Invoke.
+        assert!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed) >= 1);
+
+        // 3. A fresh Invoke is accepted (still rejecting a concurrent second one) and opens x_dir.
+        assert!(
+            qx_win::uia::UiaListSource::invoke(src, pane, 0, item("x_dir")),
+            "a fresh Invoke was refused: the dropped one kept its reservation"
+        );
+        assert!(!qx_win::uia::UiaListSource::invoke(
+            src,
+            pane,
             1,
             item("y_dir")
         ));
         pump_pending_messages();
         assert!(
             wait_until(Duration::from_secs(5), || pane0_path().ends_with("x_dir")),
-            "the first request must open x_dir, got {}",
+            "the fresh Invoke must open x_dir, got {}",
             pane0_path()
         );
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
     }
 
-    /// A folder opened through a link is classified by where the opened handle really points:
-    /// the local-volume check sees the junction's TARGET (here faked as remote by the hook), and
-    /// then .exe/.ico rows take the type-icon path. A plain local folder keeps per-file icons; a
-    /// local trailing-dot folder (`reports.`, next to `reports`) takes the type-icon path too.
-    /// `ImageList_Draw` on the shell's image list can pump COM messages, dispatching nested
-    /// `WM_PAINT`s (QA: a populated folder after a tab add or address change aborted on a double
-    /// borrow). Icons must be drawn with `APP` released; the hook stands in for that pump.
+    /// `WM_PAINT` must release `APP` both around `ImageList_Draw` (which can pump COM messages and
+    /// dispatch nested `WM_PAINT`s) and around `EndPaint` (including empty folders with no icons).
     #[test]
-    fn icon_draws_in_populated_folder_run_with_app_released_and_survive_nested_paints() {
+    fn pane_paint_releases_app_for_icon_draws_nested_paints_and_end_paint() {
         thread_local! {
             static DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
             static NESTED_PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
             static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn check_end_paint() {
+            assert!(!app_is_borrowed(), "EndPaint ran while APP was borrowed");
+            ENDS.set(ENDS.get() + 1);
         }
         fn pump_like_com() {
             assert!(
@@ -8538,12 +8695,14 @@ mod tests {
         for ext in ["zip", "docx", "png", "html"] {
             std::fs::write(dir.0.join(format!("doc.{ext}")), b"x").unwrap();
         }
+        let empty = TempDir::create("qx-noicon-paint", 0);
         let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let empty_path = WidePath::from_os_str(empty.0.as_os_str()).unwrap();
         let before = qx_win::LiveCounters::snapshot();
         let main_win = create_main_window(
             StartupConfig {
                 layout: LayoutMode::TwoSideBySide,
-                paths: vec![path.clone(), path.clone()],
+                paths: vec![path, empty_path],
                 ..StartupConfig::default()
             },
             true,
@@ -8555,9 +8714,21 @@ mod tests {
                     .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
             })
         }));
+
+        // 1. Empty pane (zero icons): EndPaint runs with APP released.
+        let empty_pane = APP.with_borrow(|s| s.as_ref().unwrap().panes[1].hwnd());
+        ENDS.set(0);
+        BEFORE_END_PAINT.set(Some(check_end_paint));
+        invalidate_rect(empty_pane, None);
+        qx_win::user::update_window(empty_pane);
+        assert!(ENDS.get() > 0, "the empty pane never painted");
+
+        // 2. Populated pane: shell icon draws run with APP released and survive nested paints,
+        //    including after adding a tab and re-entering the address bar.
+        DRAWS.set(0);
+        NESTED_PAINTS.set(0);
         crate::list_pane::BEFORE_ICON_DRAW.set(Some(pump_like_com));
         ARMED.set(true);
-        // Wait for shell icons, then repaint after adding a tab and re-entering the address.
         assert!(
             wait_until(Duration::from_secs(10), || {
                 // Icons may already be cached (warm shell): keep asking for a repaint.
@@ -8588,6 +8759,7 @@ mod tests {
                 })
         }));
         crate::list_pane::BEFORE_ICON_DRAW.set(None);
+        BEFORE_END_PAINT.set(None);
         assert!(
             NESTED_PAINTS.get() > 0,
             "the simulated pump never re-entered a paint"
@@ -10281,19 +10453,7 @@ mod tests {
             };
             session.save(&paths.session_path).unwrap();
 
-            let gate = Arc::new((Mutex::new(false), Condvar::new()));
-            let gate_hook = Arc::clone(&gate);
-            let config_hooks = qx_core::config_worker::ConfigTestHooks {
-                read_hook: Some(Arc::new(move |_| {
-                    let (lock, cvar) = &*gate_hook;
-                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*open {
-                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                    }
-                    Ok(())
-                })),
-                ..Default::default()
-            };
+            let (gate, config_hooks) = ConfigGate::new();
 
             let t0 = Instant::now();
             let main_win = create_main_window(
@@ -10323,11 +10483,7 @@ mod tests {
             });
 
             // Unblock the config read and verify settings, menu, and session apply asynchronously.
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                cvar.notify_all();
-            }
+            gate.release();
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref().is_some_and(|a| {
@@ -10361,19 +10517,7 @@ mod tests {
             let cfg_dir = TempDir::create("qx-stall-cfg-exit", 0);
             let paths = ConfigPaths::in_dir(&cfg_dir.0);
 
-            let gate = Arc::new((Mutex::new(false), Condvar::new()));
-            let gate_hook = Arc::clone(&gate);
-            let config_hooks = qx_core::config_worker::ConfigTestHooks {
-                read_hook: Some(Arc::new(move |_| {
-                    let (lock, cvar) = &*gate_hook;
-                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*open {
-                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                    }
-                    Ok(())
-                })),
-                ..Default::default()
-            };
+            let (gate, config_hooks) = ConfigGate::new();
 
             let main_win = create_main_window(
                 StartupConfig {
@@ -10402,11 +10546,7 @@ mod tests {
             );
 
             // Release the stalled hook so the detached worker exits and counters return to baseline.
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                cvar.notify_all();
-            }
+            gate.release();
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
                 std::thread::sleep(Duration::from_millis(10));
@@ -10443,19 +10583,7 @@ mod tests {
         };
         session.save(&paths.session_path).unwrap();
 
-        let cfg_gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let cfg_gate_hook = Arc::clone(&cfg_gate);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            read_hook: Some(Arc::new(move |_| {
-                let (lock, cvar) = &*cfg_gate_hook;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-                Ok(())
-            })),
-            ..Default::default()
-        };
+        let (cfg_gate, config_hooks) = ConfigGate::new();
 
         let io_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let io_gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -10524,11 +10652,7 @@ mod tests {
 
             // Release the config read and apply the late deferred UNC restore directly while the
             // stale local completion and watch event are sitting in their queues.
-            {
-                let (lock, cvar) = &*cfg_gate;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
+            cfg_gate.release();
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
                 drain_config_events();
@@ -10693,15 +10817,29 @@ mod tests {
     }
 
     /// The file-op worker's wake for a conflict prompt is dispatched while `APP` is borrowed and
-    /// nothing wakes the UI again (the worker waits for the answer): the prompt is still shown.
+    /// nothing wakes the UI again: the deferred drain still shows and answers the prompt, and any
+    /// work deferred while the modal prompt pumps waits for a second drain after it (never nesting).
     #[test]
-    fn file_op_prompt_woken_while_app_borrowed_is_still_shown_and_answered() {
+    fn deferred_file_op_prompt_is_shown_answered_and_never_nests_drains() {
         thread_local! {
             static PROMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static MAIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
         }
-        fn overwrite(prompt: &FileOpPrompt) -> PromptReply {
+        fn overwrite_after_pumping(prompt: &FileOpPrompt) -> PromptReply {
             assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
             PROMPTS.set(PROMPTS.get() + 1);
+            let main = HWND(MAIN.get() as *mut core::ffi::c_void);
+            // Like a modal dialog's own message loop: new work is deferred and messages are pumped.
+            APP.with_borrow_mut(|_| {
+                // SAFETY: our own window; the wake carries no pointers.
+                unsafe { SendMessageW(main, WM_APP_CONFIG, None, None) };
+            });
+            wait_until(Duration::from_millis(200), || false);
+            assert_eq!(
+                DRAINS.get().2,
+                1,
+                "a second drain started inside the modal prompt"
+            );
             PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
                 choice: qx_core::file_ops::ConflictChoice::Overwrite,
                 apply_to_all: false,
@@ -10734,8 +10872,10 @@ mod tests {
                     .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
             })
         }));
+        MAIN.set(main_win.hwnd().0 as isize);
         PROMPTS.set(0);
-        ANSWER_PROMPT.set(Some(overwrite));
+        DRAINS.set((0, 0, 0));
+        ANSWER_PROMPT.set(Some(overwrite_after_pumping));
 
         submit_file_op(FileOpRequest::Copy {
             items: vec![(wp_src, "a.txt".encode_utf16().collect())],
@@ -10754,11 +10894,16 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(10), || {
                 APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
+                    && DRAINS.get().0 >= 2
+                    && DRAINS.get().1 == 0
             }),
-            "the deferred prompt was never shown, so the worker never got its reply"
+            "the deferred prompt was never shown, or the follow-up drain never ran"
         );
         assert_eq!(PROMPTS.get(), 1);
+        let (_, depth, max) = DRAINS.get();
+        assert_eq!((depth, max), (0, 1), "drains must never nest");
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"new");
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
         ANSWER_PROMPT.set(None);
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
@@ -10775,19 +10920,7 @@ mod tests {
         let dir = TempDir::create("qx-busy-config", 1);
         let paths = ConfigPaths::in_dir(&cfg_dir.0);
         let before = qx_win::LiveCounters::snapshot();
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate_hook = Arc::clone(&gate);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            read_hook: Some(Arc::new(move |_| {
-                let (lock, cvar) = &*gate_hook;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-                Ok(())
-            })),
-            ..Default::default()
-        };
+        let (gate, config_hooks) = ConfigGate::new();
         let main_win = create_main_window(
             StartupConfig {
                 layout: LayoutMode::Single,
@@ -10807,9 +10940,7 @@ mod tests {
             hwnd,
             WM_APP_CONFIG,
             || {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
+                gate.release();
                 // A real resize: its `WM_SIZE` is re-read from the current size by the drain.
                 qx_win::user::set_window_bounds(
                     hwnd,
@@ -10942,163 +11073,6 @@ mod tests {
         assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
     }
 
-    /// A splitter drag whose button-up is dropped under a borrow ends: the layout keeps the
-    /// position it was dragged to, capture is released, and the next move resizes nothing.
-    #[test]
-    fn splitter_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-split");
-        let (sx, sy, w) = APP.with_borrow(|s| {
-            let app = s.as_ref().unwrap();
-            let geom =
-                app.layout
-                    .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
-            let vs = geom
-                .splitters
-                .iter()
-                .find(|sp| sp.axis == SplitterAxis::Vertical)
-                .unwrap();
-            (
-                (vs.rect.left + vs.rect.right) / 2,
-                vs.rect.top + 10,
-                app.client_w,
-            )
-        });
-        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
-        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
-        assert_eq!(capture_holder(), main);
-        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
-        assert!(split < 0.4, "the drag moved the splitter (got {split})");
-
-        drop_button_up_then_late_input(main, lp_xy(w * 3 / 10, sy), lp_xy(w * 7 / 10, sy), || {
-            APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none())
-        });
-        assert_eq!(
-            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
-            split,
-            "a move after the cancelled drag resized the panes (30% -> 70%)"
-        );
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// A column-divider drag whose button-up is dropped under a borrow ends: the widths stay
-    /// as dragged, capture is released, and the next move changes no width.
-    #[test]
-    fn column_divider_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-col");
-        let (x, y) = APP.with_borrow(|s| {
-            let app = s.as_ref().unwrap();
-            let pane = &app.panes[0];
-            let y = (app.theme.nav_bottom + app.theme.header_height) / 2;
-            let x = (0..pane.client_w)
-                .find(|&x| {
-                    pane.hit_test(x, y, &app.theme) == PaneHit::ColumnDivider(SortColumn::Size)
-                })
-                .expect("a Size column divider");
-            (x, y)
-        });
-        let widths = || APP.with_borrow(|s| s.as_ref().unwrap().panes[0].column_widths);
-        let start = widths();
-        send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 40, y));
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
-        assert_eq!(capture_holder(), p0);
-        let dragged = widths();
-        assert_ne!(dragged, start, "the drag widened the column");
-
-        drop_button_up_then_late_input(p0, lp_xy(x - 40, y), lp_xy(x - 90, y), || {
-            APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
-        });
-        assert_eq!(
-            widths(),
-            dragged,
-            "a move after the cancelled drag resized a column"
-        );
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// A file drag whose button-up is dropped under a borrow ends with no drop: no file moves,
-    /// the drop target and drag state are cleared, capture is released, and the next move
-    /// highlights no target.
-    #[test]
-    fn file_drag_with_button_up_dropped_while_app_borrowed_commits_no_drop() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (src, dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-busy-filedrag");
-        let row0 = |i: usize| {
-            APP.with_borrow(|s| {
-                let app = s.as_ref().unwrap();
-                let pane = &app.panes[i];
-                (0..pane.client_h)
-                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
-                    .expect("row 0")
-            })
-        };
-        let (y0, y1) = (row0(0), row0(1));
-        // Pane 1's `sub` row, in pane 0's client coordinates (the drag tracks with capture).
-        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
-        let highlights = || {
-            APP.with_borrow(|s| {
-                s.as_ref()
-                    .unwrap()
-                    .panes
-                    .iter()
-                    .map(|p| p.drop_highlight)
-                    .collect::<Vec<_>>()
-            })
-        };
-        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
-        assert!(APP.with_borrow(|s| {
-            s.as_ref()
-                .unwrap()
-                .drag
-                .as_ref()
-                .is_some_and(|d| d.active && d.target_dir.is_some())
-        }));
-        assert_eq!(
-            highlights()[1],
-            Some(Some(0)),
-            "pane 1's folder is the drop target"
-        );
-        assert_eq!(capture_holder(), p0);
-
-        DROPS_COMMITTED.set(0);
-        let at_sub = lp_xy(over_sub.x, over_sub.y);
-        drop_button_up_then_late_input(p0, at_sub, at_sub, || {
-            APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
-        });
-        assert_eq!(DROPS_COMMITTED.get(), 0, "a late button-up queued the drop");
-        assert!(
-            highlights().iter().all(Option::is_none),
-            "drop target left highlighted"
-        );
-        send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
-        assert!(
-            highlights().iter().all(Option::is_none),
-            "a move updated a drop target"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-        wait_until(Duration::from_millis(300), || false);
-        assert_eq!(
-            std::fs::read_dir(&src.0).unwrap().count(),
-            2,
-            "a drop was committed"
-        );
-        assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
     /// A point on pane `i`'s Size column divider, in that pane's client coordinates.
     fn size_divider_of(i: usize) -> (i32, i32) {
         APP.with_borrow(|s| {
@@ -11136,6 +11110,136 @@ mod tests {
 
     fn widths_of(i: usize) -> qx_core::config::ColumnWidths {
         APP.with_borrow(|s| s.as_ref().unwrap().panes[i].column_widths)
+    }
+
+    fn row0_y_of(i: usize) -> i32 {
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let pane = &app.panes[i];
+            (0..pane.client_h)
+                .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                .expect("row 0")
+        })
+    }
+
+    fn create_test_popup() -> OwnedWindow {
+        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+        let class = WideCString::new("STATIC").unwrap();
+        OwnedWindow::create(&qx_win::user::WindowSpec {
+            ex_style: Default::default(),
+            class_name: &class,
+            title: &class,
+            style: WS_POPUP,
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            parent: None,
+            child_id: None,
+            create_param: None,
+        })
+        .unwrap()
+    }
+
+    /// Splitter, column-divider, and internal file drags whose button-up is dropped under an `APP`
+    /// borrow all cancel as the borrow ends: capture is released, dragged sizes stay put, drop
+    /// highlights clear, and late moves/button-ups neither resize nor commit a drop.
+    #[test]
+    fn drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (src, dst, main_win, main, p0, p1) = two_pane_gesture_window("qx-busy-drag");
+
+        // 1. Column-divider drag.
+        let (dx, dy) = size_divider_of(0);
+        let start_widths = widths_of(0);
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 40, dy));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
+        assert_eq!(capture_holder(), p0);
+        let dragged_widths = widths_of(0);
+        assert_ne!(dragged_widths, start_widths, "the drag widened the column");
+        drop_button_up_then_late_input(p0, lp_xy(dx - 40, dy), lp_xy(dx - 90, dy), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
+        });
+        assert_eq!(
+            widths_of(0),
+            dragged_widths,
+            "a move after the cancelled drag resized a column"
+        );
+
+        // 2. Splitter drag.
+        let (sx, sy, w) = vertical_splitter_point();
+        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
+        assert_eq!(capture_holder(), main);
+        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        assert!(split < 0.4, "the drag moved the splitter (got {split})");
+        drop_button_up_then_late_input(main, lp_xy(w * 3 / 10, sy), lp_xy(w * 7 / 10, sy), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none())
+        });
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
+            split,
+            "a move after the cancelled drag resized the panes (30% -> 70%)"
+        );
+
+        // 3. Internal file drag over pane 1's `sub` folder.
+        let (y0, y1) = (row0_y_of(0), row0_y_of(1));
+        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+        let highlights = || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .unwrap()
+                    .panes
+                    .iter()
+                    .map(|p| p.drop_highlight)
+                    .collect::<Vec<_>>()
+            })
+        };
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+        assert!(APP.with_borrow(|s| {
+            s.as_ref()
+                .unwrap()
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.target_dir.is_some())
+        }));
+        assert_eq!(
+            highlights()[1],
+            Some(Some(0)),
+            "pane 1's folder is the drop target"
+        );
+        assert_eq!(capture_holder(), p0);
+        DROPS_COMMITTED.set(0);
+        let at_sub = lp_xy(over_sub.x, over_sub.y);
+        drop_button_up_then_late_input(p0, at_sub, at_sub, || {
+            APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
+        });
+        assert_eq!(DROPS_COMMITTED.get(), 0, "a late button-up queued the drop");
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "drop target left highlighted"
+        );
+        send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "a move updated a drop target"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        wait_until(Duration::from_millis(300), || false);
+        assert_eq!(
+            std::fs::read_dir(&src.0).unwrap().count(),
+            2,
+            "a drop was committed"
+        );
+        assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
+
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
     /// Capture moving from one gesture to a new one ends only the old gesture: a column drag
@@ -11249,22 +11353,7 @@ mod tests {
         start: impl FnOnce(),
     ) {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
-        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
-        let class = WideCString::new("STATIC").unwrap();
-        let thief = OwnedWindow::create(&qx_win::user::WindowSpec {
-            ex_style: Default::default(),
-            class_name: &class,
-            title: &class,
-            style: WS_POPUP,
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-            parent: None,
-            child_id: None,
-            create_param: None,
-        })
-        .unwrap();
+        let thief = create_test_popup();
         // SAFETY: our own test window; the procedure outlives it.
         unsafe {
             let _ = qx_win::user::subclass_window(thief.hwnd(), capture_thief_proc, 0);
@@ -11283,169 +11372,93 @@ mod tests {
         drop(thief);
     }
 
-    /// A column-divider drag cancelled while its pane takes capture (the old owner's
-    /// `WM_CAPTURECHANGED` delivers a button-up under a borrow): the pane does not keep capture,
-    /// and a later move and button-up change no width.
+    /// Column-divider, splitter, and internal file drags that end (normal button-up with `APP`
+    /// free) or are cancelled (button-up dropped under an `APP` borrow) while taking capture
+    /// inside `SetCapture` never retain capture, and later moves/button-ups resize or drop nothing.
     #[test]
-    fn column_drag_cancelled_while_taking_capture_keeps_no_capture() {
+    fn drag_ended_or_cancelled_while_taking_capture_keeps_no_capture() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-colcap");
-        let (x, y) = size_divider_of(0);
-        let start = widths_of(0);
-        start_gesture_with_button_up_during_capture(p0, true, || {
-            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
-        });
-        assert_ne!(
-            capture_holder(),
-            p0,
-            "the pane kept capture for a cancelled drag"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
-        send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
-        assert_eq!(
-            widths_of(0),
-            start,
-            "input after the cancelled drag resized a column"
-        );
-        assert_ne!(capture_holder(), p0);
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// A column-divider drag ended by a normal button-up (with `APP` free) during `SetCapture`:
-    /// `settle_gesture_capture` sees its gesture id is no longer live and releases capture, so
-    /// neither immediately nor after a second button-up does the pane keep capture.
-    #[test]
-    fn column_drag_ended_while_taking_capture_keeps_no_capture() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-normal-colcap");
-        let (x, y) = size_divider_of(0);
-        let start = widths_of(0);
-        start_gesture_with_button_up_during_capture(p0, false, || {
-            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
-        });
-        assert_ne!(
-            capture_holder(),
-            p0,
-            "the pane kept capture for an ended drag"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
-        send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
-        assert_eq!(
-            widths_of(0),
-            start,
-            "input after the ended drag resized a column"
-        );
-        assert_ne!(capture_holder(), p0);
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// The same dropped-button-up case for a splitter drag on the main window.
-    #[test]
-    fn splitter_drag_cancelled_while_taking_capture_keeps_no_capture() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-splitcap");
+        let (_src, _dst, main_win, main, p0, p1) = two_pane_gesture_window("qx-cap-ended");
+        let (dx, dy) = size_divider_of(0);
         let (sx, sy, w) = vertical_splitter_point();
-        let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
-        let start = split();
-        start_gesture_with_button_up_during_capture(main, true, || {
-            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
-        });
-        assert_ne!(
-            capture_holder(),
-            main,
-            "the main window kept capture for a cancelled drag"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
-        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
-        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
-        assert_eq!(
-            split(),
-            start,
-            "input after the cancelled drag moved the splitter"
-        );
-        assert_ne!(capture_holder(), main);
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// The same normal-button-up case (with `APP` free) for a splitter drag on the main window.
-    #[test]
-    fn splitter_drag_ended_while_taking_capture_keeps_no_capture() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-normal-splitcap");
-        let (sx, sy, w) = vertical_splitter_point();
-        let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
-        let start = split();
-        start_gesture_with_button_up_during_capture(main, false, || {
-            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
-        });
-        assert_ne!(
-            capture_holder(),
-            main,
-            "the main window kept capture for an ended drag"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
-        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
-        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
-        assert_eq!(
-            split(),
-            start,
-            "input after the ended drag moved the splitter"
-        );
-        assert_ne!(capture_holder(), main);
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// The same normal-button-up case (with `APP` free) for an internal file drag on a pane.
-    #[test]
-    fn file_drag_ended_while_taking_capture_keeps_no_capture() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-normal-filecap");
-        let row0 = |i: usize| {
-            APP.with_borrow(|s| {
-                let app = s.as_ref().unwrap();
-                let pane = &app.panes[i];
-                (0..pane.client_h)
-                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
-                    .expect("row 0")
-            })
-        };
-        let (y0, y1) = (row0(0), row0(1));
+        let (y0, y1) = (row0_y_of(0), row0_y_of(1));
         let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
-        DROPS_COMMITTED.set(0);
-        start_gesture_with_button_up_during_capture(p0, false, || {
-            send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
-        });
-        assert_ne!(
-            capture_holder(),
-            p0,
-            "the pane kept capture for an ended file drag"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
-        send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
-        assert_ne!(capture_holder(), p0);
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-        assert_eq!(DROPS_COMMITTED.get(), 0);
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+
+        for borrow_app in [true, false] {
+            let expected_reentrant = usize::from(borrow_app);
+
+            // Column-divider drag.
+            let start_widths = widths_of(0);
+            start_gesture_with_button_up_during_capture(p0, borrow_app, || {
+                send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy))
+            });
+            assert_ne!(
+                capture_holder(),
+                p0,
+                "the pane kept capture for a column drag (borrow_app={borrow_app})"
+            );
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
+            send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 60, dy));
+            send(p0, WM_LBUTTONUP, 0, lp_xy(dx - 60, dy));
+            assert_eq!(
+                widths_of(0),
+                start_widths,
+                "input after the column drag resized a column (borrow_app={borrow_app})"
+            );
+            assert_ne!(capture_holder(), p0);
+            assert_eq!(
+                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                expected_reentrant
+            );
+
+            // Splitter drag.
+            let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+            let start_split = split();
+            start_gesture_with_button_up_during_capture(main, borrow_app, || {
+                send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+            });
+            assert_ne!(
+                capture_holder(),
+                main,
+                "the main window kept capture for a splitter drag (borrow_app={borrow_app})"
+            );
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
+            send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+            send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+            assert_eq!(
+                split(),
+                start_split,
+                "input after the splitter drag moved the splitter (borrow_app={borrow_app})"
+            );
+            assert_ne!(capture_holder(), main);
+            assert_eq!(
+                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                expected_reentrant
+            );
+
+            // Internal file drag.
+            DROPS_COMMITTED.set(0);
+            start_gesture_with_button_up_during_capture(p0, borrow_app, || {
+                send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
+            });
+            assert_ne!(
+                capture_holder(),
+                p0,
+                "the pane kept capture for a file drag (borrow_app={borrow_app})"
+            );
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+            send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+            send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
+            assert_ne!(capture_holder(), p0);
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+            assert_eq!(DROPS_COMMITTED.get(), 0);
+            assert_eq!(
+                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                expected_reentrant
+            );
+        }
+
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
@@ -11457,31 +11470,11 @@ mod tests {
     #[test]
     fn gesture_cancel_leaves_capture_held_by_another_top_level_window() {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
-        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = qx_win::LiveCounters::snapshot();
         let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-capture");
-        let y0 = APP.with_borrow(|s| {
-            let app = s.as_ref().unwrap();
-            (0..app.panes[0].client_h)
-                .find(|&y| app.panes[0].hit_test(20, y, &app.theme) == PaneHit::Row(0))
-                .expect("row 0")
-        });
-        let class = WideCString::new("STATIC").unwrap();
-        let other_win = OwnedWindow::create(&qx_win::user::WindowSpec {
-            ex_style: Default::default(),
-            class_name: &class,
-            title: &class,
-            style: WS_POPUP,
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
-            parent: None,
-            child_id: None,
-            create_param: None,
-        })
-        .unwrap();
+        let y0 = row0_y_of(0);
+        let other_win = create_test_popup();
         let other = other_win.hwnd();
         send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
         assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_some()));
@@ -11510,54 +11503,6 @@ mod tests {
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// A UIA Invoke whose `WM_APP_UIA_INVOKE` is dropped under a borrow opens nothing and frees
-    /// its reservation: a fresh Invoke on the same pane is accepted and opens its item.
-    #[test]
-    fn dropped_uia_invoke_frees_its_reservation() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _com = ComInit::sta().unwrap();
-        let (_dir, main_win, pane) = uia_test_window("qx-busy-uia", &["x_dir"]);
-        let pane_h = HWND(pane as *mut core::ffi::c_void);
-        let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
-        let item = || qx_win::uia::UiaItem {
-            generation,
-            name: "x_dir".encode_utf16().collect(),
-        };
-        let src = &UIA_SOURCE;
-        assert!(qx_win::uia::UiaListSource::invoke(src, pane, 0, item()));
-        assert_eq!(
-            dispatch_while_app_borrowed(
-                pane_h,
-                WM_APP_UIA_INVOKE,
-                || {},
-                Duration::from_millis(50)
-            ),
-            1
-        );
-        assert!(wait_until(Duration::from_secs(2), || {
-            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].uia_invoke.is_none())
-        }));
-        wait_until(Duration::from_millis(200), || false);
-        assert!(
-            !pane0_path().ends_with("x_dir"),
-            "the dropped Invoke opened its item"
-        );
-        // The pump also delivers sent messages (UIA clients, COM), so count at least the Invoke.
-        assert!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed) >= 1);
-
-        assert!(
-            qx_win::uia::UiaListSource::invoke(src, pane, 0, item()),
-            "a fresh Invoke was refused: the dropped one kept its reservation"
-        );
-        assert!(
-            wait_until(Duration::from_secs(5), || pane0_path().ends_with("x_dir")),
-            "the fresh Invoke must open x_dir, got {}",
-            pane0_path()
-        );
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
     }
 
     /// A scroll dropped under a borrow (say the end of a thumb track) leaves no scrollbar
@@ -11691,19 +11636,7 @@ mod tests {
         }
         .save(&paths.settings_path)
         .unwrap();
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate_hook = Arc::clone(&gate);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            read_hook: Some(Arc::new(move |_| {
-                let (lock, cvar) = &*gate_hook;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-                Ok(())
-            })),
-            ..Default::default()
-        };
+        let (gate, config_hooks) = ConfigGate::new();
         let before = qx_win::LiveCounters::snapshot();
         let main_win = create_main_window(
             StartupConfig {
@@ -11732,11 +11665,7 @@ mod tests {
                 )
             };
         });
-        {
-            let (lock, cvar) = &*gate;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
+        gate.release();
         assert!(wait_until(Duration::from_secs(5), || {
             APP.with_borrow(|s| {
                 s.as_ref()
@@ -11818,126 +11747,6 @@ mod tests {
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
-    /// A drain that shows a modal file-conflict prompt keeps the only drain slot while the
-    /// prompt's loop pumps: work deferred meanwhile waits for a second drain after it.
-    #[test]
-    fn modal_prompt_inside_a_drain_does_not_start_a_second_drain() {
-        thread_local! {
-            static MAIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-        }
-        fn skip_after_pumping(prompt: &FileOpPrompt) -> PromptReply {
-            assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
-            let main = HWND(MAIN.get() as *mut core::ffi::c_void);
-            // Like the dialog's modal loop: new work is deferred, and messages are pumped.
-            APP.with_borrow_mut(|_| {
-                // SAFETY: our own window; the wake carries no pointers.
-                unsafe { SendMessageW(main, WM_APP_CONFIG, None, None) };
-            });
-            wait_until(Duration::from_millis(200), || false);
-            assert_eq!(
-                DRAINS.get().2,
-                1,
-                "a second drain started inside the modal prompt"
-            );
-            PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
-                choice: qx_core::file_ops::ConflictChoice::Skip,
-                apply_to_all: false,
-            })
-        }
-
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _com = ComInit::sta().unwrap();
-        let root = TempDir::create("qx-drain-modal", 0);
-        let (src, dst) = (root.0.join("src"), root.0.join("dst"));
-        std::fs::create_dir(&src).unwrap();
-        std::fs::create_dir(&dst).unwrap();
-        std::fs::write(src.join("a.txt"), b"new").unwrap();
-        std::fs::write(dst.join("a.txt"), b"old").unwrap();
-        let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
-        let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
-        let before = qx_win::LiveCounters::snapshot();
-        let main_win = create_main_window(
-            StartupConfig {
-                layout: LayoutMode::TwoSideBySide,
-                paths: vec![wp_src.clone(), wp_dst.clone()],
-                ..StartupConfig::default()
-            },
-            false,
-        )
-        .unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            APP.with_borrow(|s| {
-                s.as_ref()
-                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
-            })
-        }));
-        MAIN.set(main_win.hwnd().0 as isize);
-        DRAINS.set((0, 0, 0));
-        ANSWER_PROMPT.set(Some(skip_after_pumping));
-
-        submit_file_op(FileOpRequest::Copy {
-            items: vec![(wp_src, "a.txt".encode_utf16().collect())],
-            dst_dir: wp_dst,
-        });
-        let wakes = dispatch_while_app_borrowed(
-            main_win.hwnd(),
-            WM_APP_FILEOP,
-            || {},
-            Duration::from_millis(500),
-        );
-        assert!(wakes > 0);
-        assert!(wait_until(Duration::from_secs(10), || {
-            APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
-                && DRAINS.get().0 >= 2
-                && DRAINS.get().1 == 0
-        }));
-        let (_, depth, max) = DRAINS.get();
-        assert_eq!((depth, max), (0, 1), "drains must never nest");
-        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old");
-        ANSWER_PROMPT.set(None);
-        REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
-    /// A pane with nothing to draw icons for (empty folder) ends its paint with `APP` released.
-    #[test]
-    fn pane_paint_without_icons_ends_paint_with_app_released() {
-        thread_local! {
-            static ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
-        fn check() {
-            assert!(!app_is_borrowed(), "EndPaint ran while APP was borrowed");
-            ENDS.set(ENDS.get() + 1);
-        }
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TempDir::create("qx-noicon-paint", 0);
-        let before = qx_win::LiveCounters::snapshot();
-        let main_win = create_main_window(
-            StartupConfig {
-                layout: LayoutMode::Single,
-                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
-                ..StartupConfig::default()
-            },
-            true,
-        )
-        .unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
-        }));
-        let pane = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
-        ENDS.set(0);
-        BEFORE_END_PAINT.set(Some(check));
-        invalidate_rect(pane, None);
-        qx_win::user::update_window(pane);
-        BEFORE_END_PAINT.set(None);
-        assert!(ENDS.get() > 0, "the pane never painted");
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
     /// A corrupt or newer-version file makes the startup load land late, after the window is up;
     /// applying it swaps the menu bar (`SetMenu` sends messages to our windows). Nothing may
     /// re-enter a window procedure while `APP` is borrowed (`shutdown_main_window` checks).
@@ -11963,19 +11772,7 @@ mod tests {
         ] {
             let cfg_dir = TempDir::create("qx-late-bad-cfg", 0);
             std::fs::write(cfg_dir.0.join(file), bytes).unwrap();
-            let gate = Arc::new((Mutex::new(false), Condvar::new()));
-            let gate_hook = Arc::clone(&gate);
-            let config_hooks = qx_core::config_worker::ConfigTestHooks {
-                read_hook: Some(Arc::new(move |_| {
-                    let (lock, cvar) = &*gate_hook;
-                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*open {
-                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                    }
-                    Ok(())
-                })),
-                ..Default::default()
-            };
+            let (gate, config_hooks) = ConfigGate::new();
             let main_win = create_main_window(
                 StartupConfig {
                     layout: LayoutMode::Four,
@@ -11990,11 +11787,7 @@ mod tests {
             .unwrap();
             assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
             pump_pending_messages();
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
+            gate.release();
             assert!(
                 wait_until(Duration::from_secs(5), || {
                     APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.config_pending))
@@ -12063,19 +11856,7 @@ mod tests {
             .save(&paths.session_path)
             .unwrap();
 
-            let gate = Arc::new((Mutex::new(false), Condvar::new()));
-            let gate_hook = Arc::clone(&gate);
-            let config_hooks = qx_core::config_worker::ConfigTestHooks {
-                read_hook: Some(Arc::new(move |_| {
-                    let (lock, cvar) = &*gate_hook;
-                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*open {
-                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                    }
-                    Ok(())
-                })),
-                ..Default::default()
-            };
+            let (gate, config_hooks) = ConfigGate::new();
 
             let main_win = create_main_window(
                 StartupConfig {
@@ -12096,11 +11877,7 @@ mod tests {
             act(main_hwnd);
 
             // Release the config read and wait for settings to apply.
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
+            gate.release();
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref()
@@ -12250,19 +12027,7 @@ mod tests {
         }
 
         // Also stall config startup read so WM_DESTROY + ConfigWorker emit shutdown warnings.
-        let cfg_gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let cfg_gate_c = Arc::clone(&cfg_gate);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            read_hook: Some(Arc::new(move |_| {
-                let (lock, cvar) = &*cfg_gate_c;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-                Ok(())
-            })),
-            ..Default::default()
-        };
+        let (cfg_gate, config_hooks) = ConfigGate::new();
 
         let before = qx_win::LiveCounters::snapshot();
         let main_win = create_main_window(
@@ -12295,11 +12060,7 @@ mod tests {
             cvar.notify_all();
         }
         stall_log_thread.join().unwrap();
-        {
-            let (lock, cvar) = &*cfg_gate;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
+        cfg_gate.release();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
             std::thread::sleep(Duration::from_millis(10));
@@ -13106,46 +12867,6 @@ mod tests {
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
-    #[test]
-    fn first_run_without_session_file_creates_it_on_close() {
-        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cfg_dir = TempDir::create("qx-first-run-cfg", 0);
-        let dir_a = TempDir::create("qx-first-run-a", 1);
-        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
-        let paths = ConfigPaths::in_dir(&cfg_dir.0);
-        let before = qx_win::LiveCounters::snapshot();
-        {
-            let main_win = create_main_window(
-                StartupConfig {
-                    layout: LayoutMode::Single,
-                    paths: vec![path_a.clone()],
-                    cli_override: false,
-                    config_paths: Some(paths.clone()),
-                    ..StartupConfig::default()
-                },
-                false,
-            )
-            .unwrap();
-            assert!(wait_until(Duration::from_secs(5), || {
-                APP.with_borrow(|s| {
-                    s.as_ref()
-                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
-                })
-            }));
-            APP.with_borrow(|s| {
-                let app = s.as_ref().unwrap();
-                assert!(!app.saved_session_exists);
-                assert!(!app.session_snapshot_changed());
-            });
-            shutdown_main_window(main_win);
-        }
-        let saved = SessionState::load(&paths.session_path);
-        assert!(saved.existed, "first-run close must create session.toml");
-        assert_eq!(saved.value.panes[0].tabs[0].path, path_a);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
-    }
-
     fn single_tab_session(path: &WidePath, window: Option<WindowBounds>) -> SessionState {
         SessionState {
             layout: LayoutMode::Single,
@@ -13175,7 +12896,7 @@ mod tests {
     }
 
     #[test]
-    fn first_run_create_only_never_replaces_session_created_by_another_instance() {
+    fn first_run_create_only_creates_once_and_never_replaces_other_instance() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir_a = TempDir::create("qx-create-only-a", 1);
         let dir_other = TempDir::create("qx-create-only-other", 1);
@@ -13186,8 +12907,41 @@ mod tests {
             .unwrap();
         let before = qx_win::LiveCounters::snapshot();
 
-        // (a) The other instance creates session.toml before our shutdown check/inspection.
-        // (b) It creates session.toml between our inspection and the no-replace rename.
+        // (a) No other instance: first-run close creates session.toml even without changes.
+        {
+            let cfg_dir = TempDir::create("qx-first-run-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.saved_session_exists);
+                assert!(!app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+            let saved = SessionState::load(&paths.session_path);
+            assert!(saved.existed, "first-run close must create session.toml");
+            assert_eq!(saved.value.panes[0].tabs[0].path, path_a);
+            assert_no_temp_files(&cfg_dir.0);
+        }
+
+        // (b) Another instance creates session.toml before our shutdown check/inspection.
+        // (c) Another instance creates session.toml between our inspection and the no-replace rename.
         for between_inspection_and_rename in [false, true] {
             let cfg_dir = TempDir::create("qx-create-only-cfg", 0);
             let paths = ConfigPaths::in_dir(&cfg_dir.0);
@@ -13418,19 +13172,7 @@ mod tests {
         .save(&paths.session_path)
         .unwrap();
 
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate_c = Arc::clone(&gate);
-        let config_hooks = qx_core::config_worker::ConfigTestHooks {
-            read_hook: Some(Arc::new(move |_| {
-                let (lock, cvar) = &*gate_c;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
-                Ok(())
-            })),
-            ..Default::default()
-        };
+        let (gate, config_hooks) = ConfigGate::new();
 
         let probe = crate::perf::Probe::new_for_b1_test(
             marks_path.clone(),
@@ -13480,11 +13222,7 @@ mod tests {
 
             // Release the delayed config read and verify `first_frame` fires ONLY after restore.
             let t_release_us = crate::perf::now_us();
-            {
-                let (lock, cvar) = &*gate;
-                *lock.lock().unwrap() = true;
-                cvar.notify_all();
-            }
+            gate.release();
             assert!(wait_until(Duration::from_secs(5), || {
                 APP.with_borrow(|s| {
                     s.as_ref().is_some_and(|a| {
