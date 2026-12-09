@@ -163,11 +163,15 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
 - Never hold a `RefCell` borrow of app state across a call that can send or pump messages
   (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`, `SetMenu`, `SetWindowTextW`,
   `BeginPaint`, `MessageBoxW`, `ImageList_Draw` on the shell's image list, other shell and COM
-  calls): take what is needed, drop the borrow, then call (or `PostMessageW` it). A message that
-  still arrives while app state is borrowed is never dropped: close, file-op and config wake-ups
-  set flags, other state-carrying messages are recorded, and one `WM_APP_DRAIN` posted when the
-  outermost borrow ends replays them (a close goes through the normal close path); only stateless
-  messages get default handling. Such messages are counted, and UI tests fail on a non-zero count.
+  calls): take what is needed, drop the borrow, then call (or `PostMessageW` it). If a message
+  still arrives while app state is borrowed: user input and commands (keys, mouse, menu and
+  context-menu commands, UIA invokes) are dropped, never replayed, since stale input can run out
+  of order or change meaning; close, file-op and config wake-ups, repaints, size, DPI, focus,
+  activation and capture changes, and the app's own `WM_APP_*` notifications are noted, and one
+  `WM_APP_DRAIN` (never more than one, posted or running) re-reads the current state for them once
+  the outermost borrow ends, a close last, through the normal close path. If the main window is
+  already gone, teardown completes as soon as the borrow ends, exactly once. Everything else gets
+  native handling. Such messages are counted, and UI tests fail on a non-zero count.
 
 ## 2. File system core
 

@@ -333,6 +333,15 @@ pub fn reconfigure(log_dir: &Path, settings_level: LevelFilter) {
     }
 }
 
+/// Non-blocking debug-level hand-off for UI paths (see `warn_nonblocking`).
+pub fn debug_nonblocking(target: &str, msg: &str) -> bool {
+    if let Some(logger) = GLOBAL_LOGGER.get() {
+        logger.try_log_nonblocking(log::Level::Debug, target, msg)
+    } else {
+        false
+    }
+}
+
 /// Non-blocking warning hand-off for shutdown/UI paths: never performs synchronous file I/O or
 /// takes the logger's file-write mutex on the calling thread, dropping the message if busy/full.
 pub fn warn_nonblocking(target: &str, msg: &str) -> bool {
