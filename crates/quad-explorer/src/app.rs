@@ -10930,7 +10930,8 @@ mod tests {
             !pane0_path().ends_with("x_dir"),
             "the dropped Invoke opened its item"
         );
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        // The pump also delivers sent messages (UIA clients, COM), so count at least the Invoke.
+        assert!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed) >= 1);
 
         assert!(
             qx_win::uia::UiaListSource::invoke(src, pane, 0, item()),
