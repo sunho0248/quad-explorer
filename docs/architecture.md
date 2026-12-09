@@ -160,8 +160,24 @@ The spike's `WM_NOTIFY` handler shows the pattern every handler in the real app 
   capacity > 0 (and always leave room for the terminator), row and column indices within the
   current model. An out-of-range index means "draw nothing", never a panic or an out-of-bounds
   write.
-- Never hold a `RefCell` borrow of app state across a call that can re-enter the window procedure
-  (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`).
+- Never hold a `RefCell` borrow of app state across a call that can send or pump messages
+  (`SendMessageW`, `RedrawWindow`, `UpdateWindow`, `DestroyWindow`, `SetMenu`, `SetWindowTextW`,
+  `BeginPaint`, `MessageBoxW`, `ImageList_Draw` on the shell's image list, other shell and COM
+  calls): take what is needed, drop the borrow, then call (or `PostMessageW` it). If a message
+  still arrives while app state is borrowed: user input and commands (keys, mouse, menu and
+  context-menu commands, UIA invokes) are dropped, never replayed, since stale input can run out
+  of order or change meaning; close, file-op and config wake-ups, repaints, size, DPI, focus,
+  activation and capture changes, and the app's own `WM_APP_*` notifications are noted, and one
+  `WM_APP_DRAIN` (never more than one, posted or running) re-reads the current state for them once
+  the outermost borrow ends, a close last, through the normal close path. Dropping input never
+  leaves half-done state behind: a dropped button-up or capture change cancels any splitter,
+  column-divider or file drag (no resize, no drop) the moment the outermost borrow ends, before
+  any later mouse handler runs, and releases capture only while the window that took it for the
+  gesture still holds it, never another window's; a dropped scroll
+  puts the scrollbar back on the view; a dropped UIA invoke frees its one-at-a-time reservation.
+  If the main window is
+  already gone, teardown completes as soon as the borrow ends, exactly once. Everything else gets
+  native handling. Such messages are counted, and UI tests fail on a non-zero count.
 
 ## 2. File system core
 
@@ -855,6 +871,12 @@ Portable mode: if `settings.toml` exists next to the exe, everything lives there
 atomic (write `settings.toml.tmp`, then `MoveFileExW(.., MOVEFILE_REPLACE_EXISTING)`). An unknown
 or broken setting falls back to its default with a warning in the log; the file is never
 rewritten while it has errors.
+
+On close, `session.toml` is written only if the session (every saved field, including window
+placement and active pane) differs from what was restored or shown at startup, so an unchanged
+window never overwrites another instance's save. If startup found no `session.toml`, the first
+save uses a no-replace rename and leaves alone a file another instance created in the meantime.
+When two windows both changed their sessions, the last one to close wins.
 
 Paths in settings, folder sets and the session are written losslessly. A path that is valid
 UTF-16 is stored as a normal TOML string. TOML cannot hold an unpaired surrogate, so such a path is

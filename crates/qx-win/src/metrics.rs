@@ -114,7 +114,8 @@ pub fn process_thread_ids(pid: u32) -> Result<Vec<u32>, WinError> {
     Ok(ids)
 }
 
-/// One thread of another process: CPU cycles so far, creation time and description.
+/// One thread of another process: CPU cycles so far, creation time, description, and Win32 start
+/// address (when queryable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSample {
     pub tid: u32,
@@ -123,6 +124,21 @@ pub struct ThreadSample {
     pub created: u64,
     /// `GetThreadDescription` (Rust sets it from the thread name), empty when unnamed.
     pub name: String,
+    /// Win32 thread start address from `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)`.
+    pub start_address: Option<usize>,
+}
+
+const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread_handle: HANDLE,
+        thread_information_class: u32,
+        thread_information: *mut std::ffi::c_void,
+        thread_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 /// Samples every thread of `pid`. Threads that exit between the snapshot and the query are
@@ -130,13 +146,19 @@ pub struct ThreadSample {
 pub fn process_thread_samples(pid: u32) -> Result<Vec<ThreadSample>, WinError> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::System::Threading::{
-        GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+        GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut out = Vec::new();
     for tid in process_thread_ids(pid)? {
+        // Prefer `THREAD_QUERY_INFORMATION` so `NtQueryInformationThread` can read the Win32 start
+        // address; fall back to `THREAD_QUERY_LIMITED_INFORMATION` if restricted.
         // SAFETY: the returned handle is immediately owned by `WinHandle`.
-        let Ok(raw) = (unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }) else {
+        let Ok(raw) = (unsafe {
+            OpenThread(THREAD_QUERY_INFORMATION, false, tid)
+                .or_else(|_| OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid))
+        }) else {
             continue;
         };
         let th = unsafe { WinHandle::from_raw(raw)? };
@@ -161,11 +183,24 @@ pub fn process_thread_samples(pid: u32) -> Result<Vec<ThreadSample>, WinError> {
                 _ => String::new(),
             }
         };
+        let mut start_addr = 0usize;
+        // SAFETY: `th` is a valid thread handle and `start_addr` matches `usize` pointer width.
+        let nt_status = unsafe {
+            NtQueryInformationThread(
+                th.as_raw(),
+                THREAD_QUERY_SET_WIN32_START_ADDRESS,
+                (&mut start_addr as *mut usize).cast::<std::ffi::c_void>(),
+                size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let start_address = (nt_status == 0 && start_addr != 0).then_some(start_addr);
         out.push(ThreadSample {
             tid,
             cycles,
             created: filetime_to_u64(c),
             name,
+            start_address,
         });
     }
     Ok(out)

@@ -1189,6 +1189,53 @@ pub fn show_new_folder_dialog(owner: HWND, dpi: u32, initial_name: &[u16]) -> Op
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Native "Save Folder Set" input dialog returning the trimmed UTF-8 folder set name if accepted.
+pub fn show_save_folder_set_dialog(owner: HWND, dpi: u32, initial_name: &str) -> Option<String> {
+    const ID_SAVE: usize = 101;
+    const ID_CANCEL_BTN: usize = 102;
+    const ID_EDIT: usize = 51;
+
+    let s = |v: i32| scale_for_dpi(v, dpi);
+    let mut host = ModalHost::create(owner, dpi, "Save Folder Set", 380, 122).ok()?;
+    if let Ok(lbl) = WideCString::new("Folder set name:") {
+        let _ = host.add_label(&lbl, s(14), s(14), s(352), s(20));
+    }
+    let init_w = WideCString::new(initial_name)
+        .unwrap_or_else(|_| WideCString::new("Set 1").unwrap_or_else(|_| unreachable!()));
+    let edit_h = host
+        .add_edit(ID_EDIT, &init_w, s(14), s(38), s(352), s(24))
+        .ok()?;
+    set_edit_selection(edit_h, 0, -1);
+
+    let btn_y = s(78);
+    let btn_w = s(92);
+    let btn_h = s(28);
+    let gap = s(10);
+    let x0 = s(380 - 14) - 2 * btn_w - gap;
+    let _ = host.add_button(ID_SAVE, "&Save", true, x0, btn_y, btn_w, btn_h);
+    let _ = host.add_button(
+        ID_CANCEL_BTN,
+        "Cancel",
+        false,
+        x0 + btn_w + gap,
+        btn_y,
+        btn_w,
+        btn_h,
+    );
+
+    let clicked = host.run_modal(owner, ID_SAVE, edit_h);
+    if clicked != ID_SAVE {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&get_window_text_utf16(edit_h));
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

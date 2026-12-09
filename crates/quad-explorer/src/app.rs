@@ -2,31 +2,35 @@
 //! change watching, slow-network handling, and Win32 message plumbing.
 //!
 //! All `unsafe` in `quad-explorer` is confined to Win32 window procedures and `WM_NOTIFY`
-//! plumbing (`notify.rs`). `APP` (`RefCell<Option<App>>`) is NEVER held borrowed across any
+//! plumbing (`notify.rs`). `APP` (`RefCell<Option<App>>`, borrowed only through `AppAccess`) is NEVER held borrowed across any
 //! Win32 call that can synchronously re-enter a window procedure (`SendMessageW`, `CreateWindowExW`,
 //! `DestroyWindow`, `SetWindowPos`, `DeferWindowPos`, `ShowWindow`, `SetFocus`, `SetWindowTextW`,
 //! `RedrawWindow`, `UpdateWindow`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use qx_core::config::MAX_FOLDER_SETS;
 use qx_core::file_op_queue::{FileOpEvent, FileOpQueue, FileOpRequest};
 use qx_core::file_ops::{FileOpOptions, FileOpPrompt, PromptReply, VerifiedIdentity};
 use qx_core::{
-    CancelToken, ClosedTabHistory, IoPool, LayoutMode, LoadEvent, MAX_CACHED_HIDDEN_TABS, NavKey,
-    PaneLayout, PaneTabs, Rect, SortColumn, SplitterAxis, Tab, WatchEvent, Watcher, WidePath,
-    evict_excess_hidden_listings, move_selection,
+    CancelToken, ClosedTabHistory, ColumnWidths, ConfigEvent, ConfigPaths, ConfigStartupRequest,
+    ConfigStartupResult, ConfigWorker, DEFAULT_CONFIG_SHUTDOWN_TIMEOUT, FolderSet, FolderSetPane,
+    IoPool, LayoutMode, LoadEvent, NavKey, PaneLayout, PaneTabs, Rect, SessionPane, SessionState,
+    SessionTab, Settings, SettingsEdit, SortColumn, SplitterAxis, Tab, View, WatchEvent, Watcher,
+    WidePath, WindowBounds, evict_excess_hidden_listings, is_valid_folder_set_name, move_selection,
 };
 use qx_win::user::{
     WindowSpec, adjust_window_rect_for_dpi, call_window_proc, check_window_menu_radio,
-    client_to_screen, confirm_yes_no_default_no, defer_window_positions, drag_threshold,
-    get_client_rect, get_dpi_for_window, get_vscroll_track_pos, get_window_text_utf16,
-    get_window_user_data, invalidate_rect, is_key_down, lparam_point, post_message,
-    post_quit_message, register_window_class, release_capture, run_message_loop, screen_to_client,
-    send_notify, set_capture, set_control_font, set_edit_selection, set_focus, set_window_bounds,
-    subclass_window, wparam_wheel_delta,
+    clamp_window_rect_to_monitor, class_window_proc, client_to_screen, confirm_yes_no_default_no,
+    defer_window_positions, drag_threshold, get_client_rect, get_dpi_for_window,
+    get_vscroll_track_pos, get_window_placement_info, get_window_text_utf16, get_window_user_data,
+    invalidate_rect, is_key_down, lparam_point, post_message, post_quit_message,
+    register_window_class, release_capture, replace_window_menu, run_message_loop,
+    screen_to_client, send_notify, set_capture, set_control_font, set_edit_selection, set_focus,
+    set_window_bounds, subclass_window, wparam_wheel_delta,
 };
 use qx_win::{ComInit, Menu, OwnedWindow, PaintDc, SharedCursor, WideCString, WinError};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -49,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::file_ops_ui::{
     BannerHit, FileOpBanner, banner_from_report, hit_test_banner, paint_banner,
     rename_stem_selection_end, show_conflict_dialog, show_new_folder_dialog,
-    show_non_recyclable_dialog, show_readonly_dialog, unique_new_folder_name,
+    show_non_recyclable_dialog, show_readonly_dialog, show_save_folder_set_dialog,
+    unique_new_folder_name,
 };
 use crate::icons::IconCache;
 use crate::list_pane::{
@@ -74,6 +79,666 @@ const WM_APP_PERF: u32 = WM_APP + 5;
 const WM_APP_FILEOP: u32 = WM_APP + 6;
 /// An identity capture was refused because `MAX_PENDING_CAPTURES` were already in flight.
 const WM_APP_CAPTURE_REFUSED: u32 = WM_APP + 7;
+/// Self-driving soak step (posted only with `--features soak`, §4.6).
+const WM_APP_SOAK: u32 = WM_APP + 8;
+/// Posted by `ConfigWorker` whenever an off-UI-thread config load or save finishes.
+const WM_APP_CONFIG: u32 = WM_APP + 9;
+/// Posted to the main window once `APP` is released while work deferred by `handle_while_busy`
+/// waits in `DEFERRED`.
+const WM_APP_DRAIN: u32 = WM_APP + 10;
+/// Marker in `Deferred::messages` for a `WM_PAINT` that got default handling: replayed as an
+/// invalidation.
+const DEFERRED_REPAINT: u32 = WM_APP + 11;
+
+/// Messages that reached a window procedure while `APP` was borrowed, i.e. a Win32 call made
+/// under the borrow sent or pumped messages. `handle_while_busy` defers or default-handles them
+/// instead of aborting on a double borrow; UI tests assert this stays 0 so such call sites get
+/// fixed.
+static REENTRANT_APP_MESSAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// `APP`'s cell. Every borrow goes through `AppAccess`, which runs `after_app_release` when the
+/// borrow ends, so work deferred while `APP` was borrowed is always picked up.
+struct AppSlot(RefCell<Option<App>>);
+
+trait AppAccess {
+    fn with_borrow<R>(&'static self, f: impl FnOnce(&Option<App>) -> R) -> R;
+    fn with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> R;
+    /// `None` instead of a panic when `APP` is already borrowed (or the thread is exiting).
+    fn try_with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> Option<R>;
+}
+
+impl AppAccess for std::thread::LocalKey<AppSlot> {
+    fn with_borrow<R>(&'static self, f: impl FnOnce(&Option<App>) -> R) -> R {
+        let out = self.with(|s| f(&s.0.borrow()));
+        after_app_release();
+        out
+    }
+
+    fn with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> R {
+        let out = self.with(|s| f(&mut s.0.borrow_mut()));
+        after_app_release();
+        out
+    }
+
+    fn try_with_borrow_mut<R>(&'static self, f: impl FnOnce(&mut Option<App>) -> R) -> Option<R> {
+        let out = self
+            .try_with(|s| s.0.try_borrow_mut().ok().map(|mut slot| f(&mut slot)))
+            .ok()
+            .flatten();
+        after_app_release();
+        out
+    }
+}
+
+fn app_is_borrowed() -> bool {
+    APP.try_with(|s| s.0.try_borrow_mut().is_err())
+        .unwrap_or(true)
+}
+
+/// State notifications that arrived while `APP` was borrowed. Kept outside `APP` so recording
+/// them never needs a borrow. Nothing here replays user input or old parameters: the drain
+/// (`WM_APP_DRAIN`, one at a time) re-reads the current state for each of them.
+#[derive(Default)]
+struct Deferred {
+    main_hwnd: Cell<isize>,
+    close_requested: Cell<bool>,
+    fileop_wake: Cell<bool>,
+    config_wake: Cell<bool>,
+    /// The main window got `WM_DESTROY` under a borrow (never expected; debug builds assert).
+    destroyed: Cell<bool>,
+    /// A `WM_APP_DRAIN` is posted or still running: never more than one.
+    drain_posted: Cell<bool>,
+    draining: Cell<bool>,
+    focus_changed: Cell<bool>,
+    activated: Cell<bool>,
+    dpi_changed: Cell<bool>,
+    /// A button-up or capture change was dropped: a splitter, column-divider or file drag (or
+    /// an EDIT's mouse selection) may still think the button is down.
+    cancel_gesture: Cell<bool>,
+    /// The window that took capture for the current gesture (0: none): only it is released.
+    gesture_capture: Cell<isize>,
+    /// The id of the gesture that `gesture_capture` belongs to.
+    gesture_capture_id: Cell<u64>,
+    /// The newest gesture, from before it takes capture until it ends or is cancelled (0: none).
+    gesture_live: Cell<u64>,
+    gesture_next_id: Cell<u64>,
+    /// `(hwnd, msg, wParam)`: `DEFERRED_REPAINT` and `WM_SIZE` (re-read from the window),
+    /// `WM_VSCROLL` (scrollbar re-synced to the view), `WM_APP_UIA_INVOKE` (its reservation is
+    /// discarded), or one of our own posted `WM_APP_*` notifications (posted again).
+    pending: RefCell<Vec<(isize, u32, usize)>>,
+}
+
+impl Deferred {
+    fn has_work(&self) -> bool {
+        self.close_requested.get()
+            || self.fileop_wake.get()
+            || self.config_wake.get()
+            || self.destroyed.get()
+            || self.focus_changed.get()
+            || self.activated.get()
+            || self.dpi_changed.get()
+            || self.cancel_gesture.get()
+            || !self.pending.borrow().is_empty()
+    }
+
+    fn reset(&self, main_hwnd: isize) {
+        self.main_hwnd.set(main_hwnd);
+        for flag in [
+            &self.close_requested,
+            &self.fileop_wake,
+            &self.config_wake,
+            &self.destroyed,
+            &self.drain_posted,
+            &self.draining,
+            &self.focus_changed,
+            &self.activated,
+            &self.dpi_changed,
+            &self.cancel_gesture,
+        ] {
+            flag.set(false);
+        }
+        self.pending.borrow_mut().clear();
+        self.gesture_capture.set(0);
+        self.gesture_capture_id.set(0);
+        self.gesture_live.set(0);
+    }
+
+    fn note(&self, hwnd: HWND, msg: u32, wp: usize) {
+        let entry = (hwnd.0 as isize, msg, wp);
+        let mut v = self.pending.borrow_mut();
+        if !v.contains(&entry) {
+            v.push(entry);
+        }
+    }
+}
+
+thread_local! {
+    static APP: AppSlot = const { AppSlot(RefCell::new(None)) };
+    static DEFERRED: Deferred = Deferred::default();
+}
+
+fn is_live_window(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` accepts any handle value.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// Runs after every `APP` borrow. Once the outermost one has ended: a teardown that cannot wait
+/// for a drain (the main window is already gone) completes now, even if a drain was posted to it;
+/// otherwise, when work was deferred and no drain is posted or running, posts one `WM_APP_DRAIN`.
+fn after_app_release() {
+    take_pending_gesture_cancel();
+    let _ = DEFERRED.try_with(|d| {
+        if !d.has_work() || app_is_borrowed() {
+            return;
+        }
+        let main = HWND(d.main_hwnd.get() as *mut core::ffi::c_void);
+        let alive = !main.is_invalid() && is_live_window(main);
+        if d.destroyed.replace(false) || (d.close_requested.get() && !alive) {
+            d.close_requested.set(false);
+            finish_main_window(main);
+            return;
+        }
+        if d.drain_posted.get() || !alive {
+            return;
+        }
+        if post_message(main, WM_APP_DRAIN, WPARAM(0), LPARAM(0)) {
+            d.drain_posted.set(true);
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WndKind {
+    Main,
+    Pane,
+    /// A subclassed `EDIT` (address bar or inline rename).
+    Edit,
+}
+
+/// Handles `msg` without touching `APP` when `APP` is borrowed (a Win32 call made under the
+/// borrow sent or pumped messages); `None` when `APP` is free.
+///
+/// - User input and commands (keyboard, mouse, scrolling, `WM_COMMAND`, context menus, UIA
+///   invokes) are dropped: replayed later they could run out of order, change meaning or hit
+///   another pane or folder set. The user repeats them. What only their handler would have
+///   undone is noted: a button-up (cancel the gesture), a scroll (re-sync the scrollbar), an
+///   invoke (discard its reservation).
+/// - Close, file-op and config wake-ups, repaints, size, DPI, focus, activation and capture
+///   changes (a capture change cancels the gesture), and our own `WM_APP_*` notifications are
+///   noted; the drain re-reads current state.
+/// - Everything else gets immediate native handling.
+fn handle_while_busy(
+    kind: WndKind,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging as w;
+    let native = || {
+        if kind == WndKind::Edit {
+            // SAFETY: the class procedure is the EDIT control's own `WNDPROC`.
+            unsafe { call_window_proc(class_window_proc(hwnd), hwnd, msg, wp, lp) }
+        } else {
+            // SAFETY: native handling of a message we do not handle now.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+    };
+    match APP.try_with(|s| s.0.try_borrow_mut().is_err()) {
+        Ok(false) => return None,
+        Ok(true) => {}
+        // Thread teardown: app state is gone, so there is nothing to defer for.
+        Err(_) => return Some(native()),
+    }
+    if REENTRANT_APP_MESSAGES.fetch_add(1, Ordering::Relaxed) == 0 {
+        qx_core::logging::warn_nonblocking(
+            module_path!(),
+            &format!("message {msg:#06x} re-entered the UI while app state was borrowed"),
+        );
+    }
+    let main = kind == WndKind::Main;
+    let user_input = (w::WM_KEYFIRST..=w::WM_KEYLAST).contains(&msg)
+        || (w::WM_MOUSEFIRST..=w::WM_MOUSELAST).contains(&msg)
+        || matches!(
+            msg,
+            w::WM_COMMAND | w::WM_CONTEXTMENU | w::WM_VSCROLL | WM_APP_UIA_INVOKE
+        );
+    if user_input {
+        let _ = DEFERRED.try_with(|d| match msg {
+            // Only the dropped handler would have ended the gesture or taken the reservation.
+            w::WM_LBUTTONUP | w::WM_RBUTTONUP | w::WM_MBUTTONUP | w::WM_XBUTTONUP => {
+                d.cancel_gesture.set(true)
+            }
+            w::WM_VSCROLL | WM_APP_UIA_INVOKE if kind == WndKind::Pane => d.note(hwnd, msg, 0),
+            _ => {}
+        });
+        qx_core::logging::debug_nonblocking(
+            module_path!(),
+            &format!("dropped user input {msg:#06x} that arrived while app state was borrowed"),
+        );
+        return Some(LRESULT(0));
+    }
+    enum Then {
+        Done,
+        Native,
+    }
+    let then = DEFERRED
+        .try_with(|d| match msg {
+            w::WM_CLOSE if main => {
+                d.close_requested.set(true);
+                Then::Done
+            }
+            WM_APP_FILEOP if main => {
+                d.fileop_wake.set(true);
+                Then::Done
+            }
+            WM_APP_CONFIG if main => {
+                d.config_wake.set(true);
+                Then::Done
+            }
+            WM_APP_DRAIN if main => {
+                // The posted drain was consumed here: post another once the borrow ends.
+                d.drain_posted.set(false);
+                Then::Done
+            }
+            WM_APP_LOADED
+            | WM_APP_WATCH
+            | WM_APP_ICONS
+            | WM_APP_PERF
+            | WM_APP_SOAK
+            | WM_APP_CAPTURE_REFUSED => {
+                d.note(hwnd, msg, wp.0);
+                Then::Done
+            }
+            w::WM_DESTROY if main => {
+                #[cfg(test)]
+                let expected = tests::ALLOW_BUSY_DESTROY.get();
+                #[cfg(not(test))]
+                let expected = false;
+                debug_assert!(expected, "main window destroyed while APP was borrowed");
+                d.destroyed.set(true);
+                Then::Done
+            }
+            w::WM_DESTROY if kind == WndKind::Pane => {
+                qx_win::uia::release_window(hwnd);
+                Then::Native
+            }
+            w::WM_PAINT => {
+                // Native handling validates the region; the drain invalidates it again.
+                d.note(hwnd, DEFERRED_REPAINT, 0);
+                Then::Native
+            }
+            w::WM_SIZE if kind != WndKind::Edit => {
+                d.note(hwnd, w::WM_SIZE, 0);
+                Then::Native
+            }
+            w::WM_CAPTURECHANGED if kind != WndKind::Edit => {
+                forget_gesture_capture(hwnd);
+                d.cancel_gesture.set(true);
+                Then::Native
+            }
+            w::WM_DPICHANGED if main => {
+                d.dpi_changed.set(true);
+                Then::Done
+            }
+            w::WM_ACTIVATE if main => {
+                d.activated.set(true);
+                Then::Native
+            }
+            w::WM_SETFOCUS | w::WM_KILLFOCUS => {
+                d.focus_changed.set(true);
+                Then::Native
+            }
+            _ => Then::Native,
+        })
+        .unwrap_or(Then::Native);
+    Some(match then {
+        Then::Done => LRESULT(0),
+        Then::Native => native(),
+    })
+}
+
+/// `WM_APP_DRAIN`: handles what arrived while `APP` was borrowed by re-reading current state:
+/// file-op and config events, repaints, layout from current client sizes, capture, DPI,
+/// activation and focus, our own notifications, then a requested close through the normal close
+/// path. `drain_posted` stays set until it returns, so a modal prompt inside cannot start a
+/// second drain; work deferred meanwhile gets a new drain afterwards.
+fn run_deferred(main_hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SIZE, WM_VSCROLL};
+    #[cfg(test)]
+    tests::note_drain_enter();
+    if DEFERRED
+        .try_with(|d| d.draining.replace(true))
+        .unwrap_or(true)
+    {
+        return; // a drain is already running further up this stack
+    }
+    let Ok((fileop, config, close, focus, activated, dpi, gesture, pending)) =
+        DEFERRED.try_with(|d| {
+            d.drain_posted.set(true);
+            (
+                d.fileop_wake.take(),
+                d.config_wake.take(),
+                d.close_requested.take(),
+                d.focus_changed.take(),
+                d.activated.take(),
+                d.dpi_changed.take(),
+                d.cancel_gesture.take(),
+                d.pending.take(),
+            )
+        })
+    else {
+        return;
+    };
+    if gesture {
+        cancel_gestures(main_hwnd);
+    }
+    if fileop {
+        drain_file_op_events();
+    }
+    if config {
+        drain_config_events();
+    }
+    for (raw, msg, wp) in pending {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        if !is_live_window(hwnd) {
+            continue;
+        }
+        match msg {
+            DEFERRED_REPAINT => invalidate_rect(hwnd, None),
+            WM_SIZE => {
+                let rc = get_client_rect(hwnd);
+                let size = ((rc.bottom as u16 as isize) << 16) | rc.right as u16 as isize;
+                // SAFETY: our own live window; the size is its current client size.
+                unsafe { SendMessageW(hwnd, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(size))) };
+            }
+            WM_VSCROLL => {
+                // The thumb may sit where a dropped track left it: put it back on the view.
+                let sync = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    let pane = app.panes.iter().find(|p| p.hwnd() == hwnd)?;
+                    Some(pane.scroll_sync(&app.theme))
+                });
+                if let Some(s) = sync {
+                    s.apply();
+                }
+            }
+            WM_APP_UIA_INVOKE => {
+                // Only its handler takes the reservation, and a new Invoke is refused while it
+                // is held, so this is the dropped request's item: discard it, unactivated.
+                APP.with_borrow_mut(|slot| {
+                    if let Some(p) = slot
+                        .as_mut()
+                        .and_then(|a| a.panes.iter_mut().find(|p| p.hwnd() == hwnd))
+                    {
+                        p.uia_invoke = None;
+                    }
+                });
+            }
+            msg => {
+                post_message(hwnd, msg, WPARAM(wp), LPARAM(0));
+            }
+        }
+    }
+    if dpi && is_live_window(main_hwnd) {
+        let dpi = get_dpi_for_window(main_hwnd) as usize;
+        // SAFETY: our own live window; a null `lParam` means "no suggested rectangle".
+        unsafe {
+            SendMessageW(
+                main_hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi << 16) | dpi)),
+                None,
+            )
+        };
+    }
+    // SAFETY: `GetActiveWindow` has no preconditions.
+    if activated && unsafe { GetActiveWindow() } == main_hwnd {
+        refresh_active_network_pane();
+    }
+    if focus {
+        resync_focus(main_hwnd);
+    }
+    if close {
+        close_main_window(main_hwnd);
+    }
+    let _ = DEFERRED.try_with(|d| {
+        d.drain_posted.set(false);
+        d.draining.set(false);
+    });
+    #[cfg(test)]
+    tests::note_drain_exit();
+    // Work deferred while this drain ran (e.g. during a modal prompt) gets the next drain.
+    after_app_release();
+}
+
+/// After a button-up or capture change was dropped: ends any splitter, column-divider or file
+/// drag without a further resize or a drop (state and highlights cleared first), then releases
+/// capture only if the window that took it for the gesture (an EDIT's mouse selection included)
+/// still holds it.
+fn cancel_gestures(main_hwnd: HWND) {
+    let splitter = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.dragging_col = None;
+        app.dragging_splitter.take()
+    });
+    // A cancel ends every gesture, one still taking capture included.
+    let _ = DEFERRED.try_with(|d| d.gesture_live.set(0));
+    cancel_internal_drag();
+    release_gesture_capture(None);
+    if splitter.is_some() && is_live_window(main_hwnd) {
+        invalidate_rect(main_hwnd, None);
+    }
+}
+
+/// Consumes a gesture cancel recorded while `APP` was borrowed, once it is free: called as the
+/// outermost borrow ends and first in every gesture handler, so no later mouse move or
+/// button-up can resize, retarget or drop first. True if a cancel ran.
+fn take_pending_gesture_cancel() -> bool {
+    let (pending, main) = DEFERRED
+        .try_with(|d| {
+            let pending = d.cancel_gesture.get() && !app_is_borrowed();
+            (
+                pending && d.cancel_gesture.replace(false),
+                d.main_hwnd.get(),
+            )
+        })
+        .unwrap_or((false, 0));
+    if pending {
+        cancel_gestures(HWND(main as *mut core::ffi::c_void));
+    }
+    pending
+}
+
+/// An EDIT takes capture itself for a mouse selection: a button-down starts a gesture before
+/// the class procedure runs (see `settle_gesture_capture`).
+fn edit_gesture_start(msg: u32) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONDOWN};
+    matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK).then(start_gesture)
+}
+
+/// Takes mouse capture for gesture `id`; `hwnd` keeps it only if `id` is still live before and
+/// after `SetCapture`.
+fn begin_gesture_capture(hwnd: HWND, id: u64) {
+    let live = id != 0
+        && DEFERRED
+            .try_with(|d| d.gesture_live.get() == id)
+            .unwrap_or(false);
+    if !live {
+        return;
+    }
+    set_capture(hwnd);
+    settle_gesture_capture(hwnd, id);
+}
+
+/// A new gesture generation, taken before the gesture takes capture.
+fn start_gesture() -> u64 {
+    DEFERRED
+        .try_with(|d| {
+            let id = d.gesture_next_id.get().wrapping_add(1).max(1);
+            d.gesture_next_id.set(id);
+            d.gesture_live.set(id);
+            id
+        })
+        .unwrap_or(0)
+}
+
+/// After `hwnd` took capture for gesture `id`. Taking capture calls the previous owner's
+/// window procedure, where an older gesture may end (ending only the older id) or this one may
+/// end or be cancelled (a normal or dropped button-up). While `id` is still the live gesture,
+/// `hwnd` is recorded as its owner; if `id` is no longer live (and no newer live gesture has
+/// already settled capture on `hwnd`), the capture `hwnd` holds is given back.
+fn settle_gesture_capture(hwnd: HWND, id: u64) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    // SAFETY: `GetCapture` has no preconditions.
+    if unsafe { GetCapture() } != hwnd {
+        return;
+    }
+    let release = DEFERRED
+        .try_with(|d| {
+            let live = d.gesture_live.get();
+            if id != 0 && live == id {
+                d.gesture_capture.set(hwnd.0 as isize);
+                d.gesture_capture_id.set(id);
+                false
+            } else {
+                let owned_by_live = live != 0
+                    && d.gesture_capture.get() == hwnd.0 as isize
+                    && d.gesture_capture_id.get() == live;
+                !owned_by_live
+            }
+        })
+        .unwrap_or(true);
+    if release {
+        release_capture();
+    }
+}
+
+/// `hwnd` is losing capture: its gesture no longer owns any, so nothing is released for it.
+fn forget_gesture_capture(hwnd: HWND) {
+    let _ = DEFERRED.try_with(|d| {
+        if d.gesture_capture.get() == hwnd.0 as isize {
+            d.gesture_capture.set(0);
+            d.gesture_capture_id.set(0);
+        }
+    });
+}
+
+/// Ends gesture `id` (or any settled gesture when `None`, during a cancel): invalidates `id`
+/// while it is still the live gesture (including while capture acquisition is still in progress,
+/// so `settle_gesture_capture` gives capture back), and releases capture only while the window
+/// that took it for that gesture still holds it — never another window's (a dialog or other
+/// top-level window on this thread included).
+fn release_gesture_capture(id: Option<u64>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    let owner = DEFERRED
+        .try_with(|d| match id {
+            Some(0) => 0,
+            Some(id) => {
+                if d.gesture_live.get() == id {
+                    d.gesture_live.set(0);
+                }
+                if d.gesture_capture_id.get() == id {
+                    d.gesture_capture_id.set(0);
+                    d.gesture_capture.take()
+                } else {
+                    0
+                }
+            }
+            None => {
+                d.gesture_live.set(0);
+                d.gesture_capture_id.set(0);
+                d.gesture_capture.take()
+            }
+        })
+        .unwrap_or(0);
+    // SAFETY: `GetCapture` has no preconditions.
+    if owner != 0 && unsafe { GetCapture() }.0 as isize == owner {
+        release_capture();
+    }
+}
+
+/// After focus moved while `APP` was borrowed: applies what the focus handlers would have, from
+/// where focus is now.
+fn resync_focus(main_hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFOCUS};
+    let focus = qx_win::user::get_focus();
+    let (edit_pane, unfocused_renames) = APP.with_borrow(|slot| {
+        let Some(app) = slot.as_ref() else {
+            return (None, Vec::new());
+        };
+        let edit_pane = app.panes.iter().position(|p| Some(p.edit_hwnd()) == focus);
+        let renames = app
+            .panes
+            .iter()
+            .filter(|p| {
+                p.rename_edit
+                    .as_ref()
+                    .is_some_and(|r| Some(r.edit.hwnd()) != focus)
+            })
+            .map(|p| p.id)
+            .collect::<Vec<_>>();
+        (edit_pane, renames)
+    });
+    // An inline rename that lost focus is cancelled, as its `WM_KILLFOCUS` would have done.
+    for id in unfocused_renames {
+        finish_inline_rename_for_pane_id(id, false, false);
+    }
+    if focus == Some(main_hwnd) {
+        // SAFETY: our own window; the handler forwards focus to the active pane.
+        unsafe { SendMessageW(main_hwnd, WM_SETFOCUS, None, None) };
+    } else if let Some(i) = edit_pane {
+        activate_pane(i, false);
+    }
+}
+
+/// On activation: refreshes the active pane in the background if it shows a network folder.
+fn refresh_active_network_pane() {
+    let sync = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let idx = app.active_pane;
+        let pane = app.panes.get(idx)?;
+        if pane.visible && pane.path().is_network() && !pane.loading && !pane.deferred_network {
+            app.start_pane_background_refresh(idx)
+        } else {
+            None
+        }
+    });
+    if let Some(s) = sync {
+        s.apply();
+    }
+}
+
+/// Ends a paint (`EndPaint`) — always with `APP` released.
+fn end_paint(paint_dc: PaintDc) {
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_END_PAINT.get() {
+        hook();
+    }
+    debug_assert!(!app_is_borrowed(), "EndPaint while APP was borrowed");
+    drop(paint_dc);
+}
+
+/// The normal close path: `DefWindowProcW`'s `WM_CLOSE` handling destroys the window (`OwnedWindow`
+/// skips a handle that is already gone), and `WM_DESTROY` saves the session and quits.
+fn close_main_window(hwnd: HWND) {
+    debug_assert!(
+        !app_is_borrowed(),
+        "main window closed while APP was borrowed"
+    );
+    // SAFETY: `hwnd` is our main window.
+    unsafe { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+}
+
+#[cfg(feature = "soak")]
+static SOAK_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if a `--features soak` run aborted due to a workload/verification error.
+#[cfg(feature = "soak")]
+pub fn soak_failed() -> bool {
+    SOAK_FAILED.load(Ordering::Acquire)
+}
 
 const CMD_EXIT: usize = 1001;
 const CMD_LAYOUT_1: usize = 2001;
@@ -109,6 +774,9 @@ const CMD_FILE_DELETE_PERM: usize = 5009;
 const CMD_SELECT_ALL: usize = 5010;
 const CMD_OPEN_ITEM: usize = 5011;
 const CMD_WINDOWS_MENU: usize = 5012;
+const CMD_FOLDER_SET_SAVE: usize = 6001;
+const CMD_FOLDER_SET_LOAD_BASE: usize = 6100;
+const CMD_FOLDER_SET_DELETE_BASE: usize = 6200;
 
 /// Internal copy/cut selection stored in `App` (no OLE clipboard bloat).
 #[derive(Debug, Clone)]
@@ -122,6 +790,7 @@ struct ClipboardItems {
 
 /// Active non-OLE internal drag between panes (docs/architecture.md §3).
 struct InternalDrag {
+    gesture_id: u64,
     src_pane_idx: usize,
     src_pane_id: usize,
     src_path: WidePath,
@@ -216,13 +885,47 @@ impl IssuedOps {
     }
 }
 
-/// Startup configuration parsed from command-line arguments.
+/// Startup configuration parsed from command-line arguments and persisted settings.
 pub struct StartupConfig {
     pub layout: LayoutMode,
     pub paths: Vec<WidePath>,
+    pub cli_override: bool,
+    /// When `true` and `config_paths` is `None`, `ConfigWorker` resolves default/portable paths
+    /// off the startup thread. Tests default to `false` so they never touch real `%APPDATA%`.
+    pub resolve_default_config: bool,
+    pub config_paths: Option<ConfigPaths>,
+    pub config_shutdown_timeout: Duration,
     pub slow_net_ms: u32,
+    #[cfg(feature = "soak")]
+    pub soak: Option<crate::soak::SoakConfig>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub io_hooks: qx_core::io_pool::IoTestHooks,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub config_hooks: qx_core::config_worker::ConfigTestHooks,
+    #[cfg(test)]
+    pub perf_override: Option<crate::perf::Probe>,
+}
+
+impl Default for StartupConfig {
+    fn default() -> Self {
+        Self {
+            layout: LayoutMode::Four,
+            paths: Vec::new(),
+            cli_override: true,
+            resolve_default_config: false,
+            config_paths: None,
+            config_shutdown_timeout: DEFAULT_CONFIG_SHUTDOWN_TIMEOUT,
+            slow_net_ms: crate::list_pane::DEFAULT_SLOW_NET_MS,
+            #[cfg(feature = "soak")]
+            soak: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            io_hooks: qx_core::io_pool::IoTestHooks::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            config_hooks: qx_core::config_worker::ConfigTestHooks::default(),
+            #[cfg(test)]
+            perf_override: None,
+        }
+    }
 }
 
 /// Application state owned on the UI thread.
@@ -235,8 +938,33 @@ pub struct StartupConfig {
 /// 4. `io_pool` drops (cancels remaining work, bounded shutdown).
 struct App {
     panes: Vec<Pane>,
+    menu_bar: Option<Menu>,
     icons: IconCache,
     perf: Option<crate::perf::Probe>,
+    #[cfg(feature = "soak")]
+    soak: Option<crate::soak::SoakRunner>,
+    config_worker: Option<ConfigWorker>,
+    config_paths: Option<ConfigPaths>,
+    resolve_default_config: bool,
+    config_pending: bool,
+    settings_loaded: bool,
+    /// Exact `session.toml` text (every persisted field, incl. window placement and active pane)
+    /// at the baseline: the applied session if one was restored, otherwise the startup placeholder.
+    /// Shutdown writes only when the current text differs (or the file was proven absent).
+    session_baseline: Option<String>,
+    /// `false` only when the startup read proved no `session.toml` exists, so there is nothing to
+    /// protect and a first-run close may create it. Unknown (restore disabled, spawn failure) = `true`.
+    saved_session_exists: bool,
+    settings_save_in_flight: bool,
+    cli_override: bool,
+    /// Set on any user input so a late asynchronous startup restore does not clobber active work.
+    user_interacted: bool,
+    show_window: bool,
+    settings: Settings,
+    settings_write_protected: bool,
+    session_write_protected: bool,
+    save_session_on_exit: bool,
+    deferred_session_panes: Vec<Option<SessionPane>>,
     visible_panes: usize,
     closed_tabs: ClosedTabHistory,
     next_tab_id: u64,
@@ -252,6 +980,9 @@ struct App {
     watcher: Watcher,
     io_pool: IoPool,
     file_ops: FileOpQueue,
+    file_op_completions: u64,
+    last_file_op_ok: bool,
+    last_file_op_summary: String,
     file_op_banner: FileOpBanner,
     clipboard: Option<ClipboardItems>,
     drag: Option<InternalDrag>,
@@ -261,8 +992,9 @@ struct App {
     /// Set while the permanent-delete confirmation for the head operation is open, so a nested
     /// message loop never dispatches later operations ahead of it.
     confirm_open: bool,
-    dragging_splitter: Option<SplitterAxis>,
+    dragging_splitter: Option<(SplitterAxis, u64)>,
     hover_splitter: Option<SplitterAxis>,
+    dragging_col: Option<(usize, SortColumn, u64)>,
     client_w: i32,
     client_h: i32,
     cursor_we: SharedCursor,
@@ -347,8 +1079,9 @@ impl App {
 
     fn evict_hidden_tabs(&mut self) {
         let visible = self.visible_panes;
+        let max_hidden = self.settings.max_cached_hidden_tabs;
         let mut refs: Vec<&mut PaneTabs> = self.panes.iter_mut().map(|p| &mut p.tabs).collect();
-        let _ = evict_excess_hidden_listings(&mut refs, visible, MAX_CACHED_HIDDEN_TABS);
+        let _ = evict_excess_hidden_listings(&mut refs, visible, max_hidden);
     }
 
     /// Starts a foreground load (arming the watch on `IoPool` BEFORE baseline enumeration) +
@@ -416,10 +1149,22 @@ impl App {
             invalidate: Some(pane.hwnd()),
         })
     }
+
+    fn session_toml(&self) -> Option<String> {
+        snapshot_session(self, self.main_hwnd).to_toml_string().ok()
+    }
+
+    fn session_snapshot_changed(&self) -> bool {
+        self.session_baseline
+            .as_ref()
+            .is_some_and(|base| self.session_toml().as_ref() != Some(base))
+    }
 }
 
-thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+fn set_focus_if_foreground(main_hwnd: HWND, target: HWND) {
+    if qx_win::user::get_foreground_window() == Some(main_hwnd) {
+        set_focus(target);
+    }
 }
 
 fn to_win_rect(r: Rect) -> RECT {
@@ -445,7 +1190,11 @@ fn layout_to_cmd(mode: LayoutMode) -> u32 {
     }
 }
 
-fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
+fn escape_menu_text(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
+fn build_menu_bar(initial_mode: LayoutMode, folder_sets: &[FolderSet]) -> Result<Menu, WinError> {
     let mut bar = Menu::new_bar()?;
 
     let mut file_menu = Menu::new_popup()?;
@@ -506,6 +1255,41 @@ fn build_menu_bar(initial_mode: LayoutMode) -> Result<Menu, WinError> {
     );
     bar.append_popup(layout_menu, &to_wide_cstr("&Layout")?)?;
 
+    let mut sets_menu = Menu::new_popup()?;
+    sets_menu.append_string(
+        CMD_FOLDER_SET_SAVE,
+        &to_wide_cstr("&Save Current Folder Set...")?,
+    )?;
+    let valid_sets: Vec<(usize, String)> = folder_sets
+        .iter()
+        .take(MAX_FOLDER_SETS)
+        .enumerate()
+        .filter_map(|(i, fs_item)| {
+            if !is_valid_folder_set_name(&fs_item.name) {
+                log::warn!("skipping invalid folder set name at index {i} when building menu");
+                return None;
+            }
+            Some((i, escape_menu_text(&fs_item.name)))
+        })
+        .collect();
+    if !valid_sets.is_empty() {
+        sets_menu.append_separator()?;
+        for (i, label) in &valid_sets {
+            if let Ok(wide) = to_wide_cstr(label) {
+                let _ = sets_menu.append_string(CMD_FOLDER_SET_LOAD_BASE + *i, &wide);
+            }
+        }
+        sets_menu.append_separator()?;
+        let mut del_menu = Menu::new_popup()?;
+        for (i, label) in &valid_sets {
+            if let Ok(wide) = to_wide_cstr(label) {
+                let _ = del_menu.append_string(CMD_FOLDER_SET_DELETE_BASE + *i, &wide);
+            }
+        }
+        sets_menu.append_popup(del_menu, &to_wide_cstr("&Delete Folder Set")?)?;
+    }
+    bar.append_popup(sets_menu, &to_wide_cstr("Folder &Sets")?)?;
+
     // Same shortcut again flips the direction, like clicking the column header.
     let mut sort_menu = Menu::new_popup()?;
     sort_menu.append_string(CMD_SORT_NAME, &to_wide_cstr("by &Name	Ctrl+F3")?)?;
@@ -536,21 +1320,132 @@ fn register_classes() -> Result<(), WinError> {
 
 /// Creates the main window, initializes `APP` state, panes, watcher, and I/O pool.
 fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, WinError> {
+    #[cfg(feature = "soak")]
+    let is_soak = config.soak.is_some();
+    #[cfg(not(feature = "soak"))]
+    let is_soak = false;
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let config_hwnd_slot = Arc::new(AtomicUsize::new(0));
+    let wake_cfg_alive = Arc::clone(&alive);
+    let wake_cfg_hwnd = Arc::clone(&config_hwnd_slot);
+    let cfg_wake = move || {
+        if wake_cfg_alive.load(Ordering::Acquire) {
+            let raw = wake_cfg_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                post_message(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_APP_CONFIG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let mut config_worker = ConfigWorker::with_hooks(
+        cfg_wake,
+        config.config_shutdown_timeout,
+        config.config_hooks,
+    );
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut config_worker =
+        ConfigWorker::with_shutdown_timeout(cfg_wake, config.config_shutdown_timeout);
+
+    // Kick off off-thread config resolution and reading BEFORE window/GDI/pool setup so local
+    // profiles are usually ready without ever touching the filesystem on the startup/UI thread.
+    let persistence_enabled = config.config_paths.is_some() || config.resolve_default_config;
+    let mut config_pending = false;
+    let mut fallback_paths_on_spawn_fail: Option<ConfigPaths> = None;
+    if persistence_enabled {
+        match config_worker.submit_startup_load(ConfigStartupRequest {
+            override_paths: config.config_paths.clone(),
+            load_session: !config.cli_override && !is_soak,
+        }) {
+            Ok(()) => {
+                config_pending = true;
+            }
+            Err(_) => {
+                // Worker thread could not spawn: clear `config_pending`, stay on defaults, and
+                // retain explicit paths (or `resolve_default_config`) so later retries & exit save
+                // still work if thread creation recovers.
+                fallback_paths_on_spawn_fail = config.config_paths.clone();
+            }
+        }
+    }
+
     register_classes()?;
+
+    struct StartupResolved {
+        config_paths: Option<ConfigPaths>,
+        settings: Settings,
+        settings_write_protected: bool,
+        session_write_protected: bool,
+        restored_session: Option<SessionState>,
+        saved_session_exists: bool,
+        config_pending: bool,
+        settings_loaded: bool,
+    }
+    impl StartupResolved {
+        fn apply(&mut self, res: Box<ConfigStartupResult>, cli_override: bool, is_soak: bool) {
+            self.config_paths = Some(res.paths);
+            self.settings = res.settings.value;
+            self.settings_write_protected = res.settings.write_protected;
+            self.settings_loaded = true;
+            if let Some(sess_out) = res.session {
+                self.session_write_protected = sess_out.write_protected;
+                self.saved_session_exists = sess_out.existed;
+                if !cli_override
+                    && !is_soak
+                    && self.settings.restore_session
+                    && sess_out.existed
+                    && !sess_out.value.panes.is_empty()
+                {
+                    self.restored_session = Some(sess_out.value);
+                }
+            }
+            self.config_pending = false;
+        }
+    }
+
+    let mut resolved = StartupResolved {
+        config_paths: fallback_paths_on_spawn_fail,
+        settings: Settings::default(),
+        settings_write_protected: false,
+        session_write_protected: false,
+        restored_session: None,
+        saved_session_exists: true,
+        config_pending,
+        settings_loaded: !persistence_enabled,
+    };
+
+    // Non-blocking poll: if local config already finished while classes registered, use it directly.
+    if resolved.config_pending
+        && let Some(ConfigEvent::StartupLoaded(res)) = config_worker.try_recv()
+    {
+        resolved.apply(res, config.cli_override, is_soak);
+    }
 
     let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     let ex_style = WINDOW_EX_STYLE::default();
-    let (win_w, win_h) = adjust_window_rect_for_dpi(1280, 800, style, true, ex_style, 96);
+    let (win_x, win_y, win_w, win_h, mut start_maximized) =
+        if let Some(wb) = resolved.restored_session.as_ref().and_then(|s| s.window) {
+            let (l, t, w, h) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+            (l, t, w, h, wb.maximized)
+        } else {
+            let (w, h) = adjust_window_rect_for_dpi(1280, 800, style, true, ex_style, 96);
+            (CW_USEDEFAULT, CW_USEDEFAULT, w, h, false)
+        };
 
     let main_class = to_wide_cstr(MAIN_CLASS_NAME)?;
     let main_title = to_wide_cstr("quad-explorer")?;
-    let mut main_window = OwnedWindow::create(&WindowSpec {
+    let main_window = OwnedWindow::create(&WindowSpec {
         ex_style,
         class_name: &main_class,
         title: &main_title,
         style,
-        x: CW_USEDEFAULT,
-        y: CW_USEDEFAULT,
+        x: win_x,
+        y: win_y,
         width: win_w,
         height: win_h,
         parent: None,
@@ -558,17 +1453,9 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         create_param: None,
     })?;
 
-    let menu_bar = build_menu_bar(config.layout)?;
-    main_window.set_menu(menu_bar)?;
-
     let main_hwnd = main_window.hwnd();
     let dpi = get_dpi_for_window(main_hwnd);
     let theme = Theme::for_dpi(dpi)?;
-    let client = get_client_rect(main_hwnd);
-    let client_w = (client.right - client.left).max(0);
-    let client_h = (client.bottom - client.top).max(0);
-
-    let alive = Arc::new(AtomicBool::new(true));
     let raw_hwnd = main_hwnd.0 as usize;
 
     let wake_io_alive = Arc::clone(&alive);
@@ -630,16 +1517,80 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         }
     });
 
-    let mut saved_paths = config.paths;
+    // Second non-blocking poll right before building menu and panes: catches local reads that
+    // completed while GDI/pools were initializing with zero blocking wait.
+    if resolved.config_pending
+        && let Some(ConfigEvent::StartupLoaded(res)) = config_worker.try_recv()
+    {
+        resolved.apply(res, config.cli_override, is_soak);
+        if let Some(wb) = resolved.restored_session.as_ref().and_then(|s| s.window) {
+            let (l, t, w, h) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+            set_window_bounds(
+                main_hwnd,
+                RECT {
+                    left: l,
+                    top: t,
+                    right: l + w,
+                    bottom: t + h,
+                },
+            );
+            start_maximized = wb.maximized;
+        }
+    }
+
+    let StartupResolved {
+        config_paths,
+        settings,
+        settings_write_protected,
+        session_write_protected,
+        restored_session,
+        saved_session_exists,
+        config_pending,
+        settings_loaded,
+    } = resolved;
+
+    let mut layout = match restored_session.as_ref() {
+        Some(sess) => PaneLayout {
+            mode: sess.layout,
+            split_x: sess.split_x,
+            split_y: sess.split_y,
+        },
+        None => PaneLayout::new(config.layout),
+    };
+    layout.split_x = layout.split_x.clamp(0.15, 0.85);
+    layout.split_y = layout.split_y.clamp(0.15, 0.85);
+
+    let mut menu_bar: Option<Menu> = None;
+    let initial_menu = build_menu_bar(layout.mode, &settings.folder_sets)?;
+    replace_window_menu(main_hwnd, &mut menu_bar, initial_menu)?;
+
+    let client = get_client_rect(main_hwnd);
+    let client_w = (client.right - client.left).max(0);
+    let client_h = (client.bottom - client.top).max(0);
+
     let default_dir = WidePath::default_start_dir();
+    let mut saved_paths = config.paths;
+    if let Some(ref sess) = restored_session {
+        saved_paths.clear();
+        for sp in &sess.panes {
+            if let Some(t) = sp.tabs.get(sp.active_tab).or_else(|| sp.tabs.first()) {
+                saved_paths.push(t.path.clone());
+            }
+        }
+    }
     while saved_paths.len() < 4 {
         saved_paths.push(default_dir.clone());
     }
 
-    let layout = PaneLayout::new(config.layout);
     let geom = layout.compute(client_w, client_h, theme.splitter_px);
     let visible_panes = geom.panes.len();
+    let active_pane = restored_session
+        .as_ref()
+        .map_or(0, |s| s.active_pane.min(visible_panes.saturating_sub(1)));
 
+    #[cfg(test)]
+    let mut perf = config.perf_override.or_else(crate::perf::Probe::from_env);
+    #[cfg(not(test))]
     let mut perf = crate::perf::Probe::from_env();
 
     // Create initial panes BEFORE installing `APP` in thread-local storage (zero re-entrancy).
@@ -648,51 +1599,122 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     let mut next_tab_id = 1u64;
     let mut tab_use_seq = 0u64;
 
+    let mut deferred_session_panes: Vec<Option<SessionPane>> = vec![None; 4];
+    let mut session_panes_iter: Vec<Option<SessionPane>> = vec![None; 4];
+    if let Some(sess) = restored_session {
+        for (i, sp) in sess.panes.into_iter().take(4).enumerate() {
+            if i < visible_panes {
+                session_panes_iter[i] = Some(sp);
+            } else {
+                deferred_session_panes[i] = Some(sp);
+            }
+        }
+    }
+
     for (idx, &r) in geom.panes.iter().enumerate() {
-        let path = saved_paths
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| default_dir.clone());
-        tab_use_seq += 1;
-        let first_tab = Tab::new(next_tab_id, path.clone(), tab_use_seq);
-        next_tab_id += 1;
         let win_rc = to_win_rect(r);
         let nav_metrics = NavBarMetrics::from_theme(&theme);
+        let restored_pane = session_panes_iter[idx].take();
+        let is_restored = restored_pane.is_some();
+
+        let (pane_tabs, col_widths) = if let Some(sp) = restored_pane {
+            let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+            for st in sp.tabs {
+                tab_use_seq += 1;
+                let mut tab = Tab::new(next_tab_id, st.path, tab_use_seq);
+                tab.view = View::with_spec(st.sort);
+                next_tab_id += 1;
+                tabs_vec.push(tab);
+            }
+            let pt = PaneTabs::from_tabs(tabs_vec, sp.active_tab).unwrap_or_else(|| {
+                tab_use_seq += 1;
+                let t = Tab::new(next_tab_id, default_dir.clone(), tab_use_seq);
+                next_tab_id += 1;
+                PaneTabs::new(t)
+            });
+            (pt, sp.columns.clamped())
+        } else {
+            let path = saved_paths
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| default_dir.clone());
+            tab_use_seq += 1;
+            let first_tab = Tab::new(next_tab_id, path, tab_use_seq);
+            next_tab_id += 1;
+            (PaneTabs::new(first_tab), ColumnWidths::default())
+        };
+
+        let active_tab_clone = pane_tabs.active_tab().clone();
         // SAFETY: `address_edit_wndproc` and `theme.font` stay valid for the lifetime of the pane.
         let mut pane = unsafe {
             Pane::create(
                 next_pane_id,
                 main_hwnd,
                 win_rc,
-                first_tab,
-                idx == 0,
+                active_tab_clone,
+                idx == active_pane,
                 nav_metrics,
                 theme.font.as_raw(),
                 address_edit_wndproc,
             )?
         };
-        if idx == 0
-            && let Some(p) = perf.as_mut()
-        {
-            p.on_nav_start();
-        }
-        let gen_id = pane.begin_navigate(path.clone(), false);
-        pane.arm_slow_timer(&path, config.slow_net_ms);
-        let watch_reg = if !path.is_network() {
-            Some(watcher.registrar())
+        pane.tabs = pane_tabs;
+        pane.column_widths = col_widths;
+
+        let active_path = pane.path().clone();
+        if is_restored && active_path.is_network() {
+            // §2.5: never touch the network at startup; restored network paths load lazily.
+            pane.deferred_network = true;
+            pane.loading = false;
         } else {
-            None
-        };
-        pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, path, watch_reg));
+            if idx == 0
+                && let Some(p) = perf.as_mut()
+            {
+                p.on_nav_start();
+            }
+            let gen_id = pane.begin_navigate(active_path.clone(), false);
+            pane.arm_slow_timer(&active_path, config.slow_net_ms);
+            let watch_reg = if !active_path.is_network() {
+                Some(watcher.registrar())
+            } else {
+                None
+            };
+            pane.cancel = Some(io_pool.submit_with_watch(pane.id, gen_id, active_path, watch_reg));
+        }
         panes.push(pane);
         next_pane_id += 1;
     }
 
-    let first_pane_hwnd = panes.first().map(Pane::hwnd);
+    let save_session_on_exit = persistence_enabled && !is_soak;
+    let active_pane_hwnd = panes.get(active_pane).map(Pane::hwnd);
+    #[cfg(feature = "soak")]
+    let soak_runner = config.soak.map(crate::soak::SoakRunner::new);
+    #[cfg(feature = "soak")]
+    let has_soak = soak_runner.is_some();
+
     let app = App {
         panes,
+        menu_bar,
         icons,
         perf,
+        #[cfg(feature = "soak")]
+        soak: soak_runner,
+        config_worker: Some(config_worker),
+        config_paths,
+        resolve_default_config: config.resolve_default_config,
+        config_pending,
+        settings_loaded,
+        session_baseline: None,
+        saved_session_exists,
+        settings_save_in_flight: false,
+        cli_override: config.cli_override,
+        user_interacted: false,
+        show_window: show,
+        settings,
+        settings_write_protected,
+        session_write_protected,
+        save_session_on_exit,
+        deferred_session_panes,
         visible_panes,
         closed_tabs: ClosedTabHistory::new(),
         next_tab_id,
@@ -703,11 +1725,14 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         theme,
         layout,
         saved_paths,
-        active_pane: 0,
+        active_pane,
         next_pane_id,
         watcher,
         io_pool,
         file_ops,
+        file_op_completions: 0,
+        last_file_op_ok: true,
+        last_file_op_summary: String::new(),
         file_op_banner: FileOpBanner::Hidden,
         clipboard: None,
         drag: None,
@@ -717,6 +1742,7 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
         confirm_open: false,
         dragging_splitter: None,
         hover_splitter: None,
+        dragging_col: None,
         client_w,
         client_h,
         cursor_we: SharedCursor::size_we()?,
@@ -725,11 +1751,33 @@ fn create_main_window(config: StartupConfig, show: bool) -> Result<OwnedWindow, 
     };
 
     APP.with_borrow_mut(|slot| *slot = Some(app));
+    DEFERRED.with(|d| d.reset(raw_hwnd as isize));
+    config_hwnd_slot.store(raw_hwnd, Ordering::Release);
+    if config_pending {
+        // Post once in case `StartupLoaded` arrived between our last `try_recv()` and storing
+        // `config_hwnd_slot`.
+        post_message(main_hwnd, WM_APP_CONFIG, WPARAM(0), LPARAM(0));
+    }
     if show {
-        main_window.show();
-        if let Some(h) = first_pane_hwnd {
-            set_focus(h);
+        if start_maximized {
+            main_window.show_maximized();
+        } else {
+            main_window.show();
         }
+        if let Some(h) = active_pane_hwnd {
+            set_focus_if_foreground(main_hwnd, h);
+        }
+    }
+    // Baseline after `show` so the placement (incl. `maximized`) matches what close would save.
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut() {
+            app.session_baseline = app.session_toml();
+        }
+    });
+    #[cfg(feature = "soak")]
+    if has_soak {
+        SOAK_FAILED.store(false, Ordering::Release);
+        post_message(main_hwnd, WM_APP_SOAK, WPARAM(0), LPARAM(0));
     }
     Ok(main_window)
 }
@@ -749,6 +1797,10 @@ pub fn run(config: StartupConfig) -> Result<(), WinError> {
 /// Switches between 1-4 pane layouts, hiding/showing existing panes without HWND destroy/create
 /// churn (preserving tabs & history and avoiding OS threadpool/memory churn on layout switches).
 fn switch_layout(new_mode: LayoutMode) {
+    switch_layout_internal(new_mode, true);
+}
+
+fn switch_layout_internal(new_mode: LayoutMode, user_initiated: bool) {
     close_all_inline_renames();
     struct LayoutPlan {
         main_hwnd: HWND,
@@ -756,11 +1808,14 @@ fn switch_layout(new_mode: LayoutMode) {
         edit_font: windows::Win32::Graphics::Gdi::HFONT,
         to_hide: Vec<HWND>,
         to_show: Vec<HWND>,
-        to_create: Vec<(usize, Tab, RECT)>,
+        to_create: Vec<(usize, PaneTabs, ColumnWidths, bool, RECT)>,
     }
 
     let plan = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        if user_initiated {
+            app.user_interacted = true;
+        }
         let target_count = new_mode.pane_count();
         if app.layout.mode == new_mode && app.visible_panes == target_count {
             return None;
@@ -800,14 +1855,34 @@ fn switch_layout(new_mode: LayoutMode) {
         for idx in app.panes.len()..target_count {
             let id = app.next_pane_id;
             app.next_pane_id += 1;
-            let path = app
-                .saved_paths
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(WidePath::default_start_dir);
-            let tab = app.next_tab(path);
+            let restored = app
+                .deferred_session_panes
+                .get_mut(idx)
+                .and_then(Option::take);
+            let (pane_tabs, col_widths, is_restored) = if let Some(sp) = restored {
+                let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+                for st in sp.tabs {
+                    let mut t = app.next_tab(st.path);
+                    t.view = View::with_spec(st.sort);
+                    tabs_vec.push(t);
+                }
+                let pt = PaneTabs::from_tabs(tabs_vec, sp.active_tab)
+                    .unwrap_or_else(|| PaneTabs::new(app.next_tab(WidePath::default_start_dir())));
+                (pt, sp.columns.clamped(), true)
+            } else {
+                let path = app
+                    .saved_paths
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(WidePath::default_start_dir);
+                (
+                    PaneTabs::new(app.next_tab(path)),
+                    ColumnWidths::default(),
+                    false,
+                )
+            };
             let rc = to_win_rect(geom.panes.get(idx).copied().unwrap_or_default());
-            to_create.push((id, tab, rc));
+            to_create.push((id, pane_tabs, col_widths, is_restored, rc));
         }
 
         if app.active_pane >= target_count {
@@ -852,21 +1927,29 @@ fn switch_layout(new_mode: LayoutMode) {
     // Lazily create any never-created pane slots OUTSIDE `APP` borrow, reusing `app.theme.font`
     // directly (zero temporary GDI allocation, zero `SendMessageW` inside `APP` borrow).
     let mut created = Vec::with_capacity(plan.to_create.len());
-    for (id, tab, rc) in plan.to_create {
+    for (id, pane_tabs, col_widths, is_restored, rc) in plan.to_create {
+        let active_tab_clone = pane_tabs.active_tab().clone();
         // SAFETY: `address_edit_wndproc` and `plan.edit_font` stay valid for the app's lifetime.
         match unsafe {
             Pane::create(
                 id,
                 plan.main_hwnd,
                 rc,
-                tab,
+                active_tab_clone,
                 false,
                 plan.nav_metrics,
                 plan.edit_font,
                 address_edit_wndproc,
             )
         } {
-            Ok(p) => created.push(p),
+            Ok(mut p) => {
+                p.tabs = pane_tabs;
+                p.column_widths = col_widths;
+                if is_restored && p.path().is_network() {
+                    p.deferred_network = true;
+                }
+                created.push(p);
+            }
             Err(e) => log::error!("failed to create pane window: {e}"),
         }
     }
@@ -879,8 +1962,11 @@ fn switch_layout(new_mode: LayoutMode) {
         let mut syncs = Vec::new();
         let first_new = app.panes.len();
         app.panes.extend(created);
-        // Start load + watch for newly created panes.
+        // Start load + watch for newly created panes (skipping deferred network paths).
         for idx in first_new..app.panes.len() {
+            if app.panes[idx].deferred_network {
+                continue;
+            }
             let path = app.panes[idx].path().clone();
             if let Some(s) = app.start_pane_navigate(idx, path, false) {
                 syncs.push(s);
@@ -889,6 +1975,9 @@ fn switch_layout(new_mode: LayoutMode) {
         // Re-arm watch & refresh for revealed panes that were previously hidden.
         for &shown_h in &plan.to_show {
             if let Some(idx) = app.panes.iter().position(|p| p.hwnd() == shown_h) {
+                if app.panes[idx].deferred_network {
+                    continue;
+                }
                 if app.panes[idx].active_tab().listing_loaded {
                     if let Some(s) = app.start_pane_background_refresh(idx) {
                         syncs.push(s);
@@ -937,7 +2026,7 @@ fn switch_layout(new_mode: LayoutMode) {
         invalidate_rect(h, None);
     }
     if let Some(h) = active_hwnd {
-        set_focus(h);
+        set_focus_if_foreground(plan.main_hwnd, h);
     }
 }
 
@@ -969,6 +2058,7 @@ fn navigate_pane(pane_index: usize, new_path: WidePath, record_history: bool) {
     close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         app.start_pane_navigate(pane_index, new_path, record_history)
     });
     if let Some(s) = sync {
@@ -979,6 +2069,7 @@ fn navigate_pane(pane_index: usize, new_path: WidePath, record_history: bool) {
 fn go_back(pane_index: usize) {
     let target = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let pane = app.panes.get_mut(pane_index)?;
         let cur = pane.path().clone();
         pane.active_tab_mut().history.go_back(cur)
@@ -991,6 +2082,7 @@ fn go_back(pane_index: usize) {
 fn go_forward(pane_index: usize) {
     let target = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let pane = app.panes.get_mut(pane_index)?;
         let cur = pane.path().clone();
         pane.active_tab_mut().history.go_forward(cur)
@@ -1001,7 +2093,11 @@ fn go_forward(pane_index: usize) {
 }
 
 fn go_up(pane_index: usize) {
-    let parent = APP.with_borrow(|slot| slot.as_ref()?.panes.get(pane_index)?.path().parent());
+    let parent = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.user_interacted = true;
+        app.panes.get(pane_index)?.path().parent()
+    });
     if let Some(p) = parent {
         navigate_pane(pane_index, p, true);
     }
@@ -1010,6 +2106,7 @@ fn go_up(pane_index: usize) {
 fn refresh_pane(pane_index: usize) {
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let pane = app.panes.get(pane_index)?;
         if pane.active_tab().listing_loaded {
             app.start_pane_background_refresh(pane_index)
@@ -1049,6 +2146,7 @@ fn cancel_pane_load(pane_index: usize) {
 fn open_tab_in_pane(pane_index: usize, explicit_path: Option<WidePath>) {
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         if pane_index >= app.panes.len() {
             return None;
         }
@@ -1065,7 +2163,11 @@ fn open_tab_in_pane(pane_index: usize, explicit_path: Option<WidePath>) {
 }
 
 fn reopen_closed_tab(pane_index: usize) {
-    let path = APP.with_borrow_mut(|slot| slot.as_mut()?.closed_tabs.pop());
+    let path = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.user_interacted = true;
+        app.closed_tabs.pop()
+    });
     if let Some(p) = path {
         open_tab_in_pane(pane_index, Some(p));
     }
@@ -1075,6 +2177,7 @@ fn close_tab_in_pane(pane_index: usize, tab_index: usize) {
     close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let pane = app.panes.get_mut(pane_index)?;
         let was_active = pane.tabs.active_index() == tab_index;
         let closed_path = pane.tabs.close_tab(tab_index)?;
@@ -1113,6 +2216,7 @@ fn switch_tab_in_pane(pane_index: usize, tab_index: usize) {
     close_all_inline_renames();
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let seq = app.bump_use_seq();
         let pane = app.panes.get_mut(pane_index)?;
         if !pane.tabs.select_tab(tab_index, seq) {
@@ -1195,8 +2299,9 @@ fn submit_address_bar_for_pane_id(pane_id: usize, raw_utf16: &[u16]) {
         &raw_utf16[start..end]
     };
 
-    let pane_info = APP.with_borrow(|slot| {
-        let app = slot.as_ref()?;
+    let pane_info = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        app.user_interacted = true;
         let idx = app.panes.iter().position(|p| p.id == pane_id)?;
         Some((idx, app.panes[idx].hwnd()))
     });
@@ -1273,6 +2378,7 @@ fn activate_pane(pane_index: usize, focus_list: bool) {
         let net_refresh = if switched
             && app.panes[pane_index].path().is_network()
             && !app.panes[pane_index].loading
+            && !app.panes[pane_index].deferred_network
         {
             app.start_pane_background_refresh(pane_index)
         } else {
@@ -1456,8 +2562,9 @@ fn drain_io_events() {
                     generation,
                     error,
                 } => {
+                    let msg = error.format_lang(app.settings.lang);
                     if let Some(p) = app.panes.iter_mut().find(|p| p.id == pane_id)
-                        && let Some(s) = p.apply_error(generation, &error.to_string(), &app.theme)
+                        && let Some(s) = p.apply_error(generation, &msg, &app.theme)
                     {
                         syncs.push(s);
                     }
@@ -1483,6 +2590,8 @@ fn drain_io_events() {
         u.apply();
     }
     pump_issued_ops();
+    #[cfg(feature = "soak")]
+    wake_soak_if_active();
 }
 
 fn drain_watch_events() {
@@ -1498,11 +2607,12 @@ fn drain_watch_events() {
                     generation,
                     names,
                 } => {
-                    if let Some(idx) = app
-                        .panes
-                        .iter()
-                        .position(|p| p.id == pane_id && p.visible && p.generation == generation)
-                    {
+                    if let Some(idx) = app.panes.iter().position(|p| {
+                        p.id == pane_id
+                            && p.visible
+                            && !p.deferred_network
+                            && p.generation == generation
+                    }) {
                         if app.panes[idx].loading || app.panes[idx].delta_in_flight {
                             // Baseline enumeration or an earlier delta batch for this generation is
                             // still running; buffer and coalesce changed names so only one delta
@@ -1522,11 +2632,12 @@ fn drain_watch_events() {
                     pane_id,
                     generation,
                 } => {
-                    if let Some(idx) = app
-                        .panes
-                        .iter()
-                        .position(|p| p.id == pane_id && p.visible && p.generation == generation)
-                    {
+                    if let Some(idx) = app.panes.iter().position(|p| {
+                        p.id == pane_id
+                            && p.visible
+                            && !p.deferred_network
+                            && p.generation == generation
+                    }) {
                         if app.panes[idx].loading {
                             app.panes[idx].pending_watch_full_refresh = true;
                         } else if let Some(s) = app.start_pane_background_refresh(idx) {
@@ -1725,6 +2836,7 @@ fn run_perf_action(action: usize) {
 fn sort_pane(pane_index: usize, column: SortColumn) {
     let sync = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
+        app.user_interacted = true;
         let pane = app.panes.get_mut(pane_index)?;
         let s = pane.sort_by(column, &app.theme);
         Some((pane.hwnd(), s))
@@ -2042,6 +3154,8 @@ fn transfer_to_other_pane(src_pane_index: usize, is_move: bool) {
 }
 
 fn delete_selected(pane_index: usize, permanent: bool) {
+    #[cfg(test)]
+    tests::DELETE_CALLS.set(tests::DELETE_CALLS.get() + 1);
     APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
             return;
@@ -2185,16 +3299,17 @@ fn start_inline_rename(pane_index: usize) {
         expected_identity: None,
     };
 
-    let installed = APP.with_borrow_mut(|slot| {
+    let (installed, main_hwnd) = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return Some(inline);
+            return (Some(inline), HWND::default());
         };
+        let main_h = app.main_hwnd;
         if let Some(pane) = app.panes.iter_mut().find(|p| p.id == pane_id) {
             pane.rename_edit = Some(inline);
-            None
+            (None, main_h)
         } else {
             app.cancel_pending_capture(capture_id);
-            Some(inline)
+            (Some(inline), main_h)
         }
     });
     if let Some(uninstalled) = installed {
@@ -2202,7 +3317,7 @@ fn start_inline_rename(pane_index: usize) {
         return;
     }
 
-    set_focus(edit_hwnd);
+    set_focus_if_foreground(main_hwnd, edit_hwnd);
     set_edit_selection(edit_hwnd, 0, rename_stem_selection_end(&old_name, is_dir));
 }
 
@@ -2266,6 +3381,9 @@ fn finish_inline_rename_for_pane_id(pane_id: usize, commit: bool, refocus_pane: 
 }
 
 extern "system" fn rename_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = handle_while_busy(WndKind::Edit, hwnd, msg, wp, lp) {
+        return r;
+    }
     let pane_id = get_window_user_data(hwnd) as usize;
     let orig = APP.with_borrow(|slot| {
         slot.as_ref()
@@ -2299,13 +3417,18 @@ extern "system" fn rename_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         _ => {}
     }
 
-    if orig.is_some() {
+    let gesture = edit_gesture_start(msg);
+    let r = if orig.is_some() {
         // SAFETY: `orig` is the saved EDIT `WNDPROC`.
         unsafe { call_window_proc(orig, hwnd, msg, wp, lp) }
     } else {
         // SAFETY: Fallback to default window procedure.
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    };
+    if let Some(g) = gesture {
+        settle_gesture_capture(hwnd, g);
     }
+    r
 }
 
 fn open_selected_item(pane_index: usize) {
@@ -2549,6 +3672,26 @@ fn drain_file_op_events() {
                         };
                     }
                     FileOpEvent::Completed(report) => {
+                        app.file_op_completions = app.file_op_completions.saturating_add(1);
+                        let op_ok = !report.cancelled
+                            && report.succeeded > 0
+                            && report.failed.is_empty()
+                            && report.skipped.is_empty()
+                            && report.partial_moves.is_empty();
+                        app.last_file_op_ok = op_ok;
+                        app.last_file_op_summary = if op_ok {
+                            String::new()
+                        } else {
+                            format!(
+                                "{:?}: succeeded={}, skipped={}, failed={}, partial_moves={}, cancelled={}",
+                                report.kind,
+                                report.succeeded,
+                                report.skipped.len(),
+                                report.failed.len(),
+                                report.partial_moves.len(),
+                                report.cancelled,
+                            )
+                        };
                         app.file_op_banner = banner_from_report(*report);
                         // Local panes update automatically via `Watcher`; refresh visible network
                         // panes because network folders skip watching (§2.4).
@@ -2556,6 +3699,7 @@ fn drain_file_op_events() {
                         for idx in 0..visible {
                             if app.panes[idx].path().is_network()
                                 && !app.panes[idx].loading
+                                && !app.panes[idx].deferred_network
                                 && let Some(s) = app.start_pane_background_refresh(idx)
                             {
                                 net_refreshes.push(s);
@@ -2581,6 +3725,11 @@ fn drain_file_op_events() {
                 dpi,
                 pending,
             } => {
+                #[cfg(test)]
+                if let Some(answer) = tests::ANSWER_PROMPT.get() {
+                    pending.reply(answer(&pending.prompt));
+                    continue;
+                }
                 let reply = match &pending.prompt {
                     FileOpPrompt::Conflict {
                         src_name,
@@ -2623,6 +3772,8 @@ fn drain_file_op_events() {
                 for s in net_refreshes {
                     s.apply();
                 }
+                #[cfg(feature = "soak")]
+                wake_soak_if_active();
                 break;
             }
         }
@@ -2692,9 +3843,9 @@ fn clear_all_drop_highlights(app: &mut App) -> Vec<HWND> {
 }
 
 fn cancel_internal_drag() {
-    let (was_dragging, dirty) = APP.with_borrow_mut(|slot| {
+    let (gesture_id, dirty) = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return (false, Vec::new());
+            return (None, Vec::new());
         };
         let drag = app.drag.take();
         if let Some(ref d) = drag
@@ -2703,10 +3854,10 @@ fn cancel_internal_drag() {
             app.cancel_pending_capture(cid);
         }
         let dirty = clear_all_drop_highlights(app);
-        (drag.is_some(), dirty)
+        (drag.map(|d| d.gesture_id), dirty)
     });
-    if was_dragging {
-        release_capture();
+    if let Some(id) = gesture_id {
+        release_gesture_capture(Some(id));
         for h in dirty {
             invalidate_rect(h, None);
         }
@@ -2833,6 +3984,7 @@ fn finish_internal_drag() {
     let outcome = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let drag = app.drag.take()?;
+        let gesture_id = drag.gesture_id;
         let mut dirty = clear_all_drop_highlights(app);
         let mut sync = None;
 
@@ -2863,6 +4015,8 @@ fn finish_internal_drag() {
                     // Capture refused (backlog full): items are skipped and reported.
                     (None, None) => Need::Ready(Vec::new()),
                 };
+                #[cfg(test)]
+                tests::DROPS_COMMITTED.set(tests::DROPS_COMMITTED.get() + 1);
                 app.issue(
                     IssuedAction::Submit {
                         request: op_req,
@@ -2884,11 +4038,11 @@ fn finish_internal_drag() {
                 dirty.push(pane.hwnd());
             }
         }
-        Some((dirty, sync))
+        Some((gesture_id, dirty, sync))
     });
 
-    if let Some((dirty, sync)) = outcome {
-        release_capture();
+    if let Some((gesture_id, dirty, sync)) = outcome {
+        release_gesture_capture(Some(gesture_id));
         if let Some(s) = sync {
             s.apply();
         }
@@ -2899,8 +4053,590 @@ fn finish_internal_drag() {
     }
 }
 
+fn snapshot_session_panes(app: &App) -> Vec<SessionPane> {
+    let mut panes = Vec::with_capacity(4);
+    for pane in &app.panes {
+        let tabs: Vec<SessionTab> = pane
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| SessionTab {
+                path: t.path.clone(),
+                sort: t.view.spec(),
+            })
+            .collect();
+        panes.push(SessionPane {
+            tabs,
+            active_tab: pane.tabs.active_index(),
+            columns: pane.column_widths.clamped(),
+        });
+    }
+    for p in app
+        .deferred_session_panes
+        .iter()
+        .skip(panes.len())
+        .flatten()
+    {
+        panes.push(p.clone());
+    }
+    panes
+}
+
+fn snapshot_session(app: &App, hwnd: HWND) -> SessionState {
+    let window = get_window_placement_info(hwnd).map(|wp| WindowBounds {
+        left: wp.left,
+        top: wp.top,
+        width: wp.width,
+        height: wp.height,
+        maximized: wp.maximized,
+    });
+    let panes = snapshot_session_panes(app);
+    SessionState {
+        layout: app.layout.mode,
+        split_x: app.layout.split_x,
+        split_y: app.layout.split_y,
+        active_pane: app.active_pane.min(panes.len().saturating_sub(1)),
+        window,
+        panes,
+    }
+}
+
+fn rebuild_menu_bar() {
+    let plan = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        Some((
+            app.main_hwnd,
+            app.layout.mode,
+            app.settings.folder_sets.clone(),
+        ))
+    });
+    let Some((main_hwnd, mode, folder_sets)) = plan else {
+        return;
+    };
+    let Ok(new_menu) = build_menu_bar(mode, &folder_sets) else {
+        return;
+    };
+    // `SetMenu`/`DrawMenuBar` send messages to our windows: swap with `APP` released.
+    let mut menu_bar = APP.with_borrow_mut(|slot| slot.as_mut().and_then(|a| a.menu_bar.take()));
+    if let Err(e) = replace_window_menu(main_hwnd, &mut menu_bar, new_menu) {
+        log::warn!("failed to refresh menu bar: {e}");
+    }
+    let leftover = APP.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(app) => std::mem::replace(&mut app.menu_bar, menu_bar),
+        None => menu_bar,
+    });
+    drop(leftover);
+}
+
+fn save_current_folder_set_dialog() {
+    let info = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        let suggested = format!("Set {}", app.settings.folder_sets.len() + 1);
+        Some((app.main_hwnd, app.theme.dpi, suggested))
+    });
+    let Some((owner, dpi, suggested)) = info else {
+        return;
+    };
+    if let Some(name) = show_save_folder_set_dialog(owner, dpi, &suggested) {
+        let _ = save_current_folder_set(&name);
+    }
+}
+
+fn drain_config_events() {
+    loop {
+        let ev = APP.with_borrow_mut(|slot| slot.as_mut()?.config_worker.as_mut()?.try_recv());
+        let Some(ev) = ev else {
+            break;
+        };
+        match ev {
+            ConfigEvent::StartupLoaded(res) => {
+                let late_session = APP.with_borrow_mut(|slot| {
+                    let app = slot.as_mut()?;
+                    app.config_paths = Some(res.paths);
+                    app.settings = res.settings.value;
+                    app.settings_write_protected = res.settings.write_protected;
+                    app.settings_loaded = true;
+                    app.evict_hidden_tabs();
+
+                    #[cfg(feature = "soak")]
+                    let is_soak = app.soak.is_some();
+                    #[cfg(not(feature = "soak"))]
+                    let is_soak = false;
+
+                    let mut to_restore: Option<SessionState> = None;
+                    if let Some(sess_out) = res.session {
+                        app.session_write_protected = sess_out.write_protected;
+                        app.saved_session_exists = sess_out.existed;
+                        if !app.cli_override
+                            && !is_soak
+                            && app.settings.restore_session
+                            && !app.user_interacted
+                            && sess_out.existed
+                            && !sess_out.value.panes.is_empty()
+                        {
+                            to_restore = Some(sess_out.value);
+                        }
+                    }
+                    // Keep `config_pending = true` until `apply_restored_session_late` installs
+                    // the restored panes/paths so B1 `first_frame` never fires on the placeholder.
+                    if to_restore.is_none() {
+                        app.config_pending = false;
+                    }
+                    Some(to_restore)
+                });
+                rebuild_menu_bar();
+                if let Some(Some(sess)) = late_session {
+                    apply_restored_session_late(sess);
+                    let pane0 = APP.with_borrow_mut(|slot| {
+                        let app = slot.as_mut()?;
+                        app.session_baseline = app.session_toml();
+                        app.config_pending = false;
+                        app.panes.first().map(Pane::hwnd)
+                    });
+                    if let Some(h) = pane0 {
+                        invalidate_rect(h, None);
+                    }
+                }
+            }
+            ConfigEvent::SettingsSaved(ev) => {
+                let qx_core::config_worker::SettingsSaveEvent {
+                    paths,
+                    settings_loaded,
+                    write_protected,
+                    reloaded_settings,
+                    result,
+                } = *ev;
+                match result {
+                    Ok(saved_settings) => {
+                        APP.with_borrow_mut(|slot| {
+                            if let Some(app) = slot.as_mut() {
+                                if let Some(p) = paths {
+                                    app.config_paths = Some(p);
+                                }
+                                if settings_loaded {
+                                    app.settings_loaded = true;
+                                }
+                                if let Some(wp) = write_protected {
+                                    app.settings_write_protected = wp;
+                                }
+                                app.settings_save_in_flight = false;
+                                app.settings = saved_settings;
+                            }
+                        });
+                        rebuild_menu_bar();
+                    }
+                    Err(e) => {
+                        let mut should_rebuild_menu = false;
+                        APP.with_borrow_mut(|slot| {
+                            if let Some(app) = slot.as_mut() {
+                                if let Some(p) = paths {
+                                    app.config_paths = Some(p);
+                                }
+                                if settings_loaded {
+                                    app.settings_loaded = true;
+                                }
+                                if let Some(wp) = write_protected {
+                                    app.settings_write_protected = wp;
+                                }
+                                if let Some(reloaded) = reloaded_settings {
+                                    app.settings = reloaded;
+                                    should_rebuild_menu = true;
+                                }
+                                app.settings_save_in_flight = false;
+                            }
+                        });
+                        if should_rebuild_menu {
+                            rebuild_menu_bar();
+                        }
+                        show_warning_banner(&format!("Could not save settings.toml: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies a session loaded asynchronously off the startup thread when the user has not yet
+/// interacted with the window.
+fn apply_restored_session_late(sess: SessionState) {
+    close_all_inline_renames();
+    cancel_internal_drag();
+    switch_layout_internal(sess.layout, false);
+
+    let (syncs, main_hwnd, window_bounds, show_window, dropped_placeholders) =
+        APP.with_borrow_mut(|slot| {
+            let Some(app) = slot.as_mut() else {
+                return (Vec::new(), None, None, false, Vec::new());
+            };
+            app.layout.split_x = sess.split_x.clamp(0.15, 0.85);
+            app.layout.split_y = sess.split_y.clamp(0.15, 0.85);
+
+            let default_dir = WidePath::default_start_dir();
+            app.saved_paths.clear();
+            for sp in &sess.panes {
+                if let Some(t) = sp.tabs.get(sp.active_tab).or_else(|| sp.tabs.first()) {
+                    app.saved_paths.push(t.path.clone());
+                }
+            }
+            while app.saved_paths.len() < 4 {
+                app.saved_paths.push(default_dir.clone());
+            }
+
+            let visible = app.visible_panes.min(app.panes.len());
+            // Discard any unused default placeholder panes beyond the restored visible layout so
+            // their child HWNDs are released and `snapshot_session` never persists phantom panes.
+            let dropped_placeholders = if app.panes.len() > visible {
+                app.panes.split_off(visible)
+            } else {
+                Vec::new()
+            };
+            app.deferred_session_panes = vec![None; 4];
+            let mut syncs = Vec::new();
+            for (pane_idx, sp) in sess.panes.into_iter().take(4).enumerate() {
+                if pane_idx >= visible {
+                    app.deferred_session_panes[pane_idx] = Some(sp);
+                    continue;
+                }
+                if sp.tabs.is_empty() {
+                    continue;
+                }
+                let mut tabs_vec = Vec::with_capacity(sp.tabs.len());
+                for st in sp.tabs {
+                    let mut tab = app.next_tab(st.path);
+                    tab.view = View::with_spec(st.sort);
+                    tabs_vec.push(tab);
+                }
+                let Some(pane_tabs) = PaneTabs::from_tabs(tabs_vec, sp.active_tab) else {
+                    continue;
+                };
+                let active_path = pane_tabs.active_tab().path.clone();
+                let pane_id = app.panes[pane_idx].id;
+                // Advance generation & delta_seq and clear watch/pending-delta state BEFORE
+                // installing restored tabs so queued placeholder completions or watch events
+                // can never populate a restored tab or trigger I/O on a deferred UNC path.
+                app.panes[pane_idx].reset_for_tab_replace();
+                app.io_pool.cancel_pane(pane_id);
+                app.panes[pane_idx].tabs = pane_tabs;
+                app.panes[pane_idx].column_widths = sp.columns.clamped();
+                if active_path.is_network() {
+                    // §2.5: never touch the network automatically on restore; load lazily on demand.
+                    app.panes[pane_idx].deferred_network = true;
+                    app.panes[pane_idx].loading = false;
+                    let sync = PaneUiSync {
+                        scroll: Some(app.panes[pane_idx].scroll_sync(&app.theme)),
+                        address_rect: None,
+                        address_text: app.panes[pane_idx].address_text_sync(),
+                        invalidate: Some(app.panes[pane_idx].hwnd()),
+                    };
+                    syncs.push(sync);
+                } else if let Some(s) = app.start_pane_navigate(pane_idx, active_path, false) {
+                    syncs.push(s);
+                }
+            }
+            let next_active = sess.active_pane.min(visible.saturating_sub(1));
+            app.active_pane = next_active;
+            for (i, p) in app.panes.iter_mut().enumerate() {
+                p.active = i == next_active;
+            }
+            app.evict_hidden_tabs();
+            (
+                syncs,
+                Some(app.main_hwnd),
+                sess.window,
+                app.show_window,
+                dropped_placeholders,
+            )
+        });
+    // Drop discarded placeholder panes outside `APP` borrow (DestroyWindow is re-entrant).
+    drop(dropped_placeholders);
+
+    if let (Some(h), Some(wb)) = (main_hwnd, window_bounds) {
+        let (l, t, w, h_px) = clamp_window_rect_to_monitor(wb.left, wb.top, wb.width, wb.height);
+        set_window_bounds(
+            h,
+            RECT {
+                left: l,
+                top: t,
+                right: l + w,
+                bottom: t + h_px,
+            },
+        );
+        if wb.maximized && show_window {
+            qx_win::user::show_window_maximized(h);
+        }
+    }
+    reposition_panes();
+    for s in syncs {
+        s.apply();
+    }
+    if let Some(h) = main_hwnd {
+        invalidate_rect(h, None);
+    }
+}
+
+fn save_current_folder_set(name: &str) -> bool {
+    let plan = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.config_pending {
+            return Some(Err(
+                "Settings are still loading; try again once settings.toml finishes loading."
+                    .to_string(),
+            ));
+        }
+        if app.settings_save_in_flight {
+            return Some(Err(
+                "A settings save is already in progress; try again shortly.".to_string(),
+            ));
+        }
+        if app.settings_write_protected {
+            return Some(Err(
+                "settings.toml has errors and is write-protected; fix or remove it before saving folder sets."
+                    .to_string(),
+            ));
+        }
+        let visible = app.visible_panes.min(app.panes.len());
+        let panes: Vec<FolderSetPane> = app.panes[..visible]
+            .iter()
+            .map(|p| FolderSetPane {
+                tabs: p.tabs.tabs().iter().map(|t| t.path.clone()).collect(),
+                active_tab: p.tabs.active_index(),
+            })
+            .collect();
+        let set = FolderSet {
+            name: name.to_string(),
+            layout: app.layout.mode,
+            split_x: app.layout.split_x,
+            split_y: app.layout.split_y,
+            panes,
+        };
+        if !is_valid_folder_set_name(&set.name) || set.panes.is_empty() {
+            return Some(Err(
+                "Could not save folder set (invalid name or empty panes).".to_string(),
+            ));
+        }
+
+        let persistent = app.config_paths.is_some() || app.resolve_default_config;
+        if persistent && !app.settings_loaded {
+            // Never overwrite an unloaded settings.toml with defaults: first retry reading the
+            // real file on the config worker, then apply this edit on top of it (or refuse if the
+            // read fails or encounters a newer schema).
+            let override_paths = app.config_paths.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker
+                    .submit_reload_and_edit_settings(override_paths, SettingsEdit::UpsertFolderSet(set))
+                {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not load/save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
+
+        // Transactional: mutate ONLY a candidate copy; publish to live settings + menu ONLY after
+        // off-UI-thread atomic save succeeds.
+        let mut candidate = app.settings.clone();
+        if !candidate.upsert_folder_set(set) {
+            return Some(Err(
+                "Could not save folder set (invalid name or limit reached).".to_string(),
+            ));
+        }
+        let persistent_target: Option<Option<std::path::PathBuf>> =
+            if let Some(ref paths) = app.config_paths {
+                Some(Some(paths.settings_path.clone()))
+            } else if app.resolve_default_config {
+                Some(None)
+            } else {
+                None
+            };
+        if let Some(save_path) = persistent_target {
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker.submit_save_settings(save_path, candidate) {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
+        app.settings = candidate;
+        Some(Ok(true))
+    });
+    match plan {
+        Some(Ok(published_immediately)) => {
+            if published_immediately {
+                rebuild_menu_bar();
+            }
+            true
+        }
+        Some(Err(msg)) => {
+            show_warning_banner(&msg);
+            false
+        }
+        None => false,
+    }
+}
+
+fn load_folder_set_by_index(idx: usize) -> bool {
+    #[cfg(test)]
+    tests::FOLDER_SET_LOADS.set(tests::FOLDER_SET_LOADS.get() + 1);
+    let Some(set) = APP.with_borrow(|slot| slot.as_ref()?.settings.folder_sets.get(idx).cloned())
+    else {
+        return false;
+    };
+    close_all_inline_renames();
+    cancel_internal_drag();
+    switch_layout(set.layout);
+
+    let (syncs, main_hwnd) = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return (Vec::new(), None);
+        };
+        app.user_interacted = true;
+        app.layout.split_x = set.split_x.clamp(0.15, 0.85);
+        app.layout.split_y = set.split_y.clamp(0.15, 0.85);
+
+        let visible = app.visible_panes.min(app.panes.len());
+        let mut syncs = Vec::new();
+        for pane_idx in 0..visible {
+            let Some(fp) = set.panes.get(pane_idx) else {
+                continue;
+            };
+            if fp.tabs.is_empty() {
+                continue;
+            }
+            let tabs_vec: Vec<Tab> = fp.tabs.iter().map(|p| app.next_tab(p.clone())).collect();
+            let Some(pane_tabs) = PaneTabs::from_tabs(tabs_vec, fp.active_tab) else {
+                continue;
+            };
+            let active_path = pane_tabs.active_tab().path.clone();
+            let pane_id = app.panes[pane_idx].id;
+            app.panes[pane_idx].reset_for_tab_replace();
+            app.io_pool.cancel_pane(pane_id);
+            app.panes[pane_idx].tabs = pane_tabs;
+            if let Some(s) = app.start_pane_navigate(pane_idx, active_path, false) {
+                syncs.push(s);
+            }
+        }
+        app.evict_hidden_tabs();
+        (syncs, Some(app.main_hwnd))
+    });
+
+    reposition_panes();
+    for s in syncs {
+        s.apply();
+    }
+    if let Some(h) = main_hwnd {
+        invalidate_rect(h, None);
+    }
+    true
+}
+
+fn delete_folder_set_by_index(idx: usize) -> bool {
+    let plan = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if app.config_pending {
+            return Some(Err(
+                "Settings are still loading; try again once settings.toml finishes loading."
+                    .to_string(),
+            ));
+        }
+        if app.settings_save_in_flight {
+            return Some(Err(
+                "A settings save is already in progress; try again shortly.".to_string(),
+            ));
+        }
+        if app.settings_write_protected {
+            return Some(Err(
+                "settings.toml has errors and is write-protected; fix or remove it before editing folder sets."
+                    .to_string(),
+            ));
+        }
+        let persistent = app.config_paths.is_some() || app.resolve_default_config;
+        if persistent && !app.settings_loaded {
+            let override_paths = app.config_paths.clone();
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker.submit_reload_and_edit_settings(
+                    override_paths,
+                    SettingsEdit::DeleteFolderSetByIndex(idx),
+                ) {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not load/save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
+        if idx >= app.settings.folder_sets.len() {
+            return None;
+        }
+        // Transactional: remove from a candidate copy ONLY; publish after save succeeds.
+        let mut candidate = app.settings.clone();
+        candidate.folder_sets.remove(idx);
+        let persistent_target: Option<Option<std::path::PathBuf>> =
+            if let Some(ref paths) = app.config_paths {
+                Some(Some(paths.settings_path.clone()))
+            } else if app.resolve_default_config {
+                Some(None)
+            } else {
+                None
+            };
+        if let Some(save_path) = persistent_target {
+            if let Some(worker) = app.config_worker.as_mut() {
+                match worker.submit_save_settings(save_path, candidate) {
+                    Ok(()) => {
+                        app.settings_save_in_flight = true;
+                        return Some(Ok(false));
+                    }
+                    Err(e) => {
+                        return Some(Err(format!("Could not save settings.toml: {e}")));
+                    }
+                }
+            }
+            return Some(Err("Settings worker unavailable.".to_string()));
+        }
+        app.settings = candidate;
+        Some(Ok(true))
+    });
+    match plan {
+        Some(Ok(published_immediately)) => {
+            if published_immediately {
+                rebuild_menu_bar();
+            }
+            true
+        }
+        Some(Err(msg)) => {
+            show_warning_banner(&msg);
+            false
+        }
+        None => false,
+    }
+}
+
 fn dispatch_command(cmd: usize) {
-    let active = APP.with_borrow(|slot| slot.as_ref().map(|a| a.active_pane));
+    let changes_session = !matches!(
+        cmd,
+        CMD_EXIT | CMD_FOLDER_SET_SAVE | CMD_FOLDER_SET_DELETE_BASE..=6264
+    );
+    let active = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        if changes_session {
+            app.user_interacted = true;
+        }
+        Some(app.active_pane)
+    });
     let Some(active_idx) = active else {
         return;
     };
@@ -2949,11 +4685,25 @@ fn dispatch_command(cmd: usize) {
         CMD_FILE_DELETE_PERM => delete_selected(active_idx, true),
         CMD_SELECT_ALL => select_all_in_pane(active_idx),
         CMD_OPEN_ITEM => open_selected_item(active_idx),
+        CMD_FOLDER_SET_SAVE => save_current_folder_set_dialog(),
+        c if (CMD_FOLDER_SET_LOAD_BASE..CMD_FOLDER_SET_LOAD_BASE + MAX_FOLDER_SETS)
+            .contains(&c) =>
+        {
+            let _ = load_folder_set_by_index(c - CMD_FOLDER_SET_LOAD_BASE);
+        }
+        c if (CMD_FOLDER_SET_DELETE_BASE..CMD_FOLDER_SET_DELETE_BASE + MAX_FOLDER_SETS)
+            .contains(&c) =>
+        {
+            let _ = delete_folder_set_by_index(c - CMD_FOLDER_SET_DELETE_BASE);
+        }
         _ => {}
     }
 }
 
 extern "system" fn address_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = handle_while_busy(WndKind::Edit, hwnd, msg, wp, lp) {
+        return r;
+    }
     let pane_id = get_window_user_data(hwnd) as usize;
     let orig = APP.with_borrow(|slot| {
         slot.as_ref()
@@ -3019,17 +4769,33 @@ extern "system" fn address_edit_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         _ => {}
     }
 
+    let gesture = edit_gesture_start(msg);
     // SAFETY: `orig` is the original EDIT `WNDPROC` saved by `subclass_window`.
-    if orig.is_some() {
+    let r = if orig.is_some() {
         unsafe { call_window_proc(orig, hwnd, msg, wp, lp) }
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    };
+    if let Some(g) = gesture {
+        settle_gesture_capture(hwnd, g);
     }
+    r
 }
 
 extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = handle_while_busy(WndKind::Main, hwnd, msg, wp, lp) {
+        return r;
+    }
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            close_main_window(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_DRAIN => {
+            run_deferred(hwnd);
+            LRESULT(0)
+        }
         WM_SETFOCUS => {
             let target = APP.with_borrow(|slot| {
                 let app = slot.as_ref()?;
@@ -3043,19 +4809,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_ACTIVATE => {
             let state = (wp.0 & 0xFFFF) as u32;
             if state != WA_INACTIVE {
-                let sync = APP.with_borrow_mut(|slot| {
-                    let app = slot.as_mut()?;
-                    let idx = app.active_pane;
-                    let pane = app.panes.get(idx)?;
-                    if pane.visible && pane.path().is_network() && !pane.loading {
-                        app.start_pane_background_refresh(idx)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(s) = sync {
-                    s.apply();
-                }
+                refresh_active_network_pane();
             }
             // SAFETY: Standard default activation handling.
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -3074,10 +4828,11 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_PAINT => {
+            // `BeginPaint` may send `WM_NCPAINT`/`WM_ERASEBKGND`: begin it before borrowing `APP`.
+            let Ok(paint_dc) = PaintDc::begin(hwnd) else {
+                return LRESULT(0);
+            };
             APP.with_borrow(|slot| {
-                let Ok(paint_dc) = PaintDc::begin(hwnd) else {
-                    return;
-                };
                 let Some(app) = slot.as_ref() else {
                     return;
                 };
@@ -3089,7 +4844,9 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 };
                 paint_dc.fill_rect(full, &app.theme.splitter_brush);
 
-                if let Some(active_axis) = app.dragging_splitter.or(app.hover_splitter) {
+                if let Some(active_axis) =
+                    app.dragging_splitter.map(|(a, _)| a).or(app.hover_splitter)
+                {
                     let geom = app.layout.compute(
                         app.client_w,
                         app.pane_area_height(),
@@ -3113,6 +4870,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     &app.theme,
                 );
             });
+            end_paint(paint_dc);
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -3120,7 +4878,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if hit_code == HTCLIENT {
                 let cursor = APP.with_borrow(|slot| {
                     let app = slot.as_ref()?;
-                    let axis = app.dragging_splitter.or(app.hover_splitter)?;
+                    let axis = app
+                        .dragging_splitter
+                        .map(|(a, _)| a)
+                        .or(app.hover_splitter)?;
                     Some(match axis {
                         SplitterAxis::Vertical => app.cursor_we,
                         SplitterAxis::Horizontal => app.cursor_ns,
@@ -3136,12 +4897,16 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_MOUSEMOVE => {
+            if take_pending_gesture_cancel() {
+                return LRESULT(0);
+            }
             let pt = lparam_point(lp);
             let (dragged, hover_changed) = APP.with_borrow_mut(|slot| {
                 let Some(app) = slot.as_mut() else {
                     return (false, false);
                 };
-                if let Some(axis) = app.dragging_splitter {
+                if let Some((axis, _)) = app.dragging_splitter {
+                    app.user_interacted = true;
                     app.layout.drag_splitter(
                         axis,
                         pt.x,
@@ -3189,25 +4954,22 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 handle_banner_click(hit);
                 return LRESULT(0);
             }
-            let started = APP.with_borrow_mut(|slot| {
-                let Some(app) = slot.as_mut() else {
-                    return false;
-                };
-                if let Some(axis) = app.layout.hit_test_splitter(
+            let gesture = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let axis = app.layout.hit_test_splitter(
                     pt.x,
                     pt.y,
                     app.client_w,
                     app.pane_area_height(),
                     app.theme.splitter_px,
-                ) {
-                    app.dragging_splitter = Some(axis);
-                    true
-                } else {
-                    false
-                }
+                )?;
+                app.user_interacted = true;
+                let id = start_gesture();
+                app.dragging_splitter = Some((axis, id));
+                Some(id)
             });
-            if started {
-                set_capture(hwnd);
+            if let Some(id) = gesture {
+                begin_gesture_capture(hwnd, id);
                 invalidate_rect(hwnd, None);
             }
             LRESULT(0)
@@ -3225,6 +4987,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     app.pane_area_height(),
                     app.theme.splitter_px,
                 ) {
+                    app.user_interacted = true;
                     app.layout.reset_splitter(axis);
                     true
                 } else {
@@ -3237,15 +5000,19 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            let was_dragging = APP.with_borrow_mut(|slot| {
+            if msg == WM_CAPTURECHANGED {
+                forget_gesture_capture(hwnd);
+            }
+            if take_pending_gesture_cancel() {
+                return LRESULT(0);
+            }
+            let ended = APP.with_borrow_mut(|slot| {
                 slot.as_mut()
                     .and_then(|app| app.dragging_splitter.take())
-                    .is_some()
+                    .map(|(_, id)| id)
             });
-            if was_dragging {
-                if msg == WM_LBUTTONUP {
-                    release_capture();
-                }
+            if let Some(id) = ended {
+                release_gesture_capture(Some(id));
                 invalidate_rect(hwnd, None);
             }
             LRESULT(0)
@@ -3346,6 +5113,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             drain_file_op_events();
             LRESULT(0)
         }
+        WM_APP_CONFIG => {
+            drain_config_events();
+            LRESULT(0)
+        }
         WM_APP_CAPTURE_REFUSED => {
             show_warning_banner(
                 "Too many operations are waiting for file identity checks. Try again shortly.",
@@ -3354,6 +5125,16 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_APP_PERF => {
             run_perf_action(wp.0);
+            LRESULT(0)
+        }
+        #[cfg(feature = "soak")]
+        WM_APP_SOAK => {
+            step_soak();
+            LRESULT(0)
+        }
+        #[cfg(feature = "soak")]
+        WM_TIMER if wp.0 == crate::soak::SOAK_ACK_TIMER_ID => {
+            step_soak();
             LRESULT(0)
         }
         WM_TIMER if wp.0 == crate::perf::CHURN_TIMER_ID => {
@@ -3380,6 +5161,8 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             for h in visible.into_iter().flatten() {
                 invalidate_rect(h, None);
             }
+            #[cfg(feature = "soak")]
+            wake_soak_if_active();
             LRESULT(0)
         }
         WM_NOTIFY => {
@@ -3430,16 +5213,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Take `App` out of `APP` BEFORE dropping so child `DestroyWindow`, `Watcher` drain,
-            // and `IoPool` shutdown never run while `APP` is borrowed.
-            let taken = APP.with_borrow_mut(|slot| {
-                if let Some(app) = slot.as_ref() {
-                    app.alive.store(false, Ordering::Release);
-                }
-                slot.take()
-            });
-            drop(taken);
-            post_quit_message(0);
+            finish_main_window(hwnd);
             LRESULT(0)
         }
         _ => {
@@ -3449,7 +5223,67 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+/// Main-window teardown for `WM_DESTROY`: saves the session off the UI thread with a bounded
+/// wait, drops app state, and quits the message loop.
+fn finish_main_window(hwnd: HWND) {
+    // Snapshot session BEFORE tearing down panes while child state and window placement
+    // are still intact, then run validated session save off the UI thread with bounded
+    // shutdown wait (`ConfigWorker::shutdown_and_save`). Never call the blocking file
+    // logger on the UI thread during shutdown.
+    let (session_save, mut config_worker, taken) = APP.with_borrow_mut(|slot| {
+        let save = slot.as_ref().and_then(|app| {
+            // Write `session.toml` on close ONLY if the persisted snapshot differs from
+            // the baseline, so neither input events nor an unchanged restored session can
+            // overwrite another instance's file. A file proven absent at startup is
+            // created create-only (never replacing one another instance made meanwhile).
+            let create_only = !app.saved_session_exists;
+            let may_persist_session = create_only || app.session_snapshot_changed();
+            if app.save_session_on_exit
+                && !app.config_pending
+                && !app.session_write_protected
+                && may_persist_session
+            {
+                let path_opt = app.config_paths.as_ref().map(|p| p.session_path.clone());
+                if path_opt.is_some() || app.resolve_default_config {
+                    Some((path_opt, snapshot_session(app, hwnd), create_only))
+                } else {
+                    None
+                }
+            } else {
+                if app.save_session_on_exit && app.config_pending {
+                    qx_core::logging::warn_nonblocking(
+                        module_path!(),
+                        "skipping session.toml save because startup config load did not finish before shutdown",
+                    );
+                }
+                None
+            }
+        });
+        let worker = slot.as_mut().and_then(|app| app.config_worker.take());
+        if let Some(app) = slot.as_ref() {
+            app.alive.store(false, Ordering::Release);
+        }
+        (save, worker, slot.take())
+    });
+    // Teardown runs once per app: a second call (window already torn down) does nothing.
+    if taken.is_none() {
+        return;
+    }
+    #[cfg(test)]
+    tests::MAIN_DESTROYS.set(tests::MAIN_DESTROYS.get() + 1);
+    drop(taken);
+    if let Some(ref mut worker) = config_worker {
+        let _ = worker.shutdown_and_save(session_save);
+    }
+    drop(config_worker);
+    post_quit_message(0);
+    let _ = DEFERRED.try_with(|d| d.reset(0));
+}
+
 extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = handle_while_busy(WndKind::Pane, hwnd, msg, wp, lp) {
+        return r;
+    }
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
@@ -3467,35 +5301,64 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             LRESULT(0)
         }
         WM_PAINT => {
-            let uia_events = APP.with_borrow_mut(|slot| {
+            // `BeginPaint` may send `WM_NCPAINT`/`WM_ERASEBKGND`: begin it before borrowing `APP`.
+            let Ok(paint_dc) = PaintDc::begin(hwnd) else {
+                return LRESULT(0);
+            };
+            let pending = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                pane.paint(&app.theme, &mut app.icons)
+            });
+            // Icons are drawn, the frame presented and the paint ended with `APP` released
+            // (`ImageList_Draw` may pump messages).
+            let back_buffer = pending.map(|p| p.finish(&paint_dc));
+            end_paint(paint_dc);
+            let (uia_events, stale) = APP.with_borrow_mut(|slot| {
                 if let Some(app) = slot.as_mut()
                     && let Some(pane) = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)
                 {
-                    pane.paint(&app.theme, &mut app.icons);
+                    let stale = back_buffer.is_some_and(|bb| !pane.restore_back_buffer(bb));
                     let events = pane.take_uia_events();
-                    if let Some(probe) = app.perf.as_mut() {
+                    if let Some(probe) = app.perf.as_mut()
+                        && (!app.config_pending || app.cli_override)
+                    {
                         let visible = app.visible_panes.min(app.panes.len());
-                        let all_done = app.panes[..visible].iter().all(|p| !p.loading);
                         let p0 = &app.panes[0];
-                        if p0.hwnd() == hwnd {
-                            probe.maybe_start_keys(hwnd.0 as isize, p0.view().len(), p0.loading);
-                        }
-                        let action = probe.after_paint(
-                            p0.hwnd() == hwnd,
-                            p0.view().len(),
-                            p0.loading,
-                            all_done,
-                        );
-                        if let Some(a) = action {
-                            post_message(app.main_hwnd, WM_APP_PERF, WPARAM(a as usize), LPARAM(0));
+                        if probe.matches_expected_start(visible, p0.path()) {
+                            let all_done = app.panes[..visible].iter().all(|p| !p.loading);
+                            if p0.hwnd() == hwnd {
+                                probe.maybe_start_keys(
+                                    hwnd.0 as isize,
+                                    p0.view().len(),
+                                    p0.loading,
+                                );
+                            }
+                            let action = probe.after_paint(
+                                p0.hwnd() == hwnd,
+                                p0.view().len(),
+                                p0.loading,
+                                all_done,
+                            );
+                            if let Some(a) = action {
+                                post_message(
+                                    app.main_hwnd,
+                                    WM_APP_PERF,
+                                    WPARAM(a as usize),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
-                    events
+                    (events, stale)
                 } else {
-                    let _ = PaintDc::begin(hwnd);
-                    None
+                    (None, false)
                 }
             });
+            if stale {
+                // A paint nested inside `finish` presented a newer frame before ours.
+                invalidate_rect(hwnd, None);
+            }
             // Raised after painting, with `APP` released: UIA may call back into the provider.
             if let Some((root, rows_changed, selected)) = uia_events {
                 if rows_changed {
@@ -3510,15 +5373,16 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_GETOBJECT => {
             if lp.0 as i32 == qx_win::uia::ROOT_OBJECT_ID {
-                let root = APP.with(|cell| {
-                    let mut slot = cell.try_borrow_mut().ok()?;
-                    let pane = slot.as_mut()?.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
-                    Some(
-                        pane.uia
-                            .get_or_insert_with(|| qx_win::uia::UiaRoot::new(hwnd, &UIA_SOURCE))
-                            .handle(),
-                    )
-                });
+                let root = APP
+                    .try_with_borrow_mut(|slot| {
+                        let pane = slot.as_mut()?.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                        Some(
+                            pane.uia
+                                .get_or_insert_with(|| qx_win::uia::UiaRoot::new(hwnd, &UIA_SOURCE))
+                                .handle(),
+                        )
+                    })
+                    .flatten();
                 if let Some(root) = root {
                     return root.answer_get_object(hwnd, wp, lp);
                 }
@@ -3631,11 +5495,12 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let shift = is_key_down(VK_SHIFT.0);
             let click = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
+                app.user_interacted = true;
                 let main_hwnd = app.main_hwnd;
                 let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
                 let pane = &mut app.panes[pane_idx];
                 let hit = pane.hit_test(pt.x, pt.y, &app.theme);
-                let mut start_drag = false;
+                let mut gesture = None;
                 let sync = match hit {
                     PaneHit::Row(row) => {
                         let already_multi = !ctrl
@@ -3653,7 +5518,9 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         };
                         let items = pane.selected_entry_names();
                         if !items.is_empty() {
+                            let id = start_gesture();
                             app.drag = Some(InternalDrag {
+                                gesture_id: id,
                                 src_pane_idx: pane_idx,
                                 src_pane_id: pane.id,
                                 src_path: pane.path().clone(),
@@ -3670,22 +5537,28 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                                 target_dir: None,
                                 is_copy: false,
                             });
-                            start_drag = true;
+                            gesture = Some(id);
                         }
                         s
+                    }
+                    PaneHit::ColumnDivider(col) => {
+                        let id = start_gesture();
+                        app.dragging_col = Some((pane_idx, col, id));
+                        gesture = Some(id);
+                        None
                     }
                     PaneHit::Empty => pane.select_row(None, &app.theme),
                     _ => None,
                 };
-                Some((main_hwnd, pane.id, pane_idx, hit, sync, start_drag))
+                Some((main_hwnd, pane.id, pane_idx, hit, sync, gesture))
             });
             set_focus(hwnd);
-            if let Some((parent, id, pane_idx, hit, sync, start_drag)) = click {
+            if let Some((parent, id, pane_idx, hit, sync, gesture)) = click {
                 if let Some(s) = sync {
                     s.apply();
                 }
-                if start_drag {
-                    set_capture(hwnd);
+                if let Some(g) = gesture {
+                    begin_gesture_capture(hwnd, g);
                 }
                 let mut payload = NmPaneActivated {
                     hdr: NMHDR {
@@ -3706,27 +5579,118 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     PaneHit::Forward => go_forward(pane_idx),
                     PaneHit::Up => go_up(pane_idx),
                     PaneHit::CancelSlow => cancel_pane_load(pane_idx),
+                    PaneHit::LoadDeferred => refresh_pane(pane_idx),
+                    PaneHit::ColumnDivider(_) => {}
                     PaneHit::Column(c) => sort_pane(pane_idx, c),
                     PaneHit::Row(_) | PaneHit::Empty => invalidate_rect(hwnd, None),
                 }
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let hit_code = (lp.0 & 0xFFFF) as u32;
+            if hit_code == HTCLIENT {
+                let cursor = APP.with_borrow(|slot| {
+                    let app = slot.as_ref()?;
+                    if app.dragging_col.is_some() {
+                        return Some(app.cursor_we);
+                    }
+                    let mut pt = POINT::default();
+                    // SAFETY: Standard Win32 cursor query.
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    let client_pt = screen_to_client(hwnd, pt);
+                    let pane = app.panes.iter().find(|p| p.hwnd() == hwnd)?;
+                    matches!(
+                        pane.hit_test(client_pt.x, client_pt.y, &app.theme),
+                        PaneHit::ColumnDivider(_)
+                    )
+                    .then_some(app.cursor_we)
+                });
+                if let Some(c) = cursor {
+                    c.activate();
+                    return LRESULT(1);
+                }
+            }
+            // SAFETY: Standard fallback to default window procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_MOUSEMOVE => {
+            if take_pending_gesture_cancel() {
+                return LRESULT(0);
+            }
+            let pt = lparam_point(lp);
+            let col_dragged = APP.with_borrow_mut(|slot| {
+                let Some(app) = slot.as_mut() else {
+                    return false;
+                };
+                if let Some((pane_idx, col, _)) = app.dragging_col {
+                    app.user_interacted = true;
+                    if let Some(pane) = app.panes.get_mut(pane_idx)
+                        && pane.drag_column_divider(col, pt.x, &app.theme)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                false
+            });
+            if col_dragged {
+                invalidate_rect(hwnd, None);
+                return LRESULT(0);
+            }
             let has_drag = APP.with_borrow(|slot| slot.as_ref().is_some_and(|a| a.drag.is_some()));
             if has_drag {
-                let pt = lparam_point(lp);
                 let screen_pt = client_to_screen(hwnd, pt);
                 update_internal_drag(screen_pt);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if take_pending_gesture_cancel() {
+                return LRESULT(0);
+            }
+            let ended_col = APP.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .and_then(|a| a.dragging_col.take())
+                    .map(|(_, _, id)| id)
+            });
+            if let Some(id) = ended_col {
+                release_gesture_capture(Some(id));
+                return LRESULT(0);
+            }
             finish_internal_drag();
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            cancel_internal_drag();
+            // Capture is leaving this pane (perhaps to another window): release none of it.
+            forget_gesture_capture(hwnd);
+            // Only this pane's own gesture ends: capture may be moving to a new gesture that
+            // another pane has just started.
+            let (ended_col, own_drag) = APP
+                .with_borrow_mut(|slot| {
+                    let a = slot.as_mut()?;
+                    let idx = a.panes.iter().position(|p| p.hwnd() == hwnd)?;
+                    let ended_col = if a.dragging_col.is_some_and(|(i, _, _)| i == idx) {
+                        a.dragging_col.take().map(|(_, _, id)| id)
+                    } else {
+                        None
+                    };
+                    Some((
+                        ended_col,
+                        a.drag.as_ref().is_some_and(|d| d.src_pane_idx == idx),
+                    ))
+                })
+                .unwrap_or((None, false));
+            if let Some(id) = ended_col {
+                release_gesture_capture(Some(id));
+            }
+            if own_drag {
+                cancel_internal_drag();
+            }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -3826,6 +5790,22 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_LBUTTONDBLCLK => {
             let pt = lparam_point(lp);
+            let reset_col = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                app.user_interacted = true;
+                let pane = app.panes.iter_mut().find(|p| p.hwnd() == hwnd)?;
+                if let PaneHit::ColumnDivider(col) = pane.hit_test(pt.x, pt.y, &app.theme) {
+                    Some(pane.reset_column_width(col))
+                } else {
+                    None
+                }
+            });
+            if let Some(changed) = reset_col {
+                if changed {
+                    invalidate_rect(hwnd, None);
+                }
+                return LRESULT(0);
+            }
             let notify_target = APP.with_borrow_mut(|slot| {
                 let app = slot.as_mut()?;
                 let main_hwnd = app.main_hwnd;
@@ -3855,8 +5835,11 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             APP.with_borrow_mut(|slot| {
-                if let Some(probe) = slot.as_mut().and_then(|a| a.perf.as_mut()) {
-                    probe.key_handled();
+                if let Some(app) = slot.as_mut() {
+                    app.user_interacted = true;
+                    if let Some(probe) = app.perf.as_mut() {
+                        probe.key_handled();
+                    }
                 }
             });
             let vk = wp.0 as u16;
@@ -4015,13 +5998,11 @@ struct AppUia;
 static UIA_SOURCE: AppUia = AppUia;
 
 fn with_pane<R>(hwnd: isize, f: impl FnOnce(&mut App, usize) -> Option<R>) -> Option<R> {
-    APP.try_with(|cell| {
-        let mut slot = cell.try_borrow_mut().ok()?;
+    APP.try_with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let idx = app.panes.iter().position(|p| p.hwnd().0 as isize == hwnd)?;
         f(app, idx)
     })
-    .ok()
     .flatten()
 }
 
@@ -4121,7 +6102,7 @@ impl qx_win::uia::UiaListSource for AppUia {
         with_pane(hwnd, |app, idx| {
             let pane = &app.panes[idx];
             let spec = pane.sort_spec();
-            let cols = crate::list_pane::column_layout(pane.client_w, &app.theme);
+            let cols = pane.column_layout(&app.theme);
             Some(cols.map(|c| {
                 qx_win::uia::UiaColumn {
                     name: crate::list_pane::column_label(c.column)
@@ -4224,6 +6205,499 @@ impl qx_win::uia::UiaListSource for AppUia {
     }
 }
 
+#[cfg(feature = "soak")]
+fn wake_soak_if_active() {
+    let main = APP.with_borrow(|slot| {
+        let app = slot.as_ref()?;
+        app.soak.as_ref()?;
+        Some(app.main_hwnd)
+    });
+    if let Some(h) = main {
+        post_message(h, WM_APP_SOAK, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(feature = "soak")]
+fn submit_soak_copy(src_dir: WidePath, seed_name: Vec<u16>, dst_dir: WidePath) -> Option<u64> {
+    let target_done = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane_id = app.panes.first()?.id;
+        let local_dir = app.panes.first()?.listing().local_dir.clone();
+        let req_id = app.enqueue_identity_capture(
+            pane_id,
+            src_dir.clone(),
+            local_dir,
+            vec![seed_name.clone()],
+            CaptureStore::None,
+        )?;
+        let target = app.file_op_completions.saturating_add(1);
+        app.issue(
+            IssuedAction::Submit {
+                request: FileOpRequest::Copy {
+                    items: vec![(src_dir, seed_name)],
+                    dst_dir,
+                },
+                require_identities: true,
+            },
+            Need::Capture(req_id),
+        );
+        Some(target)
+    });
+    pump_issued_ops();
+    target_done
+}
+
+#[cfg(feature = "soak")]
+fn submit_soak_delete(dst_dir: WidePath, seed_name: Vec<u16>) -> Option<u64> {
+    let target_done = APP.with_borrow_mut(|slot| {
+        let app = slot.as_mut()?;
+        let pane_id = app.panes.first()?.id;
+        let req_id = app.enqueue_identity_capture(
+            pane_id,
+            dst_dir.clone(),
+            None,
+            vec![seed_name.clone()],
+            CaptureStore::None,
+        )?;
+        let target = app.file_op_completions.saturating_add(1);
+        app.issue(
+            IssuedAction::Submit {
+                request: FileOpRequest::PermanentDelete {
+                    items: vec![(dst_dir, seed_name)],
+                },
+                require_identities: true,
+            },
+            Need::Capture(req_id),
+        );
+        Some(target)
+    });
+    pump_issued_ops();
+    target_done
+}
+
+#[cfg(feature = "soak")]
+fn fail_soak_run(main_hwnd: HWND, reason: &str) {
+    log::error!("soak failed: {reason}");
+    SOAK_FAILED.store(true, Ordering::Release);
+    APP.with_borrow_mut(|slot| {
+        if let Some(app) = slot.as_mut()
+            && let Some(soak) = app.soak.as_mut()
+        {
+            soak.failed = true;
+            soak.ack_timer = None;
+            soak.phase = crate::soak::SoakPhase::Done;
+            soak.write_mark(&format!("error={reason}"));
+        }
+    });
+    post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+#[cfg(feature = "soak")]
+fn step_soak() {
+    use crate::soak::{
+        EXPECTED_F10K_ROWS, SOAK_ACK_TIMER_ID, SoakAckDecision, SoakIterDecision, SoakPhase,
+        SoakRunner,
+    };
+    use qx_win::user::TimerGuard;
+
+    enum SoakAction {
+        None,
+        Repost,
+        PaintAndRepost(HWND),
+        EmitSample {
+            pane0: HWND,
+            main_hwnd: HWND,
+            iter: u64,
+            wait_ack: bool,
+            is_final: bool,
+        },
+        OpenTabAndNav(WidePath),
+        SortAll,
+        SwitchTo2And4,
+        Layout1AndBack,
+        CloseTabAndOpenRename,
+        CloseRenameAndCopy {
+            main_hwnd: HWND,
+            src: WidePath,
+            dst: WidePath,
+            seed: Vec<u16>,
+        },
+        DeleteCopied {
+            main_hwnd: HWND,
+            dst: WidePath,
+            seed: Vec<u16>,
+        },
+        StartWindowsMenu(WidePath),
+        Fail {
+            main_hwnd: HWND,
+            reason: String,
+        },
+        Exit(HWND),
+    }
+
+    let action = APP.with_borrow_mut(|slot| {
+        let Some(app) = slot.as_mut() else {
+            return SoakAction::None;
+        };
+        let Some(soak) = app.soak.as_mut() else {
+            return SoakAction::None;
+        };
+
+        match soak.phase {
+            SoakPhase::WaitInit => {
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
+                {
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "initial soak directory load failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        soak.phase = SoakPhase::OpenTabAndNav10k;
+                        return SoakAction::Repost;
+                    }
+                }
+                SoakAction::None
+            }
+            SoakPhase::OpenTabAndNav10k => {
+                let f10k = soak.cfg.f10k_dir.clone();
+                soak.phase = SoakPhase::Wait10kLoad;
+                SoakAction::OpenTabAndNav(f10k)
+            }
+            SoakPhase::Wait10kLoad => {
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
+                {
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "f10k listing failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        let rows = p0.view().len();
+                        if rows < EXPECTED_F10K_ROWS {
+                            return SoakAction::Fail {
+                                main_hwnd: app.main_hwnd,
+                                reason: format!(
+                                    "f10k listing returned {rows} rows, expected >= {EXPECTED_F10K_ROWS}"
+                                ),
+                            };
+                        }
+                        let h = p0.hwnd();
+                        soak.phase = SoakPhase::SortColumns;
+                        return SoakAction::PaintAndRepost(h);
+                    }
+                }
+                SoakAction::None
+            }
+            SoakPhase::SortColumns => {
+                soak.phase = SoakPhase::SwitchLayouts;
+                SoakAction::SortAll
+            }
+            SoakPhase::SwitchLayouts => {
+                soak.phase = SoakPhase::WaitLayout4;
+                SoakAction::SwitchTo2And4
+            }
+            SoakPhase::WaitLayout4 => {
+                let vis = app.visible_panes.min(app.panes.len());
+                if vis == 4 && app.panes[..vis].iter().all(|p| !p.loading) {
+                    soak.phase = SoakPhase::BackAndCloseTab;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::BackAndCloseTab => {
+                soak.phase = SoakPhase::WaitBackLoad;
+                SoakAction::Layout1AndBack
+            }
+            SoakPhase::WaitBackLoad => {
+                if let Some(p0) = app.panes.first()
+                    && !p0.loading
+                {
+                    if let Some(ref err) = p0.active_tab().error_text {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "back navigation failed: {}",
+                                String::from_utf16_lossy(err)
+                            ),
+                        };
+                    }
+                    if p0.active_tab().listing_loaded {
+                        soak.phase = SoakPhase::CloseTabAndOpenRename;
+                        return SoakAction::Repost;
+                    }
+                }
+                SoakAction::None
+            }
+            SoakPhase::CloseTabAndOpenRename => {
+                soak.phase = SoakPhase::CloseRenameAndCopy;
+                SoakAction::CloseTabAndOpenRename
+            }
+            SoakPhase::CloseRenameAndCopy => {
+                let src = soak.cfg.src_dir.clone();
+                let dst = soak.cfg.dst_dir.clone();
+                let seed = soak.cfg.seed_name.clone();
+                SoakAction::CloseRenameAndCopy {
+                    main_hwnd: app.main_hwnd,
+                    src,
+                    dst,
+                    seed,
+                }
+            }
+            SoakPhase::WaitCopy { target_completions } => {
+                if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
+                {
+                    if !app.last_file_op_ok {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "soak copy failed at iter {}: {}",
+                                soak.completed_iters + 1,
+                                app.last_file_op_summary
+                            ),
+                        };
+                    }
+                    soak.phase = SoakPhase::DeleteCopied;
+                    return SoakAction::Repost;
+                }
+                SoakAction::None
+            }
+            SoakPhase::DeleteCopied => {
+                let dst = soak.cfg.dst_dir.clone();
+                let seed = soak.cfg.seed_name.clone();
+                SoakAction::DeleteCopied {
+                    main_hwnd: app.main_hwnd,
+                    dst,
+                    seed,
+                }
+            }
+            SoakPhase::WaitDelete { target_completions } => {
+                if app.file_op_completions >= target_completions && app.pending_captures.is_empty()
+                {
+                    if !app.last_file_op_ok {
+                        return SoakAction::Fail {
+                            main_hwnd: app.main_hwnd,
+                            reason: format!(
+                                "soak delete failed at iter {}: {}",
+                                soak.completed_iters + 1,
+                                app.last_file_op_summary
+                            ),
+                        };
+                    }
+                    if soak.cfg.windows_menu {
+                        let file_path = soak.cfg.src_dir.join_child(&soak.cfg.seed_name);
+                        soak.phase = SoakPhase::WaitWindowsMenu;
+                        return SoakAction::StartWindowsMenu(file_path);
+                    }
+                    // Count an iteration ONLY after f10k listing, copy, AND delete all succeeded.
+                    match soak.finish_iteration() {
+                        SoakIterDecision::EmitSample {
+                            iter,
+                            wait_ack,
+                            is_final,
+                        } => {
+                            let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                            return SoakAction::EmitSample {
+                                pane0,
+                                main_hwnd: app.main_hwnd,
+                                iter,
+                                wait_ack,
+                                is_final,
+                            };
+                        }
+                        SoakIterDecision::Continue => return SoakAction::Repost,
+                    }
+                }
+                SoakAction::None
+            }
+            SoakPhase::WaitWindowsMenu => {
+                if soak.windows_menu_finished() {
+                    soak.windows_menu_done = None;
+                    match soak.finish_iteration() {
+                        SoakIterDecision::EmitSample {
+                            iter,
+                            wait_ack,
+                            is_final,
+                        } => {
+                            let pane0 = app.panes.first().map_or(HWND::default(), Pane::hwnd);
+                            return SoakAction::EmitSample {
+                                pane0,
+                                main_hwnd: app.main_hwnd,
+                                iter,
+                                wait_ack,
+                                is_final,
+                            };
+                        }
+                        SoakIterDecision::Continue => return SoakAction::Repost,
+                    }
+                }
+                SoakAction::None
+            }
+            SoakPhase::WaitAck { iter, is_final } => match soak.poll_ack(iter, is_final) {
+                SoakAckDecision::Waiting => SoakAction::None,
+                SoakAckDecision::Continue => SoakAction::Repost,
+                SoakAckDecision::Exit { .. } => SoakAction::Exit(app.main_hwnd),
+            },
+            SoakPhase::Done => SoakAction::None,
+        }
+    });
+
+    match action {
+        SoakAction::None => {}
+        SoakAction::Repost => wake_soak_if_active(),
+        SoakAction::PaintAndRepost(h) => {
+            if !h.is_invalid() {
+                invalidate_rect(h, None);
+                qx_win::user::update_window(h);
+            }
+            wake_soak_if_active();
+        }
+        SoakAction::EmitSample {
+            pane0,
+            main_hwnd,
+            iter,
+            wait_ack,
+            is_final,
+        } => {
+            // Paint Pane 0 synchronously at full 1-pane size BEFORE writing `sample=` so the
+            // back buffer is always in the exact same state at every checkpoint (no low-priority
+            // WM_PAINT race). Never call soak-only heap compaction before taking the §4.6 sample.
+            if !pane0.is_invalid() {
+                invalidate_rect(pane0, None);
+                qx_win::user::update_window(pane0);
+            }
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut()
+                    && let Some(soak) = app.soak.as_mut()
+                {
+                    soak.write_mark(&SoakRunner::format_sample_mark(iter, is_final));
+                    if wait_ack {
+                        if soak.ack_timer.is_none() {
+                            soak.ack_timer =
+                                TimerGuard::start(main_hwnd, SOAK_ACK_TIMER_ID, 15).ok();
+                        }
+                    } else if is_final {
+                        soak.write_mark(&format!("done={iter}"));
+                    }
+                }
+            });
+            if !wait_ack {
+                if is_final {
+                    post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                } else {
+                    wake_soak_if_active();
+                }
+            }
+        }
+        SoakAction::OpenTabAndNav(f10k) => {
+            dispatch_command(CMD_LAYOUT_1);
+            dispatch_command(CMD_TAB_NEW);
+            navigate_pane(0, f10k, true);
+        }
+        SoakAction::SortAll => {
+            dispatch_command(CMD_SORT_SIZE);
+            dispatch_command(CMD_SORT_MODIFIED);
+            dispatch_command(CMD_SORT_TYPE);
+            dispatch_command(CMD_SORT_NAME);
+            wake_soak_if_active();
+        }
+        SoakAction::SwitchTo2And4 => {
+            dispatch_command(CMD_LAYOUT_2H);
+            dispatch_command(CMD_LAYOUT_4);
+            wake_soak_if_active();
+        }
+        SoakAction::Layout1AndBack => {
+            dispatch_command(CMD_LAYOUT_1);
+            dispatch_command(CMD_NAV_BACK);
+        }
+        SoakAction::CloseTabAndOpenRename => {
+            dispatch_command(CMD_TAB_CLOSE);
+            // Select row 0 (`soak-seed.txt`) in pane 0 and open inline rename box.
+            let sync = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let pane = app.panes.first_mut()?;
+                let s = pane.select_row(Some(0), &app.theme);
+                Some((pane.hwnd(), s))
+            });
+            if let Some((h, s)) = sync {
+                if let Some(sc) = s {
+                    sc.apply();
+                }
+                invalidate_rect(h, None);
+            }
+            dispatch_command(CMD_FILE_RENAME);
+            wake_soak_if_active();
+        }
+        SoakAction::CloseRenameAndCopy {
+            main_hwnd,
+            src,
+            dst,
+            seed,
+        } => {
+            close_all_inline_renames();
+            if let Some(target) = submit_soak_copy(src, seed, dst) {
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut()
+                        && let Some(soak) = app.soak.as_mut()
+                    {
+                        soak.phase = SoakPhase::WaitCopy {
+                            target_completions: target,
+                        };
+                    }
+                });
+            } else {
+                fail_soak_run(main_hwnd, "failed to submit soak copy operation");
+            }
+        }
+        SoakAction::DeleteCopied {
+            main_hwnd,
+            dst,
+            seed,
+        } => {
+            if let Some(target) = submit_soak_delete(dst, seed) {
+                APP.with_borrow_mut(|slot| {
+                    if let Some(app) = slot.as_mut()
+                        && let Some(soak) = app.soak.as_mut()
+                    {
+                        soak.phase = SoakPhase::WaitDelete {
+                            target_completions: target,
+                        };
+                    }
+                });
+            } else {
+                fail_soak_run(main_hwnd, "failed to submit soak delete operation");
+            }
+        }
+        SoakAction::StartWindowsMenu(file_path) => {
+            APP.with_borrow_mut(|slot| {
+                if let Some(app) = slot.as_mut()
+                    && let Some(soak) = app.soak.as_mut()
+                {
+                    let plain: Vec<WideCString> =
+                        file_path.plain_shell_cstr().into_iter().collect();
+                    soak.windows_menu_done = Some(app.icons.exercise_context_menu(plain));
+                }
+            });
+        }
+        SoakAction::Fail { main_hwnd, reason } => {
+            fail_soak_run(main_hwnd, &reason);
+        }
+        SoakAction::Exit(main_hwnd) => {
+            post_message(main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4235,6 +6709,36 @@ mod tests {
     };
 
     pub(crate) use super::UI_TEST_LOCK;
+    type AnswerPrompt = fn(&FileOpPrompt) -> PromptReply;
+
+    pub(super) fn note_drain_enter() {
+        let (n, depth, max) = DRAINS.get();
+        DRAINS.set((n + 1, depth + 1, max.max(depth + 1)));
+    }
+
+    pub(super) fn note_drain_exit() {
+        let (n, depth, max) = DRAINS.get();
+        DRAINS.set((n, depth - 1, max));
+    }
+
+    thread_local! {
+        /// Main-window teardowns completed on this thread.
+        pub(super) static MAIN_DESTROYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static DELETE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static FOLDER_SET_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// File drags that ended in a queued copy or move.
+        pub(super) static DROPS_COMMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Lets a test destroy the main window under a borrow without the debug assertion.
+        pub(super) static ALLOW_BUSY_DESTROY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Drains started, drains running now, and the most ever running at once.
+        static DRAINS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+        /// Called right before every `EndPaint`.
+        pub(super) static BEFORE_END_PAINT: std::cell::Cell<Option<fn()>> =
+            const { std::cell::Cell::new(None) };
+        /// Answers file-op prompts instead of showing the modal dialog.
+        pub(super) static ANSWER_PROMPT: std::cell::Cell<Option<AnswerPrompt>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     struct TempDir(PathBuf);
 
@@ -4284,11 +6788,37 @@ mod tests {
         pred()
     }
 
+    /// Paints pane 0 the way `WM_PAINT` does (icons drawn with `APP` released) and returns
+    /// whether it used blit scrolling.
+    fn paint_pane0_for_test() -> bool {
+        let hwnd = APP.with_borrow(|slot| slot.as_ref().unwrap().panes[0].hwnd());
+        let paint_dc = PaintDc::begin(hwnd).unwrap();
+        let pending = APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut().unwrap();
+            let icons = &mut app.icons;
+            app.panes[0].paint(&app.theme, icons)
+        });
+        let bb = pending.map(|p| p.finish(&paint_dc));
+        end_paint(paint_dc);
+        APP.with_borrow_mut(|slot| {
+            let p = &mut slot.as_mut().unwrap().panes[0];
+            if let Some(bb) = bb {
+                p.restore_back_buffer(bb);
+            }
+            p.last_paint_was_blit
+        })
+    }
+
     fn shutdown_main_window(main_win: OwnedWindow) {
         drop(main_win);
         pump_pending_messages();
         let leftover = APP.with_borrow_mut(|slot| slot.take());
         drop(leftover);
+        assert_eq!(
+            REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+            0,
+            "a Win32 call made while APP was borrowed re-entered a window procedure"
+        );
     }
 
     #[test]
@@ -4313,6 +6843,7 @@ mod tests {
                     ],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4378,43 +6909,39 @@ mod tests {
                         })
                     }));
 
-                    let syncs = APP.with_borrow_mut(|slot| {
-                        let mut out = Vec::new();
+                    let mut syncs = Vec::new();
+                    syncs.push(APP.with_borrow_mut(|slot| {
                         let app = slot.as_mut().unwrap();
-                        let icons = &mut app.icons;
                         let p = app.panes.first_mut().unwrap();
                         assert_eq!(p.view().len(), expected_rows, "pane 0 rows did not load");
-                        out.push(p.on_resize(600, 400, &app.theme));
-                        p.paint(&app.theme, icons);
-                        assert!(!p.last_paint_was_blit, "initial paint after resize is full");
+                        p.on_resize(600, 400, &app.theme)
+                    }));
+                    assert!(
+                        !paint_pane0_for_test(),
+                        "initial paint after resize is full"
+                    );
 
-                        let down_sync = p
-                            .set_scroll_y(44, &app.theme)
-                            .expect("scroll down to 44 must change scroll_y");
-                        assert_eq!(p.scroll_y(), 44);
-                        out.push(PaneUiSync {
-                            scroll: Some(down_sync),
+                    for (target, label) in [(44, "down"), (22, "up")] {
+                        let sync = APP.with_borrow_mut(|slot| {
+                            let app = slot.as_mut().unwrap();
+                            let p = app.panes.first_mut().unwrap();
+                            let sync = p
+                                .set_scroll_y(target, &app.theme)
+                                .unwrap_or_else(|| panic!("scroll {label} must change scroll_y"));
+                            assert_eq!(p.scroll_y(), target);
+                            sync
+                        });
+                        syncs.push(PaneUiSync {
+                            scroll: Some(sync),
                             address_rect: None,
                             address_text: None,
                             invalidate: None,
                         });
-                        p.paint(&app.theme, icons);
-                        assert!(p.last_paint_was_blit, "scroll down must use blit scrolling");
-
-                        let up_sync = p
-                            .set_scroll_y(22, &app.theme)
-                            .expect("scroll up to 22 must change scroll_y");
-                        assert_eq!(p.scroll_y(), 22);
-                        out.push(PaneUiSync {
-                            scroll: Some(up_sync),
-                            address_rect: None,
-                            address_text: None,
-                            invalidate: None,
-                        });
-                        p.paint(&app.theme, icons);
-                        assert!(p.last_paint_was_blit, "scroll up must use blit scrolling");
-                        out
-                    });
+                        assert!(
+                            paint_pane0_for_test(),
+                            "scroll {label} must use blit scrolling"
+                        );
+                    }
                     for s in syncs {
                         s.apply();
                     }
@@ -4511,6 +7038,7 @@ mod tests {
                     paths: vec![root_path.clone(), beta_path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4715,6 +7243,7 @@ mod tests {
                     paths: vec![path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4755,6 +7284,7 @@ mod tests {
                     paths: vec![path.clone(), path.clone()],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -4874,6 +7404,7 @@ mod tests {
                         open_hook: Some(hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5016,6 +7547,7 @@ mod tests {
                         batch_hook: Some(batch_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5117,6 +7649,7 @@ mod tests {
                         watch_open_hook: Some(watch_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5202,6 +7735,7 @@ mod tests {
                     paths: vec![root_path],
                     slow_net_ms: 2_000,
                     io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5385,6 +7919,7 @@ mod tests {
                         delta_stat_hook: Some(delta_stat_hook),
                         ..qx_core::io_pool::IoTestHooks::default()
                     },
+                    ..StartupConfig::default()
                 },
                 false,
             )
@@ -5552,6 +8087,7 @@ mod tests {
                 paths: vec![path],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -5724,6 +8260,7 @@ mod tests {
                 paths: vec![path],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -5959,6 +8496,107 @@ mod tests {
     /// the local-volume check sees the junction's TARGET (here faked as remote by the hook), and
     /// then .exe/.ico rows take the type-icon path. A plain local folder keeps per-file icons; a
     /// local trailing-dot folder (`reports.`, next to `reports`) takes the type-icon path too.
+    /// `ImageList_Draw` on the shell's image list can pump COM messages, dispatching nested
+    /// `WM_PAINT`s (QA: a populated folder after a tab add or address change aborted on a double
+    /// borrow). Icons must be drawn with `APP` released; the hook stands in for that pump.
+    #[test]
+    fn icon_draws_in_populated_folder_run_with_app_released_and_survive_nested_paints() {
+        thread_local! {
+            static DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static NESTED_PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+            static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        fn pump_like_com() {
+            assert!(
+                !app_is_borrowed(),
+                "a system-image-list icon was drawn while APP was borrowed"
+            );
+            DRAWS.set(DRAWS.get() + 1);
+            if ARMED.replace(false) {
+                let panes = APP.with_borrow(|s| {
+                    s.as_ref()
+                        .unwrap()
+                        .panes
+                        .iter()
+                        .map(Pane::hwnd)
+                        .collect::<Vec<_>>()
+                });
+                for h in panes {
+                    invalidate_rect(h, None);
+                }
+                let before = DRAWS.get();
+                pump_pending_messages();
+                NESTED_PAINTS.set(NESTED_PAINTS.get() + DRAWS.get() - before);
+            }
+        }
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-icon-paint", 12);
+        for i in 0..4 {
+            std::fs::create_dir(dir.0.join(format!("sub{i}"))).unwrap();
+        }
+        for ext in ["zip", "docx", "png", "html"] {
+            std::fs::write(dir.0.join(format!("doc.{ext}")), b"x").unwrap();
+        }
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![path.clone(), path.clone()],
+                ..StartupConfig::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+            })
+        }));
+        crate::list_pane::BEFORE_ICON_DRAW.set(Some(pump_like_com));
+        ARMED.set(true);
+        // Wait for shell icons, then repaint after adding a tab and re-entering the address.
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                // Icons may already be cached (warm shell): keep asking for a repaint.
+                for h in APP.with_borrow(|s| {
+                    s.as_ref()
+                        .unwrap()
+                        .panes
+                        .iter()
+                        .map(Pane::hwnd)
+                        .collect::<Vec<_>>()
+                }) {
+                    invalidate_rect(h, None);
+                }
+                DRAWS.get() > 0
+            }),
+            "no system-image-list icon was drawn"
+        );
+        open_tab_in_pane(0, None);
+        let edit = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].edit_hwnd());
+        let pane_id = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].id);
+        submit_address_bar_for_pane_id(pane_id, &get_window_text_utf16(edit));
+        ARMED.set(true);
+        assert!(wait_until(Duration::from_secs(5), || {
+            !ARMED.get()
+                && APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+        }));
+        crate::list_pane::BEFORE_ICON_DRAW.set(None);
+        assert!(
+            NESTED_PAINTS.get() > 0,
+            "the simulated pump never re-entered a paint"
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
     #[test]
     fn folder_behind_link_to_non_local_target_uses_type_icons() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6013,6 +8651,7 @@ mod tests {
                 paths: vec![wide(&link), wide(&local), wide(&dotted)],
                 slow_net_ms: 2_000,
                 io_hooks: hooks,
+                ..StartupConfig::default()
             },
             true,
         )
@@ -6082,6 +8721,7 @@ mod tests {
                 paths: vec![WidePath::from_os_str(link.as_os_str()).unwrap()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             true,
         )
@@ -6154,6 +8794,7 @@ mod tests {
                 paths: vec![wp_a.clone(), wp_b.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6251,6 +8892,7 @@ mod tests {
             };
             let screen = client_to_screen(p1, center);
             app.drag = Some(InternalDrag {
+                gesture_id: 0,
                 src_pane_idx: 0,
                 src_pane_id: app.panes[0].id,
                 src_path: wp_a.clone(),
@@ -6367,6 +9009,7 @@ mod tests {
                     })),
                     ..Default::default()
                 },
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6433,6 +9076,7 @@ mod tests {
                 paths: vec![wp],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6552,6 +9196,7 @@ mod tests {
                 paths: vec![wp_a.clone(), wp_b.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6666,6 +9311,7 @@ mod tests {
                 paths: vec![wp_src.clone()],
                 slow_net_ms: 2_000,
                 io_hooks: qx_core::io_pool::IoTestHooks::default(),
+                ..StartupConfig::default()
             },
             false,
         )
@@ -6738,5 +9384,4145 @@ mod tests {
             before,
             "counters must return to baseline after detached worker finishes"
         );
+    }
+
+    #[test]
+    fn session_restore_preserves_panes_tabs_paths_sort_and_columns() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-sess-cfg", 0);
+        let dir_a = TempDir::create("qx-sess-a", 3);
+        let dir_b = TempDir::create("qx-sess-b", 4);
+        let dir_c = TempDir::create("qx-sess-c", 2);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Session 1: configure layout, tabs, sort, and column widths, then close cleanly.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path_a.clone(), path_c.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            open_tab_in_pane(0, Some(path_b.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].tabs.len() == 2)
+                })
+            }));
+
+            sort_pane(0, SortColumn::Size);
+            sort_pane(0, SortColumn::Size); // descending
+            sort_pane(1, SortColumn::Modified);
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                app.layout.split_x = 0.38;
+                app.panes[0].column_widths = ColumnWidths {
+                    size: 140,
+                    modified: 175,
+                    kind: 155,
+                };
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        assert!(paths.session_path.is_file(), "session.toml must be written");
+
+        // Session 2: restore from session.toml without CLI path overrides.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.layout.mode, LayoutMode::TwoSideBySide);
+                assert!((app.layout.split_x - 0.38).abs() < 0.01);
+                assert_eq!(app.panes.len(), 2);
+                assert_eq!(app.panes[0].tabs.len(), 2);
+                assert_eq!(app.panes[0].tabs.active_index(), 1);
+                assert_eq!(app.panes[0].tabs.tabs()[0].path, path_a);
+                assert_eq!(app.panes[0].tabs.tabs()[1].path, path_b);
+                assert_eq!(
+                    app.panes[0].sort_spec(),
+                    qx_core::SortSpec {
+                        column: SortColumn::Size,
+                        descending: true,
+                    }
+                );
+                assert_eq!(
+                    app.panes[0].column_widths,
+                    ColumnWidths {
+                        size: 140,
+                        modified: 175,
+                        kind: 155,
+                    }
+                );
+                assert_eq!(app.panes[1].path(), &path_c);
+                assert_eq!(app.panes[1].sort_spec().column, SortColumn::Modified);
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn session_restore_with_missing_and_unreachable_paths_never_blocks() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-unreach-cfg", 0);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let missing_local =
+            WidePath::from_os_str(cfg_dir.0.join("does-not-exist-subdir").as_os_str()).unwrap();
+        let unreachable_unc =
+            WidePath::from_str_path(r"\\qx-unreachable.invalid\share\sub").unwrap();
+        let hidden_unc = WidePath::from_str_path(r"\\qx-unreachable2.invalid\share").unwrap();
+
+        let session = SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window: None,
+            panes: vec![
+                SessionPane {
+                    tabs: vec![
+                        SessionTab {
+                            path: missing_local.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                        SessionTab {
+                            path: hidden_unc.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                    ],
+                    active_tab: 0,
+                    columns: ColumnWidths::default(),
+                },
+                SessionPane {
+                    tabs: vec![SessionTab {
+                        path: unreachable_unc.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: ColumnWidths::default(),
+                },
+            ],
+        };
+        session.save(&paths.session_path).unwrap();
+
+        let network_touched = Arc::new(AtomicBool::new(false));
+        let net_flag = Arc::clone(&network_touched);
+        let open_hook: qx_core::io_pool::OpenHook = Arc::new(move |path, _cancel| {
+            if path.is_network() {
+                net_flag.store(true, Ordering::Release);
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        let t0 = Instant::now();
+        let main_win = create_main_window(
+            StartupConfig {
+                cli_override: false,
+                config_paths: Some(paths),
+                io_hooks: qx_core::io_pool::IoTestHooks {
+                    open_hook: Some(open_hook),
+                    ..Default::default()
+                },
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let startup_elapsed = t0.elapsed();
+        assert!(
+            startup_elapsed < Duration::from_secs(2),
+            "restoring missing + unreachable session blocked startup: {startup_elapsed:?}"
+        );
+
+        // Wait for off-thread config load + pane 0's missing local path to report unavailable.
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    !a.config_pending
+                        && a.layout.mode == LayoutMode::TwoSideBySide
+                        && a.panes.len() >= 2
+                        && !a.panes[0].loading
+                        && a.panes[0].active_tab().error_text.is_some()
+                })
+            })
+        }));
+
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            // Pane 0: missing local path shows error without blocking, preserves path.
+            assert_eq!(app.panes[0].path(), &missing_local);
+            assert!(app.panes[0].active_tab().error_text.is_some());
+            assert_eq!(app.panes[0].tabs.tabs()[1].path, hidden_unc);
+            // Pane 1: unreachable UNC path deferred lazily; network never touched at startup!
+            assert_eq!(app.panes[1].path(), &unreachable_unc);
+            assert!(app.panes[1].deferred_network);
+            assert!(!app.panes[1].loading);
+        });
+        assert!(
+            !network_touched.load(Ordering::Acquire),
+            "startup must never touch network paths"
+        );
+
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// §7 integration test: create a folder containing lone surrogate `U+D800` via `CreateDirectoryW`,
+    /// open it in a tab, save and restore the session, and verify the restored tab opens that same folder.
+    #[test]
+    fn session_restore_opens_folder_with_lone_surrogate_u_d800() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-d800-cfg", 0);
+        let root_dir = TempDir::create("qx-d800-root", 0);
+        let root_wp = WidePath::from_os_str(root_dir.0.as_os_str()).unwrap();
+        let bad_name: Vec<u16> = "qx_"
+            .encode_utf16()
+            .chain([0xD800u16])
+            .chain("_folder".encode_utf16())
+            .collect();
+        let bad_wp = root_wp.join_child(&bad_name);
+        let bad_cstr = bad_wp.extended_cstr().unwrap();
+        qx_win::file_ops::create_directory(&bad_cstr).unwrap();
+
+        // Create a marker file inside the `U+D800` folder using handle-relative Win32 API.
+        {
+            let dir_h = qx_win::file_ops::open_existing_dir_follow(
+                &bad_cstr,
+                qx_win::file_ops::OpenAccess::DirCreateWrite,
+                qx_win::file_ops::ShareMode::ReadWrite,
+            )
+            .unwrap();
+            let marker_name: Vec<u16> = "surrogate_marker.txt".encode_utf16().collect();
+            let _f = qx_win::file_ops::create_relative_file_exclusive(
+                &dir_h,
+                &marker_name,
+                qx_win::file_ops::OpenAccess::FileReadWriteDelete,
+                qx_win::file_ops::ShareMode::ReadWrite,
+                false,
+            )
+            .unwrap();
+        }
+
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Session 1: start at a normal folder, navigate to the `U+D800` folder (so snapshot differs
+        // from baseline), and save session on exit.
+        let dir_start = TempDir::create("qx-surrogate-start", 0);
+        let start_wp = WidePath::from_os_str(dir_start.0.as_os_str()).unwrap();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![start_wp],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            navigate_pane(0, bad_wp.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].view().len() == 1)
+                })
+            }));
+            shutdown_main_window(main_win);
+        }
+
+        let raw_toml = std::fs::read_to_string(&paths.session_path).unwrap();
+        assert!(
+            raw_toml.contains("utf16"),
+            "expected hex utf16 encoding in session.toml: {raw_toml}"
+        );
+
+        // Session 2: restore session and verify the tab opens the exact `U+D800` folder.
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.panes[0].path().extended_utf16() == bad_wp.extended_utf16()
+                            && !a.panes[0].loading
+                            && a.panes[0].view().len() == 1
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(
+                    app.panes[0].path().extended_utf16(),
+                    bad_wp.extended_utf16()
+                );
+                let entry = app.panes[0].listing().get(0).unwrap();
+                assert_eq!(
+                    String::from_utf16_lossy(app.panes[0].listing().name_utf16(entry)),
+                    "surrogate_marker.txt"
+                );
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        // Clean up the `U+D800` folder explicitly before `TempDir::drop`.
+        if let Ok(h) = qx_win::file_ops::open_root_no_follow(
+            &bad_cstr,
+            qx_win::file_ops::OpenAccess::DirHoldDelete,
+            qx_win::file_ops::ShareMode::ReadWrite,
+            true,
+        ) {
+            let _ = qx_win::file_ops::delete_owned_dir_tree_by_handle(h);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn folder_set_save_load_and_delete_round_trip() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-fset-cfg", 0);
+        let dir_a = TempDir::create("qx-fset-a", 2);
+        let dir_b = TempDir::create("qx-fset-b", 3);
+        let dir_c = TempDir::create("qx-fset-c", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![path_a.clone(), path_b.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            open_tab_in_pane(0, Some(path_c.clone()));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.panes[0].loading && a.panes[0].tabs.len() == 2)
+                })
+            }));
+
+            assert!(save_current_folder_set("Work & Docs"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.settings_save_in_flight && a.settings.folder_sets.len() == 1
+                    })
+                })
+            }));
+            assert!(paths.settings_path.is_file());
+
+            // Change to 1 pane on dir_c, then load the saved folder set back.
+            switch_layout(LayoutMode::Single);
+            navigate_pane(0, path_c.clone(), false);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            assert!(load_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes[..2].iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.layout.mode, LayoutMode::TwoSideBySide);
+                assert_eq!(app.panes[0].tabs.len(), 2);
+                assert_eq!(app.panes[0].tabs.tabs()[0].path, path_a);
+                assert_eq!(app.panes[0].tabs.tabs()[1].path, path_c);
+                assert_eq!(app.panes[1].path(), &path_b);
+            });
+
+            // Delete the folder set and confirm persistence.
+            assert!(delete_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.settings_save_in_flight && a.settings.folder_sets.is_empty()
+                    })
+                })
+            }));
+            let reloaded = Settings::load(&paths.settings_path);
+            assert!(reloaded.value.folder_sets.is_empty());
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn session_newer_version_preserved_under_cli_override_and_disabled_restore() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_cli = TempDir::create("qx-newer-cli-dir", 1);
+        let dir_other = TempDir::create("qx-newer-other-dir", 1);
+        let path_cli = WidePath::from_os_str(dir_cli.0.as_os_str()).unwrap();
+        let path_other = WidePath::from_os_str(dir_other.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Mode A: explicit CLI path + layout (`cli_override = true`) with a newer-version session.
+        // Closing with no session changes leaves session.toml untouched; closing after navigating
+        // to a different folder moves the newer-version session aside before writing.
+        {
+            let cfg_dir = TempDir::create("qx-newer-cli-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let newer_bytes = "version = 99\nfuture_key = \"cli-override-preserve\"\n";
+            std::fs::write(&paths.session_path, newer_bytes).unwrap();
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_cli.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                newer_bytes,
+                "unchanged CLI-override close must keep unloaded session.toml untouched"
+            );
+            assert!(!cfg_dir.0.join("session.toml.v99.bak").exists());
+
+            // Now navigate to a different folder (snapshot differs from baseline) -> backup + save.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_cli.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            navigate_pane(0, path_other.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            shutdown_main_window(main_win);
+
+            let aside = cfg_dir.0.join("session.toml.v99.bak");
+            assert!(
+                aside.is_file(),
+                "newer-version session.toml must be moved aside before shutdown writes"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&aside).unwrap(),
+                newer_bytes,
+                "original bytes of newer-version session must survive under CLI override"
+            );
+        }
+
+        // Mode B: `restore_session = false` in settings.toml with a newer-version session on disk.
+        // Closing with no changes leaves session.toml untouched; closing after navigating to a
+        // different folder moves the newer-version session aside before writing.
+        {
+            let cfg_dir = TempDir::create("qx-newer-norestore-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let settings = Settings {
+                restore_session: false,
+                ..Settings::default()
+            };
+            settings.save(&paths.settings_path).unwrap();
+            let newer_bytes = "version = 99\nfuture_key = \"disabled-restore-preserve\"\n";
+            std::fs::write(&paths.session_path, newer_bytes).unwrap();
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && !a.settings.restore_session
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                newer_bytes,
+                "unchanged close with restore_session = false must keep session.toml untouched"
+            );
+            assert!(!cfg_dir.0.join("session.toml.v99.bak").exists());
+
+            // Now navigate to a different folder (snapshot differs from baseline) -> backup + save.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && !a.settings.restore_session
+                            && a.panes.iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+            navigate_pane(0, path_other, true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            shutdown_main_window(main_win);
+
+            let aside = cfg_dir.0.join("session.toml.v99.bak");
+            assert!(
+                aside.is_file(),
+                "newer-version session.toml must be moved aside when restore_session = false after a change"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&aside).unwrap(),
+                newer_bytes,
+                "original bytes of newer-version session must survive when restore_session = false"
+            );
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn failed_folder_set_save_leaves_live_settings_and_menu_consistent() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-tx-fset-cfg", 0);
+        let dir_a = TempDir::create("qx-tx-fset-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let mut initial = Settings::default();
+        for name in ["Alpha", "Beta"] {
+            assert!(initial.upsert_folder_set(FolderSet {
+                name: name.into(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_a.clone()],
+                    active_tab: 0,
+                }],
+            }));
+        }
+        initial.save(&paths.settings_path).unwrap();
+        let initial_bytes = std::fs::read(&paths.settings_path).unwrap();
+
+        let fail_writes = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_writes);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: None,
+            write_hook: Some(Arc::new(move |_| {
+                if fail_flag.load(Ordering::Acquire) {
+                    Err(qx_core::Error::Config(
+                        "simulated settings save failure".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })),
+            ..Default::default()
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            // Verify initial live settings and menu items match.
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Alpha")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Beta")
+            );
+
+            // 1. Failed upsert must NOT mutate live settings or menu.
+            assert!(save_current_folder_set("Gamma"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Alpha", "Beta"]);
+                assert!(app.file_op_banner.is_visible());
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 2) as u32
+                ),
+                None
+            );
+
+            // 2. Failed delete must NOT remove from live settings or shift menu indices.
+            assert!(delete_folder_set_by_index(0));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Alpha", "Beta"]);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Alpha")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Beta")
+            );
+            assert_eq!(std::fs::read(&paths.settings_path).unwrap(), initial_bytes);
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn startup_with_nul_folder_set_name_succeeds_and_loads_valid_siblings() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-nul-menu-cfg", 0);
+        let dir_a = TempDir::create("qx-nul-menu-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let raw = format!(
+            "version = 1\n\n\
+             [[folder_sets]]\n\
+             name = \"Bad\\u0000Menu\"\n\
+             layout = \"single\"\n\
+             panes = [{{ active_tab = 0, tabs = [\"{}\"] }}]\n\n\
+             [[folder_sets]]\n\
+             name = \"Valid Set\"\n\
+             layout = \"single\"\n\
+             panes = [{{ active_tab = 0, tabs = [\"{}\"] }}]\n",
+            dir_a.0.to_string_lossy().replace('\\', "\\\\"),
+            dir_a.0.to_string_lossy().replace('\\', "\\\\"),
+        );
+        std::fs::write(&paths.settings_path, &raw).unwrap();
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_write_protected);
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Valid Set"]);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Valid Set")
+            );
+            assert_eq!(std::fs::read_to_string(&paths.settings_path).unwrap(), raw);
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn stalled_config_io_does_not_block_startup_applies_when_ready_and_exits_bounded() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-stall-cfg-a", 1);
+        let dir_b = TempDir::create("qx-stall-cfg-b", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Part A: stalled startup config read returns immediately on defaults, then applies real
+        // settings + restored session once the read completes.
+        {
+            let cfg_dir = TempDir::create("qx-stall-cfg-apply", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let mut settings = Settings {
+                lang: qx_core::Lang::Ko,
+                restore_session: true,
+                ..Settings::default()
+            };
+            assert!(settings.upsert_folder_set(FolderSet {
+                name: "Remote Set".into(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_a.clone()],
+                    active_tab: 0,
+                }],
+            }));
+            settings.save(&paths.settings_path).unwrap();
+
+            let session = SessionState {
+                layout: LayoutMode::TwoSideBySide,
+                split_x: 0.42,
+                split_y: 0.5,
+                active_pane: 0,
+                window: None,
+                panes: vec![
+                    SessionPane {
+                        tabs: vec![SessionTab {
+                            path: path_a.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        }],
+                        active_tab: 0,
+                        columns: ColumnWidths::default(),
+                    },
+                    SessionPane {
+                        tabs: vec![SessionTab {
+                            path: path_b.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        }],
+                        active_tab: 0,
+                        columns: ColumnWidths::default(),
+                    },
+                ],
+            };
+            session.save(&paths.session_path).unwrap();
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+
+            let t0 = Instant::now();
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: Vec::new(),
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let startup_elapsed = t0.elapsed();
+            assert!(
+                startup_elapsed < Duration::from_secs(1),
+                "stalled config read blocked startup for {startup_elapsed:?}"
+            );
+            let main_hwnd = main_win.hwnd();
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.config_pending);
+                assert_eq!(app.settings.lang, qx_core::Lang::En);
+                assert!(app.settings.folder_sets.is_empty());
+            });
+
+            // Unblock the config read and verify settings, menu, and session apply asynchronously.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.layout.mode == LayoutMode::TwoSideBySide
+                            && a.panes.len() >= 2
+                            && a.panes[..2].iter().all(|p| !p.loading)
+                    })
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.settings.lang, qx_core::Lang::Ko);
+                assert_eq!(app.settings.folder_sets.len(), 1);
+                assert_eq!(app.settings.folder_sets[0].name, "Remote Set");
+                assert_eq!(app.panes[0].path(), &path_a);
+                assert_eq!(app.panes[1].path(), &path_b);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Remote Set")
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        // Part B: config I/O stays stalled through shutdown -> bounded exit, skips session write.
+        {
+            let cfg_dir = TempDir::create("qx-stall-cfg-exit", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    config_shutdown_timeout: Duration::from_millis(120),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            let t_close = Instant::now();
+            shutdown_main_window(main_win);
+            let close_elapsed = t_close.elapsed();
+            assert!(
+                close_elapsed < Duration::from_secs(1),
+                "shutdown hung on stalled config I/O: {close_elapsed:?}"
+            );
+            assert!(
+                !paths.session_path.exists(),
+                "session.toml write must be skipped when config I/O is stalled during shutdown"
+            );
+
+            // Release the stalled hook so the detached worker exits and counters return to baseline.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn late_deferred_unc_restore_ignores_stale_local_completion_and_watch_events() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-late-unc-cfg", 0);
+        let local_dir = TempDir::create("qx-late-unc-local", 3);
+        let local_path = WidePath::from_os_str(local_dir.0.as_os_str()).unwrap();
+        let unc_path = WidePath::from_str_path(r"\\qx-late-deferred.invalid\share").unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let session = SessionState {
+            layout: LayoutMode::Single,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window: None,
+            panes: vec![SessionPane {
+                tabs: vec![SessionTab {
+                    path: unc_path.clone(),
+                    sort: qx_core::SortSpec::default(),
+                }],
+                active_tab: 0,
+                columns: ColumnWidths::default(),
+            }],
+        };
+        session.save(&paths.session_path).unwrap();
+
+        let cfg_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let cfg_gate_hook = Arc::clone(&cfg_gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*cfg_gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+
+        let io_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let io_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let io_entered_c = Arc::clone(&io_entered);
+        let io_gate_c = Arc::clone(&io_gate);
+        let network_touched = Arc::new(AtomicBool::new(false));
+        let net_flag = Arc::clone(&network_touched);
+
+        let open_hook: qx_core::io_pool::OpenHook = Arc::new(move |path, _cancel| {
+            if path.is_network() {
+                net_flag.store(true, Ordering::Release);
+                return None;
+            }
+            {
+                let (lock, cvar) = &*io_entered_c;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &*io_gate_c;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            None
+        });
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![local_path],
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    io_hooks: qx_core::io_pool::IoTestHooks {
+                        open_hook: Some(open_hook),
+                        ..Default::default()
+                    },
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            // Wait until the placeholder local load has armed its watch and paused before enum.
+            {
+                let (lock, cvar) = &*io_entered;
+                let mut started = lock.lock().unwrap();
+                while !*started {
+                    started = cvar.wait(started).unwrap();
+                }
+            }
+
+            // Trigger a real filesystem change in `local_dir` (queues a WatchEvent for gen 1)
+            // and release the placeholder local enum (queues a LoadEvent::Complete for gen 1).
+            std::fs::write(local_dir.0.join("late_trigger.txt"), b"change").unwrap();
+            {
+                let (lock, cvar) = &*io_gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            // Allow the worker threads to enqueue both the local completion and the watch event
+            // BEFORE we run `drain_config_events` (do NOT pump the UI queue yet!).
+            std::thread::sleep(Duration::from_millis(120));
+
+            // Release the config read and apply the late deferred UNC restore directly while the
+            // stale local completion and watch event are sitting in their queues.
+            {
+                let (lock, cvar) = &*cfg_gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                drain_config_events();
+                let ready = APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.config_pending));
+                if ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Now deliver the stale local completion and stale watch event.
+            drain_io_events();
+            drain_watch_events();
+            pump_pending_messages();
+            std::thread::sleep(Duration::from_millis(60));
+            drain_io_events();
+            drain_watch_events();
+            pump_pending_messages();
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.config_pending);
+                assert_eq!(app.panes[0].path(), &unc_path);
+                assert!(app.panes[0].deferred_network);
+                assert!(!app.panes[0].loading);
+                assert_eq!(
+                    app.panes[0].view().len(),
+                    0,
+                    "stale local completion must never populate a restored deferred UNC tab"
+                );
+                assert!(app.panes[0].watch.is_none());
+                assert!(app.panes[0].pending_watch_names.is_empty());
+                assert!(!app.panes[0].pending_watch_full_refresh);
+            });
+            assert!(
+                !network_touched.load(Ordering::Acquire),
+                "stale watch or completion must never trigger I/O on a deferred UNC path"
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// Holds `APP` borrowed (as a Win32 call that pumps would) while every queued `msg` for
+    /// `hwnd` is dispatched; keeps pumping until `msg` has been quiet for `quiet` after the first.
+    /// Returns how many were dispatched.
+    fn dispatch_while_app_borrowed(
+        hwnd: HWND,
+        msg: u32,
+        before_pump: impl FnOnce(),
+        quiet: Duration,
+    ) -> usize {
+        APP.with_borrow_mut(|_| {
+            before_pump();
+            let (start, mut last, mut n) = (Instant::now(), Instant::now(), 0);
+            while start.elapsed() < Duration::from_secs(10) && (n == 0 || last.elapsed() < quiet) {
+                let mut m = MSG::default();
+                // SAFETY: standard filtered pump of our own window's message.
+                if unsafe { PeekMessageW(&mut m, Some(hwnd), msg, msg, PM_REMOVE) }.as_bool() {
+                    // SAFETY: dispatching a message just removed from this thread's queue.
+                    unsafe { DispatchMessageW(&m) };
+                    n += 1;
+                    last = Instant::now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            n
+        })
+    }
+
+    fn is_window(hwnd: HWND) -> bool {
+        // SAFETY: `IsWindow` accepts any handle value.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
+    }
+
+    /// `WM_CLOSE` while `APP` is borrowed is deferred, then closes through the normal path: the
+    /// changed session is saved, the window is destroyed once and the loop is told to quit once.
+    #[test]
+    fn close_while_app_borrowed_saves_session_destroys_once_and_quits_once() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-close-cfg", 0);
+        let dir = TempDir::create("qx-busy-close", 1);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                cli_override: false,
+                config_paths: Some(paths.clone()),
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+            })
+        }));
+        switch_layout(LayoutMode::TwoSideBySide);
+        pump_pending_messages();
+        let hwnd = main_win.hwnd();
+        MAIN_DESTROYS.set(0);
+
+        APP.with_borrow_mut(|_| {
+            // SAFETY: our own window; `WM_CLOSE` carries no pointers.
+            let r = unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert_eq!(r, LRESULT(0));
+        });
+        assert!(
+            is_window(hwnd),
+            "a close under a borrow must be deferred, not executed"
+        );
+        assert_eq!(MAIN_DESTROYS.get(), 0);
+
+        let mut quits = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut gone_at = None;
+        while Instant::now() < deadline
+            && gone_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(200))
+        {
+            let mut m = MSG::default();
+            // SAFETY: standard non-blocking pump that also observes `WM_QUIT`.
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if m.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    quits += 1;
+                } else {
+                    // SAFETY: dispatching a message just removed from this thread's queue.
+                    unsafe { DispatchMessageW(&m) };
+                }
+            }
+            if gone_at.is_none() && !is_window(hwnd) {
+                gone_at = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_window(hwnd), "the deferred close never ran");
+        assert_eq!(
+            MAIN_DESTROYS.get(),
+            1,
+            "the main window must be destroyed exactly once"
+        );
+        assert_eq!(
+            quits, 1,
+            "the message loop must be told to quit exactly once"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        let saved = SessionState::load(&paths.session_path);
+        assert!(saved.existed, "the changed session was not saved");
+        assert_eq!(saved.value.layout, LayoutMode::TwoSideBySide);
+
+        shutdown_main_window(main_win);
+        assert_eq!(MAIN_DESTROYS.get(), 1);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The file-op worker's wake for a conflict prompt is dispatched while `APP` is borrowed and
+    /// nothing wakes the UI again (the worker waits for the answer): the prompt is still shown.
+    #[test]
+    fn file_op_prompt_woken_while_app_borrowed_is_still_shown_and_answered() {
+        thread_local! {
+            static PROMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn overwrite(prompt: &FileOpPrompt) -> PromptReply {
+            assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
+            PROMPTS.set(PROMPTS.get() + 1);
+            PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
+                choice: qx_core::file_ops::ConflictChoice::Overwrite,
+                apply_to_all: false,
+            })
+        }
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-busy-prompt", 0);
+        let (src, dst) = (root.0.join("src"), root.0.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
+        let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_src.clone(), wp_dst.clone()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+            })
+        }));
+        PROMPTS.set(0);
+        ANSWER_PROMPT.set(Some(overwrite));
+
+        submit_file_op(FileOpRequest::Copy {
+            items: vec![(wp_src, "a.txt".encode_utf16().collect())],
+            dst_dir: wp_dst,
+        });
+        let wakes = dispatch_while_app_borrowed(
+            main_win.hwnd(),
+            WM_APP_FILEOP,
+            || {},
+            Duration::from_millis(500),
+        );
+        assert!(wakes > 0, "the worker never woke the UI");
+        assert_eq!(PROMPTS.get(), 0, "nothing may run while APP is borrowed");
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), wakes);
+
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
+            }),
+            "the deferred prompt was never shown, so the worker never got its reply"
+        );
+        assert_eq!(PROMPTS.get(), 1);
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"new");
+        ANSWER_PROMPT.set(None);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The startup config load completes while `APP` is borrowed and its only wake is dispatched
+    /// then: it still applies (`config_pending` clears), a resize then is re-read, and
+    /// a later close saves the changed session.
+    #[test]
+    fn startup_config_woken_while_app_borrowed_still_applies_and_close_saves() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-config-cfg", 0);
+        let dir = TempDir::create("qx-busy-config", 1);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                cli_override: false,
+                config_paths: Some(paths.clone()),
+                config_hooks,
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let hwnd = main_win.hwnd();
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+
+        let wakes = dispatch_while_app_borrowed(
+            hwnd,
+            WM_APP_CONFIG,
+            || {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+                // A real resize: its `WM_SIZE` is re-read from the current size by the drain.
+                qx_win::user::set_window_bounds(
+                    hwnd,
+                    RECT {
+                        left: 40,
+                        top: 40,
+                        right: 40 + 700,
+                        bottom: 40 + 500,
+                    },
+                );
+            },
+            Duration::from_millis(300),
+        );
+        assert!(wakes > 0, "the config worker never woke the UI");
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+        assert!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed) > wakes);
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }),
+            "the deferred config completion was never applied"
+        );
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().client_w),
+            get_client_rect(hwnd).right,
+            "the size change under the borrow was lost"
+        );
+        switch_layout(LayoutMode::TwoSideBySide);
+        pump_pending_messages();
+        shutdown_main_window(main_win);
+        let saved = SessionState::load(&paths.session_path);
+        assert!(
+            saved.existed,
+            "close after the deferred config load did not save"
+        );
+        assert_eq!(saved.value.layout, LayoutMode::TwoSideBySide);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    fn count_quits_while_pumping(for_how_long: Duration) -> usize {
+        let mut quits = 0;
+        let deadline = Instant::now() + for_how_long;
+        while Instant::now() < deadline {
+            let mut m = MSG::default();
+            // SAFETY: standard non-blocking pump that also observes `WM_QUIT`.
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if m.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    quits += 1;
+                } else {
+                    // SAFETY: dispatching a message just removed from this thread's queue.
+                    unsafe { DispatchMessageW(&m) };
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        quits
+    }
+
+    fn lp_xy(x: i32, y: i32) -> LPARAM {
+        LPARAM(((y as u16 as isize) << 16) | x as u16 as isize)
+    }
+
+    fn capture_holder() -> HWND {
+        // SAFETY: `GetCapture` has no preconditions.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() }
+    }
+
+    fn send(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) {
+        // SAFETY: our own window; mouse messages carry no pointers.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp)) };
+    }
+
+    /// Two panes side by side: pane 0 lists two files, pane 1 one folder `sub`.
+    fn two_pane_gesture_window(tag: &str) -> (TempDir, TempDir, OwnedWindow, HWND, HWND, HWND) {
+        let src = TempDir::create(&format!("{tag}-src"), 2);
+        let dst = TempDir::create(&format!("{tag}-dst"), 0);
+        std::fs::create_dir(dst.0.join("sub")).unwrap();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![
+                    WidePath::from_os_str(src.0.as_os_str()).unwrap(),
+                    WidePath::from_os_str(dst.0.as_os_str()).unwrap(),
+                ],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref().is_some_and(|a| {
+                    a.panes[..2]
+                        .iter()
+                        .all(|p| !p.loading && !p.view().is_empty())
+                })
+            })
+        }));
+        let (main, p0, p1) = APP.with_borrow(|s| {
+            let a = s.as_ref().unwrap();
+            (a.main_hwnd, a.panes[0].hwnd(), a.panes[1].hwnd())
+        });
+        (src, dst, main_win, main, p0, p1)
+    }
+
+    /// Delivers a button-up while `APP` is borrowed (it is dropped), then lets the drain run.
+    /// Delivers a button-up while `APP` is borrowed (it is dropped), then, before any drain
+    /// can run, a mouse move to `late` and a button-up there, synchronously: the cancel must
+    /// already have happened, so neither may resize, retarget or drop.
+    fn drop_button_up_then_late_input(
+        hwnd: HWND,
+        pt: LPARAM,
+        late: LPARAM,
+        done: impl Fn() -> bool,
+    ) {
+        APP.with_borrow_mut(|_| send(hwnd, WM_LBUTTONUP, 0, pt));
+        assert!(
+            done() && capture_holder().is_invalid(),
+            "the gesture was not cancelled, and its capture released, as the borrow ended"
+        );
+        send(hwnd, WM_MOUSEMOVE, 1, late);
+        send(hwnd, WM_LBUTTONUP, 0, late);
+        wait_until(Duration::from_millis(200), || false);
+        assert!(done() && capture_holder().is_invalid());
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+    }
+
+    /// A splitter drag whose button-up is dropped under a borrow ends: the layout keeps the
+    /// position it was dragged to, capture is released, and the next move resizes nothing.
+    #[test]
+    fn splitter_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-split");
+        let (sx, sy, w) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let geom =
+                app.layout
+                    .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
+            let vs = geom
+                .splitters
+                .iter()
+                .find(|sp| sp.axis == SplitterAxis::Vertical)
+                .unwrap();
+            (
+                (vs.rect.left + vs.rect.right) / 2,
+                vs.rect.top + 10,
+                app.client_w,
+            )
+        });
+        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
+        assert_eq!(capture_holder(), main);
+        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        assert!(split < 0.4, "the drag moved the splitter (got {split})");
+
+        drop_button_up_then_late_input(main, lp_xy(w * 3 / 10, sy), lp_xy(w * 7 / 10, sy), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none())
+        });
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
+            split,
+            "a move after the cancelled drag resized the panes (30% -> 70%)"
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A column-divider drag whose button-up is dropped under a borrow ends: the widths stay
+    /// as dragged, capture is released, and the next move changes no width.
+    #[test]
+    fn column_divider_drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-col");
+        let (x, y) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let pane = &app.panes[0];
+            let y = (app.theme.nav_bottom + app.theme.header_height) / 2;
+            let x = (0..pane.client_w)
+                .find(|&x| {
+                    pane.hit_test(x, y, &app.theme) == PaneHit::ColumnDivider(SortColumn::Size)
+                })
+                .expect("a Size column divider");
+            (x, y)
+        });
+        let widths = || APP.with_borrow(|s| s.as_ref().unwrap().panes[0].column_widths);
+        let start = widths();
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 40, y));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
+        assert_eq!(capture_holder(), p0);
+        let dragged = widths();
+        assert_ne!(dragged, start, "the drag widened the column");
+
+        drop_button_up_then_late_input(p0, lp_xy(x - 40, y), lp_xy(x - 90, y), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
+        });
+        assert_eq!(
+            widths(),
+            dragged,
+            "a move after the cancelled drag resized a column"
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A file drag whose button-up is dropped under a borrow ends with no drop: no file moves,
+    /// the drop target and drag state are cleared, capture is released, and the next move
+    /// highlights no target.
+    #[test]
+    fn file_drag_with_button_up_dropped_while_app_borrowed_commits_no_drop() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (src, dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-busy-filedrag");
+        let row0 = |i: usize| {
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let pane = &app.panes[i];
+                (0..pane.client_h)
+                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                    .expect("row 0")
+            })
+        };
+        let (y0, y1) = (row0(0), row0(1));
+        // Pane 1's `sub` row, in pane 0's client coordinates (the drag tracks with capture).
+        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+        let highlights = || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .unwrap()
+                    .panes
+                    .iter()
+                    .map(|p| p.drop_highlight)
+                    .collect::<Vec<_>>()
+            })
+        };
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+        assert!(APP.with_borrow(|s| {
+            s.as_ref()
+                .unwrap()
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.target_dir.is_some())
+        }));
+        assert_eq!(
+            highlights()[1],
+            Some(Some(0)),
+            "pane 1's folder is the drop target"
+        );
+        assert_eq!(capture_holder(), p0);
+
+        DROPS_COMMITTED.set(0);
+        let at_sub = lp_xy(over_sub.x, over_sub.y);
+        drop_button_up_then_late_input(p0, at_sub, at_sub, || {
+            APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
+        });
+        assert_eq!(DROPS_COMMITTED.get(), 0, "a late button-up queued the drop");
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "drop target left highlighted"
+        );
+        send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
+        assert!(
+            highlights().iter().all(Option::is_none),
+            "a move updated a drop target"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        wait_until(Duration::from_millis(300), || false);
+        assert_eq!(
+            std::fs::read_dir(&src.0).unwrap().count(),
+            2,
+            "a drop was committed"
+        );
+        assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A point on pane `i`'s Size column divider, in that pane's client coordinates.
+    fn size_divider_of(i: usize) -> (i32, i32) {
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let pane = &app.panes[i];
+            let y = (app.theme.nav_bottom + app.theme.header_height) / 2;
+            let x = (0..pane.client_w)
+                .find(|&x| {
+                    pane.hit_test(x, y, &app.theme) == PaneHit::ColumnDivider(SortColumn::Size)
+                })
+                .expect("a Size column divider");
+            (x, y)
+        })
+    }
+
+    /// A point on the vertical splitter, and the main window's client width.
+    fn vertical_splitter_point() -> (i32, i32, i32) {
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            let geom =
+                app.layout
+                    .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
+            let vs = geom
+                .splitters
+                .iter()
+                .find(|sp| sp.axis == SplitterAxis::Vertical)
+                .unwrap();
+            (
+                (vs.rect.left + vs.rect.right) / 2,
+                vs.rect.top + 10,
+                app.client_w,
+            )
+        })
+    }
+
+    fn widths_of(i: usize) -> qx_core::config::ColumnWidths {
+        APP.with_borrow(|s| s.as_ref().unwrap().panes[i].column_widths)
+    }
+
+    /// Capture moving from one gesture to a new one ends only the old gesture: a column drag
+    /// started while a splitter drag holds capture keeps the pane's capture and resizes, and so
+    /// do a splitter drag started during a column drag and a column drag in another pane.
+    #[test]
+    fn new_gesture_taking_capture_from_an_active_one_keeps_it() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, p0, p1) = two_pane_gesture_window("qx-gesture-xfer");
+        let (sx, sy, w) = vertical_splitter_point();
+        let (dx, dy) = size_divider_of(0);
+        let app = |f: &dyn Fn(&App) -> bool| APP.with_borrow(|s| f(s.as_ref().unwrap()));
+
+        // Splitter drag, then a column drag in pane 0.
+        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+        assert_eq!(capture_holder(), main);
+        let start = widths_of(0);
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
+        assert!(
+            app(&|a| a.dragging_splitter.is_none()),
+            "the splitter drag did not end"
+        );
+        assert!(app(&|a| a.dragging_col.is_some()));
+        assert_eq!(capture_holder(), p0, "the column drag lost its capture");
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 40, dy));
+        assert_ne!(widths_of(0), start, "the column drag did not resize");
+        send(p0, WM_LBUTTONUP, 0, lp_xy(dx - 40, dy));
+        assert!(capture_holder().is_invalid());
+
+        // Column drag in pane 0, then a splitter drag.
+        let (dx, dy) = size_divider_of(0);
+        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
+        assert_eq!(capture_holder(), p0);
+        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+        assert!(
+            app(&|a| a.dragging_col.is_none()),
+            "the column drag did not end"
+        );
+        assert!(app(&|a| a.dragging_splitter.is_some()));
+        assert_eq!(capture_holder(), main, "the splitter drag lost its capture");
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        assert_ne!(
+            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
+            split,
+            "the splitter drag did not move the splitter"
+        );
+        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+        assert!(capture_holder().is_invalid());
+
+        // Column drag in pane 1, then one in pane 0.
+        let ((x1, y1), (dx, dy)) = (size_divider_of(1), size_divider_of(0));
+        let start = widths_of(0);
+        send(p1, WM_LBUTTONDOWN, 1, lp_xy(x1, y1));
+        assert_eq!(capture_holder(), p1);
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
+        assert!(app(&|a| a.dragging_col.is_some_and(|(i, _, _)| i == 0)));
+        assert_eq!(
+            capture_holder(),
+            p0,
+            "pane 0's column drag lost its capture"
+        );
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 40, dy));
+        assert_ne!(widths_of(0), start, "pane 0's column drag did not resize");
+        send(p0, WM_LBUTTONUP, 0, lp_xy(dx - 40, dy));
+        assert!(capture_holder().is_invalid());
+
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    thread_local! {
+        /// `(target_hwnd, borrow_app)`: the window a capture thief delivers a button-up to when
+        /// it loses capture (0: disarmed), and whether `APP` is borrowed during that delivery.
+        static THIEF_TARGET: std::cell::Cell<(isize, bool)> =
+            const { std::cell::Cell::new((0, false)) };
+    }
+
+    /// The previous capture owner's procedure: losing capture, it delivers a button-up to the
+    /// gesture window (under an `APP` borrow when `borrow_app` is true, or normally with `APP`
+    /// free), so the gesture ends inside `SetCapture`.
+    unsafe extern "system" fn capture_thief_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CAPTURECHANGED {
+            let (target, borrow_app) = THIEF_TARGET.replace((0, false));
+            if target != 0 {
+                let target = HWND(target as *mut core::ffi::c_void);
+                if borrow_app {
+                    APP.with_borrow_mut(|_| send(target, WM_LBUTTONUP, 0, LPARAM(0)));
+                } else {
+                    send(target, WM_LBUTTONUP, 0, LPARAM(0));
+                }
+            }
+        }
+        // SAFETY: default handling for our own test window.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// Runs `start` (a button-down on `target`) while a separate top-level window holds capture
+    /// and delivers a button-up to `target` (dropped under a borrow when `borrow_app`, or normal
+    /// with `APP` free) as `target` takes capture from it.
+    fn start_gesture_with_button_up_during_capture(
+        target: HWND,
+        borrow_app: bool,
+        start: impl FnOnce(),
+    ) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+        let class = WideCString::new("STATIC").unwrap();
+        let thief = OwnedWindow::create(&qx_win::user::WindowSpec {
+            ex_style: Default::default(),
+            class_name: &class,
+            title: &class,
+            style: WS_POPUP,
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            parent: None,
+            child_id: None,
+            create_param: None,
+        })
+        .unwrap();
+        // SAFETY: our own test window; the procedure outlives it.
+        unsafe {
+            let _ = qx_win::user::subclass_window(thief.hwnd(), capture_thief_proc, 0);
+            SetCapture(thief.hwnd());
+        }
+        THIEF_TARGET.set((target.0 as isize, borrow_app));
+        start();
+        assert_eq!(
+            THIEF_TARGET.get().0,
+            0,
+            "taking capture did not reach the old owner"
+        );
+        if capture_holder() == thief.hwnd() {
+            release_capture();
+        }
+        drop(thief);
+    }
+
+    /// A column-divider drag cancelled while its pane takes capture (the old owner's
+    /// `WM_CAPTURECHANGED` delivers a button-up under a borrow): the pane does not keep capture,
+    /// and a later move and button-up change no width.
+    #[test]
+    fn column_drag_cancelled_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-colcap");
+        let (x, y) = size_divider_of(0);
+        let start = widths_of(0);
+        start_gesture_with_button_up_during_capture(p0, true, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
+        });
+        assert_ne!(
+            capture_holder(),
+            p0,
+            "the pane kept capture for a cancelled drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
+        send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
+        assert_eq!(
+            widths_of(0),
+            start,
+            "input after the cancelled drag resized a column"
+        );
+        assert_ne!(capture_holder(), p0);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A column-divider drag ended by a normal button-up (with `APP` free) during `SetCapture`:
+    /// `settle_gesture_capture` sees its gesture id is no longer live and releases capture, so
+    /// neither immediately nor after a second button-up does the pane keep capture.
+    #[test]
+    fn column_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-normal-colcap");
+        let (x, y) = size_divider_of(0);
+        let start = widths_of(0);
+        start_gesture_with_button_up_during_capture(p0, false, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
+        });
+        assert_ne!(
+            capture_holder(),
+            p0,
+            "the pane kept capture for an ended drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
+        send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
+        assert_eq!(
+            widths_of(0),
+            start,
+            "input after the ended drag resized a column"
+        );
+        assert_ne!(capture_holder(), p0);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same dropped-button-up case for a splitter drag on the main window.
+    #[test]
+    fn splitter_drag_cancelled_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-splitcap");
+        let (sx, sy, w) = vertical_splitter_point();
+        let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        let start = split();
+        start_gesture_with_button_up_during_capture(main, true, || {
+            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+        });
+        assert_ne!(
+            capture_holder(),
+            main,
+            "the main window kept capture for a cancelled drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+        assert_eq!(
+            split(),
+            start,
+            "input after the cancelled drag moved the splitter"
+        );
+        assert_ne!(capture_holder(), main);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same normal-button-up case (with `APP` free) for a splitter drag on the main window.
+    #[test]
+    fn splitter_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-normal-splitcap");
+        let (sx, sy, w) = vertical_splitter_point();
+        let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        let start = split();
+        start_gesture_with_button_up_during_capture(main, false, || {
+            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+        });
+        assert_ne!(
+            capture_holder(),
+            main,
+            "the main window kept capture for an ended drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+        assert_eq!(
+            split(),
+            start,
+            "input after the ended drag moved the splitter"
+        );
+        assert_ne!(capture_holder(), main);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same normal-button-up case (with `APP` free) for an internal file drag on a pane.
+    #[test]
+    fn file_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-normal-filecap");
+        let row0 = |i: usize| {
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let pane = &app.panes[i];
+                (0..pane.client_h)
+                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                    .expect("row 0")
+            })
+        };
+        let (y0, y1) = (row0(0), row0(1));
+        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+        DROPS_COMMITTED.set(0);
+        start_gesture_with_button_up_during_capture(p0, false, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
+        });
+        assert_ne!(
+            capture_holder(),
+            p0,
+            "the pane kept capture for an ended file drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+        send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
+        assert_ne!(capture_holder(), p0);
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        assert_eq!(DROPS_COMMITTED.get(), 0);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// Capture that moves, while `APP` is borrowed, from a dragging pane to a separate top-level
+    /// window on the same thread stays with that window: the cancel clears the drag but never
+    /// releases capture its gesture no longer holds.
+    #[test]
+    fn gesture_cancel_leaves_capture_held_by_another_top_level_window() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-capture");
+        let y0 = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            (0..app.panes[0].client_h)
+                .find(|&y| app.panes[0].hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                .expect("row 0")
+        });
+        let class = WideCString::new("STATIC").unwrap();
+        let other_win = OwnedWindow::create(&qx_win::user::WindowSpec {
+            ex_style: Default::default(),
+            class_name: &class,
+            title: &class,
+            style: WS_POPUP,
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            parent: None,
+            child_id: None,
+            create_param: None,
+        })
+        .unwrap();
+        let other = other_win.hwnd();
+        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_some()));
+        assert_eq!(capture_holder(), p0);
+
+        // SAFETY: `other` is our own live window; the pane's `WM_CAPTURECHANGED` arrives under
+        // the borrow.
+        APP.with_borrow_mut(|_| unsafe { SetCapture(other) });
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        assert_eq!(
+            capture_holder(),
+            other,
+            "the cancel released another window's capture"
+        );
+        send(p0, WM_LBUTTONUP, 0, lp_xy(20, y0));
+        wait_until(Duration::from_millis(200), || false);
+        assert_eq!(
+            capture_holder(),
+            other,
+            "a later step released another window's capture"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+
+        release_capture();
+        drop(other_win);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A UIA Invoke whose `WM_APP_UIA_INVOKE` is dropped under a borrow opens nothing and frees
+    /// its reservation: a fresh Invoke on the same pane is accepted and opens its item.
+    #[test]
+    fn dropped_uia_invoke_frees_its_reservation() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let (_dir, main_win, pane) = uia_test_window("qx-busy-uia", &["x_dir"]);
+        let pane_h = HWND(pane as *mut core::ffi::c_void);
+        let generation = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].generation);
+        let item = || qx_win::uia::UiaItem {
+            generation,
+            name: "x_dir".encode_utf16().collect(),
+        };
+        let src = &UIA_SOURCE;
+        assert!(qx_win::uia::UiaListSource::invoke(src, pane, 0, item()));
+        assert_eq!(
+            dispatch_while_app_borrowed(
+                pane_h,
+                WM_APP_UIA_INVOKE,
+                || {},
+                Duration::from_millis(50)
+            ),
+            1
+        );
+        assert!(wait_until(Duration::from_secs(2), || {
+            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].uia_invoke.is_none())
+        }));
+        wait_until(Duration::from_millis(200), || false);
+        assert!(
+            !pane0_path().ends_with("x_dir"),
+            "the dropped Invoke opened its item"
+        );
+        // The pump also delivers sent messages (UIA clients, COM), so count at least the Invoke.
+        assert!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed) >= 1);
+
+        assert!(
+            qx_win::uia::UiaListSource::invoke(src, pane, 0, item()),
+            "a fresh Invoke was refused: the dropped one kept its reservation"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || pane0_path().ends_with("x_dir")),
+            "the fresh Invoke must open x_dir, got {}",
+            pane0_path()
+        );
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+    }
+
+    /// A scroll dropped under a borrow (say the end of a thumb track) leaves no scrollbar
+    /// out of step with the list: the drain puts the thumb back on the view.
+    #[test]
+    fn dropped_scroll_resyncs_the_scrollbar_to_the_view() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetScrollPos, SB_THUMBPOSITION, SB_VERT};
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let dir = TempDir::create("qx-busy-scroll", 300);
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+        let (pane, sync) = APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            (app.panes[0].hwnd(), app.panes[0].scroll_sync(&app.theme))
+        });
+        assert!(
+            sync.max_range > sync.page as i32 * 2,
+            "the list must scroll"
+        );
+        // Where a native thumb track leaves the thumb before the app's handler answers.
+        qx_win::user::set_vscroll_info(pane, sync.max_range, sync.page, sync.max_range / 2);
+        // SAFETY: our own pane.
+        let pos = || unsafe { GetScrollPos(pane, SB_VERT) };
+        assert_ne!(pos(), sync.pos);
+
+        APP.with_borrow_mut(|_| send(pane, WM_VSCROLL, SB_THUMBPOSITION.0 as usize, LPARAM(0)));
+        assert!(
+            wait_until(Duration::from_secs(2), || pos() == sync.pos),
+            "scrollbar left at {} while the view is at {}",
+            pos(),
+            sync.pos
+        );
+        assert_eq!(
+            APP.with_borrow(|s| s.as_ref().unwrap().panes[0].scroll_y()),
+            sync.pos,
+            "the dropped scroll moved the view"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A Delete keystroke that arrives while `APP` is borrowed is dropped, not replayed later
+    /// (when it could hit another selection, or mean Shift+Delete): no delete command runs.
+    #[test]
+    fn delete_keystroke_while_app_borrowed_is_dropped() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-busy-delete", 2);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+        // Nothing selected, so the sanity run below deletes nothing.
+        let pane = APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            let _ = app.panes[0].select_row(None, &app.theme);
+            assert!(app.panes[0].selected_entry_names().is_empty());
+            app.panes[0].hwnd()
+        });
+        let delete = |pane: HWND| {
+            // SAFETY: our own pane; `WM_KEYDOWN` carries no pointers.
+            unsafe { SendMessageW(pane, WM_KEYDOWN, Some(WPARAM(VK_DELETE.0 as usize)), None) };
+        };
+        DELETE_CALLS.set(0);
+
+        APP.with_borrow_mut(|_| delete(pane));
+        wait_until(Duration::from_millis(300), || false);
+        assert_eq!(
+            DELETE_CALLS.get(),
+            0,
+            "a keystroke under a borrow ran a delete later"
+        );
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+
+        delete(pane);
+        assert_eq!(
+            DELETE_CALLS.get(),
+            1,
+            "the same keystroke normally reaches delete"
+        );
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A folder-set menu command that arrives while `APP` is borrowed, before a late config load
+    /// replaces the folder-set list, opens nothing (replayed, it would open whatever set now has
+    /// that index).
+    #[test]
+    fn folder_set_command_while_app_borrowed_then_late_config_opens_nothing() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-set-cfg", 0);
+        let dir = TempDir::create("qx-busy-set", 1);
+        let other = TempDir::create("qx-busy-set-other", 1);
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        Settings {
+            folder_sets: vec![FolderSet {
+                name: "Other".into(),
+                layout: LayoutMode::Four,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![WidePath::from_os_str(other.0.as_os_str()).unwrap()],
+                    active_tab: 0,
+                }],
+            }],
+            ..Settings::default()
+        }
+        .save(&paths.settings_path)
+        .unwrap();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*gate_hook;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![path.clone()],
+                cli_override: true,
+                config_paths: Some(paths),
+                config_hooks,
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let hwnd = main_win.hwnd();
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+        FOLDER_SET_LOADS.set(0);
+
+        APP.with_borrow_mut(|_| {
+            // SAFETY: our own window; a menu `WM_COMMAND` carries no pointers.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(CMD_FOLDER_SET_LOAD_BASE)),
+                    None,
+                )
+            };
+        });
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.config_pending && a.settings.folder_sets.len() == 1)
+            })
+        }));
+        wait_until(Duration::from_millis(300), || false);
+        assert_eq!(
+            FOLDER_SET_LOADS.get(),
+            0,
+            "a command under a borrow opened a folder set"
+        );
+        APP.with_borrow(|s| {
+            let app = s.as_ref().unwrap();
+            assert_eq!(app.layout.mode, LayoutMode::Single);
+            assert_eq!(app.panes[0].path(), &path);
+        });
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// `WM_DESTROY` under a borrow while a drain is already posted (to a window that is then
+    /// gone): teardown still completes exactly once when the borrow ends, saving the session and
+    /// posting exactly one `WM_QUIT`. Debug builds assert this never happens; the test allows it.
+    #[test]
+    fn destroy_while_app_borrowed_with_drain_posted_tears_down_once() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-busy-destroy-cfg", 0);
+        let dir = TempDir::create("qx-busy-destroy", 1);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                cli_override: false,
+                config_paths: Some(paths.clone()),
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+            })
+        }));
+        switch_layout(LayoutMode::TwoSideBySide);
+        pump_pending_messages();
+        let hwnd = main_win.hwnd();
+        MAIN_DESTROYS.set(0);
+
+        APP.with_borrow_mut(|_| {
+            // SAFETY: our own window; the wake carries no pointers.
+            unsafe { SendMessageW(hwnd, WM_APP_FILEOP, None, None) };
+        });
+        assert!(DEFERRED.with(|d| d.drain_posted.get()), "a drain is posted");
+        ALLOW_BUSY_DESTROY.set(true);
+        APP.with_borrow_mut(move |_| drop(main_win));
+        ALLOW_BUSY_DESTROY.set(false);
+        assert!(!is_window(hwnd));
+        assert_eq!(
+            MAIN_DESTROYS.get(),
+            1,
+            "teardown must complete when the borrow ends"
+        );
+        assert!(APP.with_borrow(Option::is_none));
+
+        assert_eq!(count_quits_while_pumping(Duration::from_millis(300)), 1);
+        assert_eq!(MAIN_DESTROYS.get(), 1, "teardown must run exactly once");
+        let saved = SessionState::load(&paths.session_path);
+        assert!(saved.existed, "the session was not saved");
+        assert_eq!(saved.value.layout, LayoutMode::TwoSideBySide);
+        REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A drain that shows a modal file-conflict prompt keeps the only drain slot while the
+    /// prompt's loop pumps: work deferred meanwhile waits for a second drain after it.
+    #[test]
+    fn modal_prompt_inside_a_drain_does_not_start_a_second_drain() {
+        thread_local! {
+            static MAIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        }
+        fn skip_after_pumping(prompt: &FileOpPrompt) -> PromptReply {
+            assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
+            let main = HWND(MAIN.get() as *mut core::ffi::c_void);
+            // Like the dialog's modal loop: new work is deferred, and messages are pumped.
+            APP.with_borrow_mut(|_| {
+                // SAFETY: our own window; the wake carries no pointers.
+                unsafe { SendMessageW(main, WM_APP_CONFIG, None, None) };
+            });
+            wait_until(Duration::from_millis(200), || false);
+            assert_eq!(
+                DRAINS.get().2,
+                1,
+                "a second drain started inside the modal prompt"
+            );
+            PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
+                choice: qx_core::file_ops::ConflictChoice::Skip,
+                apply_to_all: false,
+            })
+        }
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta().unwrap();
+        let root = TempDir::create("qx-drain-modal", 0);
+        let (src, dst) = (root.0.join("src"), root.0.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
+        let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::TwoSideBySide,
+                paths: vec![wp_src.clone(), wp_dst.clone()],
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+            })
+        }));
+        MAIN.set(main_win.hwnd().0 as isize);
+        DRAINS.set((0, 0, 0));
+        ANSWER_PROMPT.set(Some(skip_after_pumping));
+
+        submit_file_op(FileOpRequest::Copy {
+            items: vec![(wp_src, "a.txt".encode_utf16().collect())],
+            dst_dir: wp_dst,
+        });
+        let wakes = dispatch_while_app_borrowed(
+            main_win.hwnd(),
+            WM_APP_FILEOP,
+            || {},
+            Duration::from_millis(500),
+        );
+        assert!(wakes > 0);
+        assert!(wait_until(Duration::from_secs(10), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
+                && DRAINS.get().0 >= 2
+                && DRAINS.get().1 == 0
+        }));
+        let (_, depth, max) = DRAINS.get();
+        assert_eq!((depth, max), (0, 1), "drains must never nest");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old");
+        ANSWER_PROMPT.set(None);
+        REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A pane with nothing to draw icons for (empty folder) ends its paint with `APP` released.
+    #[test]
+    fn pane_paint_without_icons_ends_paint_with_app_released() {
+        thread_local! {
+            static ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn check() {
+            assert!(!app_is_borrowed(), "EndPaint ran while APP was borrowed");
+            ENDS.set(ENDS.get() + 1);
+        }
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-noicon-paint", 0);
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![WidePath::from_os_str(dir.0.as_os_str()).unwrap()],
+                ..StartupConfig::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+        }));
+        let pane = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+        ENDS.set(0);
+        BEFORE_END_PAINT.set(Some(check));
+        invalidate_rect(pane, None);
+        qx_win::user::update_window(pane);
+        BEFORE_END_PAINT.set(None);
+        assert!(ENDS.get() > 0, "the pane never painted");
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// A corrupt or newer-version file makes the startup load land late, after the window is up;
+    /// applying it swaps the menu bar (`SetMenu` sends messages to our windows). Nothing may
+    /// re-enter a window procedure while `APP` is borrowed (`shutdown_main_window` checks).
+    #[test]
+    fn late_apply_of_corrupt_or_newer_config_never_reenters_borrowed_app() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::create("qx-late-bad-dir", 3);
+        let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+        for (file, bytes) in [
+            ("settings.toml", "this is [[ not toml"),
+            (
+                "settings.toml",
+                "version = 99
+",
+            ),
+            ("session.toml", "this is [[ not toml"),
+            (
+                "session.toml",
+                "version = 99
+",
+            ),
+        ] {
+            let cfg_dir = TempDir::create("qx-late-bad-cfg", 0);
+            std::fs::write(cfg_dir.0.join(file), bytes).unwrap();
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Four,
+                    paths: vec![path.clone()],
+                    cli_override: false,
+                    config_paths: Some(ConfigPaths::in_dir(&cfg_dir.0)),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                true,
+            )
+            .unwrap();
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+            pump_pending_messages();
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            assert!(
+                wait_until(Duration::from_secs(5), || {
+                    APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.config_pending))
+                }),
+                "{file} {bytes:?}: late config never applied"
+            );
+            wait_until(Duration::from_millis(200), || false);
+            let kept_aside = std::fs::read_dir(&cfg_dir.0)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name() != file)
+                .any(|e| std::fs::read(e.path()).is_ok_and(|b| b == bytes.as_bytes()));
+            assert!(
+                kept_aside,
+                "{file} {bytes:?}: original bytes were not kept aside"
+            );
+            shutdown_main_window(main_win);
+        }
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn user_actions_before_late_config_load_beat_session_restore() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_start = TempDir::create("qx-uact-start", 1);
+        let dir_user = TempDir::create("qx-uact-user", 2);
+        let dir_sess = TempDir::create("qx-uact-sess", 3);
+        let path_start = WidePath::from_os_str(dir_start.0.as_os_str()).unwrap();
+        let path_user = WidePath::from_os_str(dir_user.0.as_os_str()).unwrap();
+        let path_sess = WidePath::from_os_str(dir_sess.0.as_os_str()).unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        let run_case = |tag: &str, act: &dyn Fn(HWND), verify: &dyn Fn(&App)| {
+            let cfg_dir = TempDir::create(tag, 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            Settings {
+                lang: qx_core::Lang::Ko,
+                restore_session: true,
+                ..Settings::default()
+            }
+            .save(&paths.settings_path)
+            .unwrap();
+            SessionState {
+                layout: LayoutMode::Single,
+                split_x: 0.25,
+                split_y: 0.25,
+                active_pane: 0,
+                window: None,
+                panes: vec![SessionPane {
+                    tabs: vec![SessionTab {
+                        path: path_sess.clone(),
+                        sort: qx_core::SortSpec {
+                            column: SortColumn::Size,
+                            descending: true,
+                        },
+                    }],
+                    active_tab: 0,
+                    columns: ColumnWidths {
+                        size: 200,
+                        modified: 200,
+                        kind: 200,
+                    },
+                }],
+            }
+            .save(&paths.session_path)
+            .unwrap();
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                read_hook: Some(Arc::new(move |_| {
+                    let (lock, cvar) = &*gate_hook;
+                    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*open {
+                        open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Four,
+                    paths: vec![path_start.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().config_pending));
+
+            // Perform the user action while config is still blocked.
+            act(main_hwnd);
+
+            // Release the config read and wait for settings to apply.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(
+                    app.settings.lang,
+                    qx_core::Lang::Ko,
+                    "settings must still apply after user action"
+                );
+                verify(app);
+            });
+
+            shutdown_main_window(main_win);
+        };
+
+        // 1. Submitting a path from the address edit (WM_KEYDOWN VK_RETURN).
+        let path_user_str = dir_user.0.to_string_lossy().into_owned();
+        let path_user_c = path_user.clone();
+        run_case(
+            "qx-uact-addr",
+            &move |_| {
+                let edit_h = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].edit_hwnd());
+                let wide: Vec<u16> = path_user_str.encode_utf16().chain([0]).collect();
+                // SAFETY: `edit_h` is our owned child EDIT window and `wide` is NUL-terminated.
+                unsafe {
+                    let _ = SendMessageW(
+                        edit_h,
+                        windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(wide.as_ptr() as isize)),
+                    );
+                    let _ = SendMessageW(
+                        edit_h,
+                        WM_KEYDOWN,
+                        Some(WPARAM(VK_RETURN.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            },
+            &move |app| {
+                assert_eq!(app.layout.mode, LayoutMode::Four);
+                assert_eq!(app.panes[0].path(), &path_user_c);
+            },
+        );
+
+        // 2. Dragging the main splitter (WM_LBUTTONDOWN + WM_MOUSEMOVE + WM_LBUTTONUP).
+        run_case(
+            "qx-uact-split",
+            &|main_hwnd| {
+                let (sx, sy, target_x) = APP.with_borrow(|s| {
+                    let app = s.as_ref().unwrap();
+                    let geom = app.layout.compute(
+                        app.client_w,
+                        app.pane_area_height(),
+                        app.theme.splitter_px,
+                    );
+                    let vs = geom
+                        .splitters
+                        .iter()
+                        .find(|sp| sp.axis == SplitterAxis::Vertical)
+                        .unwrap();
+                    let mid_x = (vs.rect.left + vs.rect.right) / 2;
+                    let top_y = vs.rect.top + 10;
+                    (mid_x, top_y, (app.client_w as f32 * 0.7) as i32)
+                });
+                let lp_down = LPARAM(((sy as isize) << 16) | (sx as isize & 0xFFFF));
+                let lp_move = LPARAM(((sy as isize) << 16) | (target_x as isize & 0xFFFF));
+                // SAFETY: `main_hwnd` is our owned main window.
+                unsafe {
+                    let _ = SendMessageW(main_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp_down));
+                    let _ = SendMessageW(main_hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(lp_move));
+                    let _ = SendMessageW(main_hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp_move));
+                }
+            },
+            &|app| {
+                assert_eq!(app.layout.mode, LayoutMode::Four);
+                assert!(
+                    app.layout.split_x > 0.6,
+                    "user splitter drag must survive late config load (got {})",
+                    app.layout.split_x
+                );
+            },
+        );
+
+        // 3. Opening a tab, sorting, and switching layout directly.
+        let path_user_c2 = path_user.clone();
+        run_case(
+            "qx-uact-tabs",
+            &move |_| {
+                switch_layout(LayoutMode::TwoSideBySide);
+                open_tab_in_pane(0, Some(path_user_c2.clone()));
+                sort_pane(0, SortColumn::Modified);
+            },
+            &move |app| {
+                assert_eq!(app.layout.mode, LayoutMode::TwoSideBySide);
+                assert_eq!(app.panes[0].tabs.len(), 2);
+                assert_eq!(app.panes[0].path(), &path_user);
+                assert_eq!(app.panes[0].sort_spec().column, SortColumn::Modified);
+            },
+        );
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn shutdown_with_stalled_log_sink_does_not_hang_ui_thread() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-stalled-log-cfg", 0);
+        let dir_a = TempDir::create("qx-stalled-log-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        let _ = qx_core::logging::init_with_dir(&paths.log_dir, log::LevelFilter::Warn);
+
+        // Stall the global FileLogger's synchronous write_lock on a helper thread.
+        let log_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let log_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let le_c = Arc::clone(&log_entered);
+        let lr_c = Arc::clone(&log_release);
+        qx_core::logging::set_global_write_hook(Some(Arc::new(move || {
+            {
+                let (lock, cvar) = &*le_c;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &*lr_c;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+        })));
+        let stall_log_thread = std::thread::spawn(|| {
+            log::warn!("occupy global logger write_lock");
+        });
+        {
+            let (lock, cvar) = &*log_entered;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+
+        // Also stall config startup read so WM_DESTROY + ConfigWorker emit shutdown warnings.
+        let cfg_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let cfg_gate_c = Arc::clone(&cfg_gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*cfg_gate_c;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+        let main_win = create_main_window(
+            StartupConfig {
+                layout: LayoutMode::Single,
+                paths: vec![path_a],
+                cli_override: true,
+                config_paths: Some(paths),
+                config_shutdown_timeout: Duration::from_millis(120),
+                config_hooks,
+                ..StartupConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        shutdown_main_window(main_win);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown hung on stalled log sink: {elapsed:?}"
+        );
+
+        // Cleanly release both the log sink and the detached config worker.
+        qx_core::logging::set_global_write_hook(None);
+        {
+            let (lock, cvar) = &*log_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        stall_log_thread.join().unwrap();
+        {
+            let (lock, cvar) = &*cfg_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && qx_win::LiveCounters::snapshot() != before {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn config_worker_spawn_failure_keeps_defaults_allows_retry_and_saves_on_exit() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-spawn-fail-a", 1);
+        let dir_b = TempDir::create("qx-spawn-fail-b", 2);
+        let dir_c = TempDir::create("qx-spawn-fail-c", 3);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+
+        let make_nonempty_session = || SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.42,
+            split_y: 0.5,
+            active_pane: 1,
+            window: None,
+            panes: vec![
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_b.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_c.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+            ],
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Sub-case A: pre-existing settings with multiple folder sets + non-default preferences
+        // AND pre-existing nonempty session. Startup spawn fails -> failed retry preserves disk ->
+        // recovered retry reloads the real file, merges the new folder set on top of it, and
+        // closing without session changes leaves session.toml byte-identical.
+        {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-a", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+            let mut existing_settings = Settings {
+                lang: qx_core::Lang::Ko,
+                log_level: log::LevelFilter::Debug,
+                max_cached_hidden_tabs: 48,
+                restore_session: true,
+                ..Settings::default()
+            };
+            assert!(existing_settings.upsert_folder_set(FolderSet {
+                name: "Work".to_string(),
+                layout: LayoutMode::TwoSideBySide,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![
+                    FolderSetPane {
+                        tabs: vec![path_a.clone()],
+                        active_tab: 0,
+                    },
+                    FolderSetPane {
+                        tabs: vec![path_b.clone()],
+                        active_tab: 0,
+                    },
+                ],
+            }));
+            assert!(existing_settings.upsert_folder_set(FolderSet {
+                name: "Personal".to_string(),
+                layout: LayoutMode::Single,
+                split_x: 0.5,
+                split_y: 0.5,
+                panes: vec![FolderSetPane {
+                    tabs: vec![path_c.clone()],
+                    active_tab: 0,
+                }],
+            }));
+            existing_settings.save(&paths.settings_path).unwrap();
+            let orig_settings_bytes = std::fs::read(&paths.settings_path).unwrap();
+
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            let main_hwnd = main_win.hwnd();
+
+            // Startup worker spawn failed: UI must clear config_pending, record unloaded state,
+            // stay on defaults, and leave both files untouched on disk.
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.config_pending);
+                assert!(!app.settings_loaded);
+                assert!(!app.settings_save_in_flight);
+                assert_eq!(app.settings, Settings::default());
+            });
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                orig_settings_bytes
+            );
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes
+            );
+
+            // Folder-set save while spawn still fails: refused, tells user, leaves disk untouched.
+            assert!(!save_current_folder_set("RetrySet"));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.settings_save_in_flight);
+                assert!(!app.settings_loaded);
+                assert!(app.settings.folder_sets.is_empty());
+                assert!(app.file_op_banner.is_visible());
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32),
+                None
+            );
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                orig_settings_bytes
+            );
+
+            // Allow worker thread creation again: retry MUST read the real settings.toml first
+            // and merge "RetrySet" on top of it, preserving "Work", "Personal", and preferences!
+            fail_spawn.store(false, Ordering::Release);
+            assert!(save_current_folder_set("RetrySet"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.settings_save_in_flight
+                            && a.settings_loaded
+                            && a.settings.folder_sets.len() == 3
+                    })
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert_eq!(app.settings.lang, qx_core::Lang::Ko);
+                assert_eq!(app.settings.log_level, log::LevelFilter::Debug);
+                assert_eq!(app.settings.max_cached_hidden_tabs, 48);
+                assert!(app.settings.restore_session);
+                let names: Vec<&str> = app
+                    .settings
+                    .folder_sets
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["Work", "Personal", "RetrySet"]);
+            });
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(main_hwnd, CMD_FOLDER_SET_LOAD_BASE as u32)
+                    .as_deref(),
+                Some("Work")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 1) as u32
+                )
+                .as_deref(),
+                Some("Personal")
+            );
+            assert_eq!(
+                qx_win::user::menu_item_text_by_command(
+                    main_hwnd,
+                    (CMD_FOLDER_SET_LOAD_BASE + 2) as u32
+                )
+                .as_deref(),
+                Some("RetrySet")
+            );
+
+            // Verify exact settings.toml contents on disk after merge.
+            let disk_settings = Settings::load(&paths.settings_path);
+            assert!(!disk_settings.write_protected);
+            assert_eq!(disk_settings.value.lang, qx_core::Lang::Ko);
+            assert_eq!(disk_settings.value.log_level, log::LevelFilter::Debug);
+            assert_eq!(disk_settings.value.max_cached_hidden_tabs, 48);
+            let disk_names: Vec<&str> = disk_settings
+                .value
+                .folder_sets
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            assert_eq!(disk_names, vec!["Work", "Personal", "RetrySet"]);
+
+            // Close WITHOUT any session/navigation changes: unloaded session.toml MUST stay
+            // byte-identical!
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "unloaded session.toml must remain untouched on close when user made no changes"
+            );
+        }
+
+        // Sub-case B: newer-schema settings.toml (version = 99) + nonempty session.toml.
+        // Startup spawn fails -> worker recovers -> folder-set save refuses to replace the
+        // newer-schema file and marks settings write-protected; close leaves both files exact.
+        {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-b", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let newer_bytes = b"version = 99\nlang = \"ko\"\nfuture_field = \"preserve-me\"\n";
+            std::fs::write(&paths.settings_path, newer_bytes).unwrap();
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            fail_spawn.store(false, Ordering::Release);
+            assert!(save_current_folder_set("ShouldBeRefused"));
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.settings_save_in_flight))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_write_protected);
+                assert!(app.settings.folder_sets.is_empty());
+                assert!(app.file_op_banner.is_visible());
+            });
+
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.settings_path).unwrap(),
+                newer_bytes,
+                "newer-schema settings.toml must never be replaced or moved after spawn-failure retry"
+            );
+            assert!(
+                !paths.settings_path.with_extension("toml.v99.bak").exists(),
+                "newer-schema settings.toml must not be backed up/moved"
+            );
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "unloaded session.toml must remain untouched on close without changes"
+            );
+        }
+
+        // Sub-case C: startup spawn fails -> worker recovers -> user explicitly navigates pane 0
+        // (`user_interacted = true`) -> exit DOES persist the user's new session.
+        {
+            let cfg_dir = TempDir::create("qx-spawn-fail-cfg-c", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let existing_session = make_nonempty_session();
+            existing_session.save(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+
+            fail_spawn.store(false, Ordering::Release);
+            navigate_pane(0, path_b.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(app.session_snapshot_changed());
+            });
+
+            shutdown_main_window(main_win);
+            let saved = SessionState::load(&paths.session_path);
+            assert!(saved.existed);
+            assert_eq!(saved.value.layout, LayoutMode::Single);
+            assert_eq!(saved.value.panes.len(), 1);
+            assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn unloaded_session_survives_alt_f4_modifier_and_disabled_restore_close() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_CONTROL, VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_KEYDOWN, WM_MOUSEMOVE, WM_SETFOCUS, WM_SYSKEYDOWN,
+        };
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-unloaded-a", 1);
+        let dir_b = TempDir::create("qx-unloaded-b", 2);
+        let dir_c = TempDir::create("qx-unloaded-c", 3);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let path_c = WidePath::from_os_str(dir_c.0.as_os_str()).unwrap();
+
+        let make_nonempty_session = || SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.42,
+            split_y: 0.5,
+            active_pane: 1,
+            window: None,
+            panes: vec![
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_b.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_c.clone(),
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+            ],
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+
+        // Case 1: startup spawn failure -> recover worker -> close via Alt+F4 key path on pane 0.
+        // Snapshot matches baseline so session.toml stays byte-identical.
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-altf4", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            fail_spawn.store(false, Ordering::Release);
+
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            let alt_lparam = LPARAM(1isize << 29);
+            // SAFETY: `pane0_hwnd` is our owned child window.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_SYSKEYDOWN,
+                    Some(WPARAM(usize::from(VK_F4.0))),
+                    Some(alt_lparam),
+                );
+            }
+            APP.with_borrow(|s| {
+                if let Some(app) = s.as_ref() {
+                    assert!(app.user_interacted);
+                    assert!(
+                        !app.session_snapshot_changed(),
+                        "Alt+F4 must not alter the persisted session snapshot"
+                    );
+                }
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "closing via Alt+F4 after spawn failure must preserve session.toml byte-for-byte"
+            );
+        }
+
+        // Case 2: startup spawn failure -> recover worker -> modifier key presses, focus, and
+        // mouse move followed by close MUST leave session.toml byte-identical.
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-mod", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            let fail_spawn = Arc::new(AtomicBool::new(true));
+            let fail_c = Arc::clone(&fail_spawn);
+            let config_hooks = qx_core::config_worker::ConfigTestHooks {
+                fail_spawn: Some(Arc::new(move || fail_c.load(Ordering::Acquire))),
+                ..Default::default()
+            };
+
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            fail_spawn.store(false, Ordering::Release);
+
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            // SAFETY: `pane0_hwnd` is our owned child window.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_SYSKEYDOWN,
+                    Some(WPARAM(usize::from(VK_MENU.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_SHIFT.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_CONTROL.0))),
+                    Some(LPARAM(0)),
+                );
+                let _ = SendMessageW(pane0_hwnd, WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM((16 << 16) | 16)),
+                );
+            }
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(
+                    !app.session_snapshot_changed(),
+                    "modifiers, focus, and mouse moves must not alter the persisted snapshot"
+                );
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "modifier/focus/mousemove + close after spawn failure must preserve session.toml"
+            );
+        }
+
+        // Case 3: `restore_session = false` in settings.toml + valid saved session:
+        // (a) close with no changes -> bytes unchanged;
+        // (b) Enter on the unchanged address bar, then close -> bytes unchanged;
+        // (c) navigate to a different folder, then close -> saved.
+        {
+            let cfg_dir = TempDir::create("qx-unloaded-norestore", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            Settings {
+                restore_session: false,
+                ..Settings::default()
+            }
+            .save(&paths.settings_path)
+            .unwrap();
+            make_nonempty_session().save(&paths.session_path).unwrap();
+            let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+            // (a) Close with no changes.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.settings.restore_session && !a.panes[0].loading
+                    })
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.settings_loaded);
+                assert!(!app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "closing with restore_session = false and no changes must preserve session.toml"
+            );
+
+            // (b) Press Enter on the unchanged address bar, then close -> bytes unchanged.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.settings.restore_session && !a.panes[0].loading
+                    })
+                })
+            }));
+            let edit_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].edit_hwnd());
+            // SAFETY: `edit_hwnd` is our owned child address EDIT control.
+            unsafe {
+                let _ = SendMessageW(
+                    edit_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_RETURN.0))),
+                    Some(LPARAM(0)),
+                );
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(
+                    !app.session_snapshot_changed(),
+                    "Enter on an unchanged address must not alter the persisted snapshot"
+                );
+            });
+            shutdown_main_window(main_win);
+            assert_eq!(
+                std::fs::read(&paths.session_path).unwrap(),
+                orig_session_bytes,
+                "Enter on an unchanged address with restore disabled must preserve session.toml"
+            );
+
+            // (c) Navigate to a different folder -> snapshot differs -> saved on close.
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.settings.restore_session && !a.panes[0].loading
+                    })
+                })
+            }));
+            navigate_pane(0, path_b.clone(), true);
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| s.as_ref().is_some_and(|a| !a.panes[0].loading))
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+            let saved = SessionState::load(&paths.session_path);
+            assert!(saved.existed);
+            assert_eq!(saved.value.layout, LayoutMode::Single);
+            assert_eq!(saved.value.panes.len(), 1);
+            assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn delayed_restore_skipped_after_shift_press_preserves_session_bytes() {
+        use std::sync::{Condvar, Mutex};
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_KEYDOWN};
+
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-shift-delay-cfg", 0);
+        let dir_placeholder = TempDir::create("qx-shift-delay-ph", 1);
+        let dir_tab1 = TempDir::create("qx-shift-delay-t1", 2);
+        let dir_tab2 = TempDir::create("qx-shift-delay-t2", 3);
+        let path_ph = WidePath::from_os_str(dir_placeholder.0.as_os_str()).unwrap();
+        let path_t1 = WidePath::from_os_str(dir_tab1.0.as_os_str()).unwrap();
+        let path_t2 = WidePath::from_os_str(dir_tab2.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+
+        // Pre-populate a valid multi-tab, two-pane session.
+        let saved_session = SessionState {
+            layout: LayoutMode::TwoSideBySide,
+            split_x: 0.44,
+            split_y: 0.5,
+            active_pane: 0,
+            window: None,
+            panes: vec![
+                qx_core::config::SessionPane {
+                    tabs: vec![
+                        qx_core::config::SessionTab {
+                            path: path_t1.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                        qx_core::config::SessionTab {
+                            path: path_t2.clone(),
+                            sort: qx_core::SortSpec::default(),
+                        },
+                    ],
+                    active_tab: 1,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+                qx_core::config::SessionPane {
+                    tabs: vec![qx_core::config::SessionTab {
+                        path: path_t2,
+                        sort: qx_core::SortSpec::default(),
+                    }],
+                    active_tab: 0,
+                    columns: qx_core::config::ColumnWidths::default(),
+                },
+            ],
+        };
+        saved_session.save(&paths.session_path).unwrap();
+        let orig_session_bytes = std::fs::read(&paths.session_path).unwrap();
+
+        // Hold the startup read of `session.toml` until we have delivered Shift on the UI thread.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let session_path_bg = paths.session_path.clone();
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |p| {
+                if p == session_path_bg {
+                    let (lock, cvar) = &*gate_bg;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true; // entered session.toml read
+                    cvar.notify_all();
+                    while !st.1 {
+                        st = cvar.wait(st).unwrap();
+                    }
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_ph.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            // Wait until the background worker is parked inside the startup read of session.toml.
+            {
+                let (lock, cvar) = &*gate;
+                let mut st = lock.lock().unwrap();
+                while !st.0 {
+                    st = cvar.wait(st).unwrap();
+                }
+            }
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.config_pending);
+            });
+
+            // Deliver a Shift key press while the startup read is held.
+            let pane0_hwnd = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            // SAFETY: `pane0_hwnd` is our owned child window.
+            unsafe {
+                let _ = SendMessageW(
+                    pane0_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(usize::from(VK_SHIFT.0))),
+                    Some(LPARAM(0)),
+                );
+            }
+
+            // Release the startup read and let `StartupLoaded` finish on the UI thread.
+            {
+                let (lock, cvar) = &*gate;
+                let mut st = lock.lock().unwrap();
+                st.1 = true;
+                cvar.notify_all();
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+
+            // Late restore was skipped due to `user_interacted`, so nothing was applied and
+            // the current snapshot still matches the startup placeholder baseline.
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(app.user_interacted);
+                assert!(!app.session_snapshot_changed());
+                assert_eq!(app.panes[0].path(), &path_ph);
+            });
+
+            shutdown_main_window(main_win);
+        }
+
+        assert_eq!(
+            std::fs::read(&paths.session_path).unwrap(),
+            orig_session_bytes,
+            "Shift before a delayed restore followed by close must leave session.toml byte-identical"
+        );
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn first_run_without_session_file_creates_it_on_close() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-first-run-cfg", 0);
+        let dir_a = TempDir::create("qx-first-run-a", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                assert!(!app.saved_session_exists);
+                assert!(!app.session_snapshot_changed());
+            });
+            shutdown_main_window(main_win);
+        }
+        let saved = SessionState::load(&paths.session_path);
+        assert!(saved.existed, "first-run close must create session.toml");
+        assert_eq!(saved.value.panes[0].tabs[0].path, path_a);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    fn single_tab_session(path: &WidePath, window: Option<WindowBounds>) -> SessionState {
+        SessionState {
+            layout: LayoutMode::Single,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window,
+            panes: vec![qx_core::config::SessionPane {
+                tabs: vec![qx_core::config::SessionTab {
+                    path: path.clone(),
+                    sort: qx_core::SortSpec::default(),
+                }],
+                active_tab: 0,
+                columns: qx_core::config::ColumnWidths::default(),
+            }],
+        }
+    }
+
+    fn assert_no_temp_files(dir: &std::path::Path) {
+        let tmps: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|e| e.file_name())
+            .collect();
+        assert!(tmps.is_empty(), "leftover temp files: {tmps:?}");
+    }
+
+    #[test]
+    fn first_run_create_only_never_replaces_session_created_by_another_instance() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_a = TempDir::create("qx-create-only-a", 1);
+        let dir_other = TempDir::create("qx-create-only-other", 1);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_other = WidePath::from_os_str(dir_other.0.as_os_str()).unwrap();
+        let other_bytes = single_tab_session(&path_other, None)
+            .to_toml_string()
+            .unwrap();
+        let before = qx_win::LiveCounters::snapshot();
+
+        // (a) The other instance creates session.toml before our shutdown check/inspection.
+        // (b) It creates session.toml between our inspection and the no-replace rename.
+        for between_inspection_and_rename in [false, true] {
+            let cfg_dir = TempDir::create("qx-create-only-cfg", 0);
+            let paths = ConfigPaths::in_dir(&cfg_dir.0);
+            let mut config_hooks = qx_core::config_worker::ConfigTestHooks::default();
+            if between_inspection_and_rename {
+                let session_path = paths.session_path.clone();
+                let bytes = other_bytes.clone();
+                config_hooks.before_publish_hook = Some(Arc::new(move |p: &std::path::Path| {
+                    if p == session_path {
+                        std::fs::write(p, &bytes).unwrap();
+                    }
+                }));
+            }
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path_a.clone()],
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    config_hooks,
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| assert!(!s.as_ref().unwrap().saved_session_exists));
+            if !between_inspection_and_rename {
+                std::fs::write(&paths.session_path, &other_bytes).unwrap();
+            }
+            shutdown_main_window(main_win);
+
+            assert_eq!(
+                std::fs::read_to_string(&paths.session_path).unwrap(),
+                other_bytes,
+                "create-only save replaced another instance's session.toml \
+                 (between_inspection_and_rename = {between_inspection_and_rename})"
+            );
+            assert_no_temp_files(&cfg_dir.0);
+        }
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn cli_started_first_runs_never_replace_each_others_session() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-cli-first-cfg", 0);
+        let dir_a = TempDir::create("qx-cli-first-a", 1);
+        let dir_b = TempDir::create("qx-cli-first-b", 2);
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let before = qx_win::LiveCounters::snapshot();
+        let started = std::sync::Barrier::new(2);
+        let a_closed = std::sync::Barrier::new(2);
+
+        // Two live instances on an empty profile: each owns its thread (and so its own `APP`).
+        let instance = |dir: &TempDir, layout: LayoutMode, first: bool| {
+            let path = WidePath::from_os_str(dir.0.as_os_str()).unwrap();
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Single,
+                    paths: vec![path],
+                    cli_override: true,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| !a.config_pending && !a.panes[0].loading)
+                })
+            }));
+            APP.with_borrow(|s| {
+                assert!(
+                    !s.as_ref().unwrap().saved_session_exists,
+                    "a CLI start must still see that session.toml is absent"
+                );
+            });
+            switch_layout(layout);
+            pump_pending_messages();
+            APP.with_borrow(|s| assert!(s.as_ref().unwrap().session_snapshot_changed()));
+            started.wait();
+            if !first {
+                a_closed.wait();
+            }
+            shutdown_main_window(main_win);
+            // A's bytes are read before B may close.
+            let winner = first.then(|| std::fs::read(&paths.session_path).expect("A creates it"));
+            if first {
+                a_closed.wait();
+            }
+            winner
+        };
+        let winner = std::thread::scope(|scope| {
+            let b = scope.spawn(|| instance(&dir_b, LayoutMode::Four, false));
+            let winner = instance(&dir_a, LayoutMode::TwoSideBySide, true);
+            b.join().unwrap();
+            winner.unwrap()
+        });
+        let saved = SessionState::load(&paths.session_path);
+        assert_eq!(
+            saved.value.layout,
+            LayoutMode::TwoSideBySide,
+            "A's layout was saved"
+        );
+        assert_eq!(
+            std::fs::read(&paths.session_path).unwrap(),
+            winner,
+            "B's close replaced the session.toml A created"
+        );
+        assert_no_temp_files(&cfg_dir.0);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn unchanged_restored_instance_never_overwrites_other_instance_save() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-two-inst-cfg", 0);
+        let dir_a = TempDir::create("qx-two-inst-a", 1);
+        let dir_b = TempDir::create("qx-two-inst-b", 2);
+        let path_a = WidePath::from_os_str(dir_a.0.as_os_str()).unwrap();
+        let path_b = WidePath::from_os_str(dir_b.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let window = Some(WindowBounds {
+            left: 80,
+            top: 60,
+            width: 900,
+            height: 600,
+            maximized: false,
+        });
+        let original = single_tab_session(&path_a, window);
+        let before = qx_win::LiveCounters::snapshot();
+
+        let start_restored = |expect: &WidePath| {
+            let main_win = create_main_window(
+                StartupConfig {
+                    cli_override: false,
+                    config_paths: Some(paths.clone()),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending && !a.panes[0].loading && a.panes[0].path() == expect
+                    })
+                })
+            }));
+            APP.with_borrow(|s| assert!(!s.as_ref().unwrap().session_snapshot_changed()));
+            main_win
+        };
+
+        // Order 1: A restores; B changes and saves; then unchanged A closes -> B's bytes survive.
+        original.save(&paths.session_path).unwrap();
+        let main_a = start_restored(&path_a);
+        single_tab_session(&path_b, window)
+            .save(&paths.session_path)
+            .unwrap();
+        let b_bytes = std::fs::read(&paths.session_path).unwrap();
+        shutdown_main_window(main_a);
+        assert_eq!(
+            std::fs::read(&paths.session_path).unwrap(),
+            b_bytes,
+            "unchanged instance A overwrote instance B's saved session"
+        );
+
+        // Order 2: unchanged A closes first (no write), then B (restored, changed) saves on close.
+        original.save(&paths.session_path).unwrap();
+        let orig_bytes = std::fs::read(&paths.session_path).unwrap();
+        let main_a = start_restored(&path_a);
+        shutdown_main_window(main_a);
+        assert_eq!(std::fs::read(&paths.session_path).unwrap(), orig_bytes);
+        let main_b = start_restored(&path_a);
+        navigate_pane(0, path_b.clone(), true);
+        assert!(wait_until(Duration::from_secs(5), || {
+            APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| !a.panes[0].loading && a.panes[0].path() == &path_b)
+            })
+        }));
+        shutdown_main_window(main_b);
+        let saved = SessionState::load(&paths.session_path);
+        assert_eq!(saved.value.panes[0].tabs[0].path, path_b);
+        assert_no_temp_files(&cfg_dir.0);
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    #[test]
+    fn b1_first_frame_waits_for_delayed_restored_session_path() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_dir = TempDir::create("qx-b1-delay-cfg", 0);
+        let placeholder_dir = TempDir::create("qx-b1-placeholder", 2);
+        let restored_dir = TempDir::create("qx-b1-restored", 5);
+        let placeholder_path = WidePath::from_os_str(placeholder_dir.0.as_os_str()).unwrap();
+        let restored_path = WidePath::from_os_str(restored_dir.0.as_os_str()).unwrap();
+        let paths = ConfigPaths::in_dir(&cfg_dir.0);
+        let marks_path = cfg_dir.0.join("b1-marks.txt");
+
+        Settings::default().save(&paths.settings_path).unwrap();
+        SessionState {
+            layout: LayoutMode::Single,
+            split_x: 0.5,
+            split_y: 0.5,
+            active_pane: 0,
+            window: None,
+            panes: vec![SessionPane {
+                tabs: vec![SessionTab {
+                    path: restored_path.clone(),
+                    sort: qx_core::SortSpec::default(),
+                }],
+                active_tab: 0,
+                columns: ColumnWidths::default(),
+            }],
+        }
+        .save(&paths.session_path)
+        .unwrap();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_c = Arc::clone(&gate);
+        let config_hooks = qx_core::config_worker::ConfigTestHooks {
+            read_hook: Some(Arc::new(move |_| {
+                let (lock, cvar) = &*gate_c;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cvar.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+
+        let probe = crate::perf::Probe::new_for_b1_test(
+            marks_path.clone(),
+            Some(restored_path.clone()),
+            Some(1),
+        );
+
+        let before = qx_win::LiveCounters::snapshot();
+        {
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::Four,
+                    paths: vec![placeholder_path],
+                    cli_override: false,
+                    config_paths: Some(paths),
+                    config_hooks,
+                    perf_override: Some(probe),
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+
+            // Force-paint the placeholder 4-pane default layout while config read is delayed.
+            // (`show = false` keeps the test window hidden, so send `WM_PAINT` directly to run
+            // `list_pane_wndproc`'s real paint + B1 probe path.)
+            let pane0 = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            invalidate_rect(pane0, None);
+            // SAFETY: `pane0` is our owned pane child window.
+            unsafe {
+                let _ = SendMessageW(pane0, WM_PAINT, None, None);
+            }
+            pump_pending_messages();
+
+            // B1 `first_frame` must NOT be marked on the placeholder layout!
+            assert!(APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                app.config_pending && !app.perf.as_ref().unwrap().first_frame_marked()
+            }));
+            assert!(
+                !marks_path.exists()
+                    || !std::fs::read_to_string(&marks_path)
+                        .unwrap_or_default()
+                        .contains("first_frame="),
+                "first_frame must not fire on the placeholder layout"
+            );
+
+            // Release the delayed config read and verify `first_frame` fires ONLY after restore.
+            let t_release_us = crate::perf::now_us();
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref().is_some_and(|a| {
+                        !a.config_pending
+                            && a.visible_panes == 1
+                            && a.panes[0].path() == &restored_path
+                            && !a.panes[0].loading
+                    })
+                })
+            }));
+            let restored_pane0 = APP.with_borrow(|s| s.as_ref().unwrap().panes[0].hwnd());
+            invalidate_rect(restored_pane0, None);
+            // SAFETY: `restored_pane0` is our owned pane child window.
+            unsafe {
+                let _ = SendMessageW(restored_pane0, WM_PAINT, None, None);
+            }
+            assert!(APP.with_borrow(|s| {
+                s.as_ref()
+                    .is_some_and(|a| a.perf.as_ref().is_some_and(|p| p.first_frame_marked()))
+            }));
+
+            let content = std::fs::read_to_string(&marks_path).unwrap();
+            let first_frame_us: u128 = content
+                .lines()
+                .find_map(|l| l.strip_prefix("first_frame="))
+                .expect("first_frame mark must be written after restored pane paints")
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                first_frame_us >= t_release_us,
+                "first_frame ({first_frame_us}) must occur at or after delayed config release ({t_release_us})"
+            );
+
+            shutdown_main_window(main_win);
+        }
+
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 }

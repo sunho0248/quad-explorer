@@ -2,8 +2,10 @@
 //! navigation buttons, slow-network banner, and blit scrolling (docs/architecture.md §1, §2.2, §2.4).
 
 use qx_core::{
-    CancelToken, DeltaUpdate, Listing, PaneTabs, SortColumn, SortSpec, Tab, TypeToFind, View,
-    Watch, WidePath, watcher::WATCH_MAX_DELTA_NAMES,
+    CancelToken, ColumnWidths, DeltaUpdate, Listing, PaneTabs, SortColumn, SortSpec, Tab,
+    TypeToFind, View, Watch, WidePath,
+    config::{MAX_COL_WIDTH, MIN_COL_WIDTH},
+    watcher::WATCH_MAX_DELTA_NAMES,
 };
 use qx_win::fs::filetime_to_local_parts;
 use qx_win::text::equals_ignore_case;
@@ -22,6 +24,53 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::icons::{IconCache, RowIcon};
 use crate::theme::Theme;
+
+/// System-image-list icons a paint left to draw: `(list, index, x, y)`.
+type DeferredIcons = Vec<(qx_win::shell::SysImageList, i32, i32, i32)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called before each deferred icon draw, where `ImageList_Draw` may pump messages.
+    pub static BEFORE_ICON_DRAW: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// The end of a `Pane::paint` that must run with `APP` released: `ImageList_Draw` on the shell's
+/// system image list can pump COM messages, which re-enter our window procedures.
+pub struct PendingPaint {
+    back_buffer: BackBuffer,
+    clip: RECT,
+    icons: DeferredIcons,
+    w: i32,
+    h: i32,
+}
+
+impl PendingPaint {
+    /// Draws the deferred icons into the back buffer and presents it to `paint_dc`. Returns the
+    /// back buffer for `Pane::restore_back_buffer`.
+    pub fn finish(self, paint_dc: &PaintDc) -> BackBuffer {
+        let Self {
+            back_buffer,
+            clip,
+            icons,
+            w,
+            h,
+        } = self;
+        let dc = back_buffer.dc();
+        {
+            let _saved = dc.save();
+            dc.intersect_clip_rect(clip);
+            for (list, index, x, y) in icons {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_ICON_DRAW.get() {
+                    hook();
+                }
+                list.draw(dc, index, x, y);
+            }
+        }
+        paint_dc.present_from(dc, w, h);
+        back_buffer
+    }
+}
 
 /// Window class name for custom virtualized list panes.
 pub const PANE_CLASS_NAME: &str = "QxListPane";
@@ -121,6 +170,8 @@ pub enum PaneHit {
     Forward,
     Up,
     CancelSlow,
+    LoadDeferred,
+    ColumnDivider(SortColumn),
     Column(SortColumn),
     Row(usize),
     Empty,
@@ -195,6 +246,11 @@ pub struct Pane {
     pub pending_watch_full_refresh: bool,
     pub slow_connecting: bool,
     pub slow_server_label: Option<Vec<u16>>,
+    /// True when a restored network path was deferred at startup (§2.5) so startup never touches
+    /// the network; cleared on refresh, Load click, or navigation.
+    pub deferred_network: bool,
+    /// Per-pane logical (96-DPI) widths for Size, Modified, and Type columns.
+    pub column_widths: ColumnWidths,
     pub visible: bool,
     pub type_to_find: TypeToFind,
     pub active: bool,
@@ -307,6 +363,8 @@ impl Pane {
             pending_watch_full_refresh: false,
             slow_connecting: false,
             slow_server_label: None,
+            deferred_network: false,
+            column_widths: ColumnWidths::default(),
             visible: true,
             type_to_find: TypeToFind::default(),
             active,
@@ -383,6 +441,24 @@ impl Pane {
         self.full_repaint = true;
     }
 
+    /// Resets transient load, watch, delta, and generation state before replacing this pane's
+    /// tab set (late session restore, including deferred UNC tabs, or loading a folder set).
+    /// Advancing `generation` and `delta_seq` ensures no queued completion or watch event from an
+    /// earlier directory can populate the new tab or trigger I/O on a deferred network path.
+    pub fn reset_for_tab_replace(&mut self) {
+        self.cancel_load();
+        self.watch = None;
+        self.delta_in_flight = false;
+        self.delta_seq = self.delta_seq.wrapping_add(1);
+        self.pending_watch_names.clear();
+        self.pending_watch_full_refresh = false;
+        self.type_to_find.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.deferred_network = false;
+        self.last_painted_scroll_y = None;
+        self.full_repaint = true;
+    }
+
     /// Marks a new serialized delta-stat job as in flight for the current generation and returns
     /// its monotonic `delta_seq` token.
     pub fn begin_delta(&mut self) -> u64 {
@@ -454,8 +530,8 @@ impl Pane {
             tab.history.push(old);
         }
         tab.set_path(path);
-        tab.listing.clear();
-        tab.view.clear();
+        tab.listing = Listing::new();
+        tab.view = View::with_spec(tab.view.spec());
         tab.listing_loaded = false;
         tab.error_text = None;
         tab.scroll_y = 0;
@@ -465,6 +541,7 @@ impl Pane {
         tab.selection_anchor = None;
         self.loading = true;
         self.refresh_in_background = false;
+        self.deferred_network = false;
         self.last_painted_scroll_y = None;
         self.full_repaint = true;
         self.generation
@@ -482,6 +559,7 @@ impl Pane {
         self.generation = self.generation.wrapping_add(1);
         self.loading = true;
         self.refresh_in_background = self.tabs.active_tab().listing_loaded;
+        self.deferred_network = false;
         self.full_repaint = true;
         self.generation
     }
@@ -572,9 +650,8 @@ impl Pane {
         tab.listing_loaded = true;
         if was_streamed {
             let old_len = tab.listing.len();
-            tab.listing.extend_from_chunk(&chunk);
+            tab.listing.extend_from_final_chunk(&chunk);
             tab.view.append(&tab.listing, old_len);
-            tab.listing.shrink_to_fit();
         } else {
             tab.listing = chunk;
             tab.view = View::sorted(&tab.listing, tab.view.spec());
@@ -818,7 +895,76 @@ impl Pane {
         })
     }
 
-    /// Hit-tests `(x, y)` against tabs, nav buttons, cancel button, and file rows.
+    /// Computes the `[ Load ]` button rectangle when a restored network path is deferred at startup.
+    pub fn load_deferred_btn_rect(&self, theme: &Theme) -> Option<RECT> {
+        if !self.deferred_network {
+            return None;
+        }
+        let top = theme.header_height + theme.pad_x + theme.row_height + theme.pad_x;
+        let btn_w = qx_win::user::scale_for_dpi(84, theme.dpi);
+        let btn_h = qx_win::user::scale_for_dpi(26, theme.dpi);
+        Some(RECT {
+            left: theme.pad_x,
+            top,
+            right: (theme.pad_x + btn_w)
+                .min(self.client_w - theme.pad_x)
+                .max(theme.pad_x),
+            bottom: (top + btn_h).min(self.client_h),
+        })
+    }
+
+    /// Computes this pane's column layout using its own `column_widths` scaled to `theme.dpi`.
+    pub fn column_layout(&self, theme: &Theme) -> [ColumnRect; 4] {
+        column_layout_with_widths(self.client_w, theme, self.column_widths)
+    }
+
+    /// Updates a column's 96-DPI logical width from a header divider drag at client coordinate `x`.
+    pub fn drag_column_divider(&mut self, column: SortColumn, x: i32, theme: &Theme) -> bool {
+        let cols = self.column_layout(theme);
+        let col_rect = match column {
+            SortColumn::Size => cols[1],
+            SortColumn::Modified => cols[2],
+            SortColumn::Type => cols[3],
+            SortColumn::Name => return false,
+        };
+        let px = (col_rect.right - x).max(1);
+        let dpi = theme.dpi.max(96);
+        let logical = ((px as i64 * 96 + (dpi as i64 / 2)) / dpi as i64)
+            .clamp(i64::from(MIN_COL_WIDTH), i64::from(MAX_COL_WIDTH)) as u16;
+        let old = self.column_widths;
+        match column {
+            SortColumn::Size => self.column_widths.size = logical,
+            SortColumn::Modified => self.column_widths.modified = logical,
+            SortColumn::Type => self.column_widths.kind = logical,
+            SortColumn::Name => return false,
+        }
+        if self.column_widths != old {
+            self.full_repaint = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets `column` (or all columns) back to default widths.
+    pub fn reset_column_width(&mut self, column: SortColumn) -> bool {
+        let def = ColumnWidths::default();
+        let old = self.column_widths;
+        match column {
+            SortColumn::Size => self.column_widths.size = def.size,
+            SortColumn::Modified => self.column_widths.modified = def.modified,
+            SortColumn::Type => self.column_widths.kind = def.kind,
+            SortColumn::Name => self.column_widths = def,
+        }
+        if self.column_widths != old {
+            self.full_repaint = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hit-tests `(x, y)` against tabs, nav buttons, cancel/load buttons, column headers/dividers, and file rows.
     pub fn hit_test(&self, x: i32, y: i32, theme: &Theme) -> PaneHit {
         if y < theme.tab_bar_height {
             let (tabs, new_btn) = self.tab_layout(theme);
@@ -853,7 +999,14 @@ impl Pane {
         }
 
         if y < theme.header_height {
-            return column_layout(self.client_w, theme)
+            let cols = self.column_layout(theme);
+            let grab = qx_win::user::scale_for_dpi(4, theme.dpi).max(3);
+            for col in &cols[1..] {
+                if (x - col.hit_left).abs() <= grab {
+                    return PaneHit::ColumnDivider(col.column);
+                }
+            }
+            return cols
                 .iter()
                 .find(|c| x >= c.hit_left && x < c.hit_right)
                 .map_or(PaneHit::Empty, |c| PaneHit::Column(c.column));
@@ -865,6 +1018,12 @@ impl Pane {
             return PaneHit::CancelSlow;
         }
 
+        if let Some(load_rc) = self.load_deferred_btn_rect(theme)
+            && rect_contains(load_rc, x, y)
+        {
+            return PaneHit::LoadDeferred;
+        }
+
         if let Some(row) = self.hit_test_row(y, theme) {
             PaneHit::Row(row)
         } else {
@@ -874,7 +1033,11 @@ impl Pane {
 
     /// Maps a client-area y coordinate to a row index if it falls on an existing item.
     pub fn hit_test_row(&self, y: i32, theme: &Theme) -> Option<usize> {
-        if y < theme.header_height || self.view().is_empty() || self.slow_connecting {
+        if y < theme.header_height
+            || self.view().is_empty()
+            || self.slow_connecting
+            || self.deferred_network
+        {
             return None;
         }
         let rel = (y - theme.header_height) as i64 + self.scroll_y() as i64;
@@ -1073,7 +1236,7 @@ impl Pane {
         if y + theme.row_height <= theme.header_height || y >= self.client_h {
             return None;
         }
-        let [name_col, ..] = column_layout(self.client_w, theme);
+        let [name_col, ..] = self.column_layout(theme);
         let left = name_col.left + theme.icon_size + theme.pad_x / 2;
         let right = name_col
             .right
@@ -1150,16 +1313,18 @@ impl Pane {
         self.select_row(row, theme)
     }
 
-    /// Renders this pane via its GDI back buffer, using blit scrolling when only `scroll_y` changed.
-    pub fn paint(&mut self, theme: &Theme, icons: &mut IconCache) {
+    /// Renders this pane into its GDI back buffer, using blit scrolling when only `scroll_y`
+    /// changed. Returns the frame to present (`None`: nothing to present). The caller begins and
+    /// ends the paint and calls `PendingPaint::finish` with `APP` released (`BeginPaint`,
+    /// `EndPaint` and the deferred `ImageList_Draw`s may send or pump messages), then hands the
+    /// buffer back with `restore_back_buffer`.
+    #[must_use]
+    pub fn paint(&mut self, theme: &Theme, icons: &mut IconCache) -> Option<PendingPaint> {
         let hwnd = self.hwnd();
-        let Ok(paint_dc) = PaintDc::begin(hwnd) else {
-            return;
-        };
         let w = self.client_w;
         let h = self.client_h;
         if w <= 0 || h <= 0 {
-            return;
+            return None;
         }
 
         let resized = match &mut self.back_buffer {
@@ -1169,7 +1334,7 @@ impl Pane {
                     self.back_buffer = Some(bb);
                     true
                 }
-                Err(_) => return,
+                Err(_) => return None,
             },
         };
         if resized {
@@ -1177,9 +1342,9 @@ impl Pane {
             self.last_painted_scroll_y = None;
         }
 
-        let Some(bb) = self.back_buffer.as_ref() else {
-            return;
-        };
+        let bb = self.back_buffer.as_ref()?;
+        let mut deferred = DeferredIcons::new();
+        let mut clip = RECT::default();
         let dc = bb.dc();
         let list_top = theme.header_height.min(h);
         let list_h = (h - list_top).max(0);
@@ -1189,6 +1354,7 @@ impl Pane {
         let delta = self.last_painted_scroll_y.map(|prev| scroll_y - prev);
         let can_blit_scroll = !self.full_repaint
             && !self.slow_connecting
+            && !self.deferred_network
             && tab.error_text.is_none()
             && !tab.view.is_empty()
             && list_h > 0
@@ -1213,7 +1379,8 @@ impl Pane {
                     bottom: list_top + up,
                 }
             };
-            self.paint_rows_in_strip(dc, theme, list_top, strip, icons);
+            self.paint_rows_in_strip(dc, theme, list_top, strip, icons, &mut deferred);
+            clip = strip;
             #[cfg(test)]
             {
                 self.last_paint_was_blit = true;
@@ -1228,12 +1395,24 @@ impl Pane {
                 right: w,
                 bottom: h,
             };
-            if self.slow_connecting || tab.error_text.is_some() || tab.view.is_empty() {
+            if self.slow_connecting
+                || self.deferred_network
+                || tab.error_text.is_some()
+                || tab.view.is_empty()
+            {
                 self.paint_status_body(dc, theme, list_rect);
             } else {
-                self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons);
+                self.paint_rows_in_strip(dc, theme, list_top, list_rect, icons, &mut deferred);
+                clip = list_rect;
             }
             if self.drop_highlight == Some(None) && list_rect.bottom > list_rect.top + 4 {
+                // Deferred icons are drawn later: keep them inside this border.
+                clip = RECT {
+                    left: clip.left + 1,
+                    top: clip.top + 1,
+                    right: clip.right - 1,
+                    bottom: clip.bottom - 1,
+                };
                 let _p = dc.select(&theme.active_border_pen);
                 dc.draw_line(
                     list_rect.left,
@@ -1269,7 +1448,23 @@ impl Pane {
         self.last_painted_scroll_y = Some(scroll_y);
         self.full_repaint = false;
 
-        paint_dc.present_from(dc, w, h);
+        Some(PendingPaint {
+            back_buffer: self.back_buffer.take()?,
+            clip,
+            icons: deferred,
+            w,
+            h,
+        })
+    }
+
+    /// Hands back the buffer from `PendingPaint::finish`. Returns `false` (dropping it) when a
+    /// paint nested inside `finish` already made a newer one: the caller should repaint.
+    pub fn restore_back_buffer(&mut self, bb: BackBuffer) -> bool {
+        if self.back_buffer.is_some() {
+            return false;
+        }
+        self.back_buffer = Some(bb);
+        true
     }
 
     fn paint_tab_bar(&self, dc: &MemDc, theme: &Theme, w: i32) {
@@ -1478,6 +1673,37 @@ impl Pane {
                 dc.set_text_color(theme.header_text_color);
                 dc.draw_text_utf16(cx, cy, btn_rc, &cancel_buf[..n]);
             }
+        } else if self.deferred_network {
+            let mut msg = Vec::with_capacity(96);
+            msg.extend("Network folder not loaded at startup: ".encode_utf16());
+            msg.extend_from_slice(&tab.path_display);
+            dc.set_text_color(theme.muted_text_color);
+            dc.draw_text_utf16(text_rc.left, text_rc.top, text_rc, &msg);
+
+            if let Some(btn_rc) = self.load_deferred_btn_rect(theme) {
+                dc.fill_rect(btn_rc, &theme.btn_bg_brush);
+                let _p = dc.select(&theme.active_border_pen);
+                dc.draw_line(btn_rc.left, btn_rc.top, btn_rc.right, btn_rc.top);
+                dc.draw_line(
+                    btn_rc.left,
+                    btn_rc.bottom - 1,
+                    btn_rc.right,
+                    btn_rc.bottom - 1,
+                );
+                dc.draw_line(btn_rc.left, btn_rc.top, btn_rc.left, btn_rc.bottom);
+                dc.draw_line(
+                    btn_rc.right - 1,
+                    btn_rc.top,
+                    btn_rc.right - 1,
+                    btn_rc.bottom,
+                );
+                let mut load_buf = [0u16; 16];
+                let n = copy_ascii_utf16(b"Load", &mut load_buf);
+                let cx = btn_rc.left + ((btn_rc.right - btn_rc.left - 30) / 2).max(4);
+                let cy = btn_rc.top + ((btn_rc.bottom - btn_rc.top - 14) / 2).max(2);
+                dc.set_text_color(theme.header_text_color);
+                dc.draw_text_utf16(cx, cy, btn_rc, &load_buf[..n]);
+            }
         } else if let Some(ref err) = tab.error_text {
             dc.set_text_color(theme.error_text_color);
             dc.draw_text_utf16(text_rc.left, text_rc.top, text_rc, err);
@@ -1506,7 +1732,7 @@ impl Pane {
         let _pen = dc.select(&theme.border_pen);
         let spec = self.sort_spec();
         let text_y = rc.top + ((theme.col_header_height - theme.icon_size) / 2).max(1);
-        for col in column_layout(w, theme) {
+        for col in self.column_layout(theme) {
             let mut buf = [0u16; 24];
             let mut n = copy_ascii_utf16(column_label(col.column).as_bytes(), &mut buf);
             if spec.column == col.column && n + 2 <= buf.len() {
@@ -1541,6 +1767,7 @@ impl Pane {
         list_top: i32,
         strip: RECT,
         icons: &mut IconCache,
+        deferred: &mut DeferredIcons,
     ) {
         if strip.right <= strip.left || strip.bottom <= strip.top {
             return;
@@ -1563,7 +1790,7 @@ impl Pane {
         let last_row = ((last_px / row_h) as usize + 1).min(row_count);
 
         let w = self.client_w;
-        let [name_col, size_col, date_col, type_col] = column_layout(w, theme);
+        let [name_col, size_col, date_col, type_col] = self.column_layout(theme);
         let name_left = name_col.left + theme.icon_size + theme.pad_x / 2;
         let mut full_path: Vec<u16> = Vec::new();
 
@@ -1616,7 +1843,7 @@ impl Pane {
             let path_arg = per_file_icon_path(tab, name, entry.attrs, &mut full_path);
             let icon_y = y + (row_h - theme.icon_size) / 2;
             match icons.row_icon(name, entry.attrs, path_arg) {
-                RowIcon::System(list, index) => list.draw(dc, index, name_col.left, icon_y),
+                RowIcon::System(list, index) => deferred.push((list, index, name_col.left, icon_y)),
                 RowIcon::File(icon) => icon.draw(dc, name_col.left, icon_y, theme.icon_size),
                 RowIcon::None => {}
             }
@@ -1696,15 +1923,23 @@ pub struct ColumnRect {
     pub hit_right: i32,
 }
 
-/// Column order and widths: Name fills, then Size (right-aligned), Modified, Type.
-pub fn column_layout(client_w: i32, theme: &Theme) -> [ColumnRect; 4] {
+/// Column order and widths using per-pane logical 96-DPI column widths scaled to `theme.dpi`.
+pub fn column_layout_with_widths(
+    client_w: i32,
+    theme: &Theme,
+    widths: ColumnWidths,
+) -> [ColumnRect; 4] {
+    let w = widths.clamped();
+    let col_size_w = qx_win::user::scale_for_dpi(i32::from(w.size), theme.dpi);
+    let col_date_w = qx_win::user::scale_for_dpi(i32::from(w.modified), theme.dpi);
+    let col_type_w = qx_win::user::scale_for_dpi(i32::from(w.kind), theme.dpi);
     let pad = theme.pad_x;
     let type_right = (client_w - pad).max(0);
-    let type_left = (type_right - theme.col_type_w).max(0);
+    let type_left = (type_right - col_type_w).max(0);
     let date_right = (type_left - pad).max(0);
-    let date_left = (date_right - theme.col_date_w).max(0);
+    let date_left = (date_right - col_date_w).max(0);
     let size_right = (date_left - pad * 2).max(0);
-    let size_left = (size_right - theme.col_size_w).max(0);
+    let size_left = (size_right - col_size_w).max(0);
     let name_left = pad;
     let name_right = (size_left - pad).max(name_left);
     let half = pad / 2;

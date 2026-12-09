@@ -76,6 +76,8 @@ enum Phase {
 pub struct Probe {
     out: PathBuf,
     nav_target: Option<PathBuf>,
+    expect_path: Option<qx_core::WidePath>,
+    expect_panes: Option<usize>,
     /// 0 for the start folder, 1 for the `QX_PERF_NAV` navigation.
     nav_round: u8,
     tab_script: bool,
@@ -210,9 +212,16 @@ impl Probe {
     /// Returns a probe only when `QX_PERF_OUT` is set.
     pub fn from_env() -> Option<Self> {
         let out = PathBuf::from(std::env::var_os("QX_PERF_OUT")?);
+        let expect_path = std::env::var_os("QX_PERF_EXPECT_PATH")
+            .and_then(|v| qx_core::WidePath::from_os_str(&v).ok());
+        let expect_panes = std::env::var("QX_PERF_EXPECT_PANES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
         Some(Self {
             out,
             nav_target: std::env::var_os("QX_PERF_NAV").map(PathBuf::from),
+            expect_path,
+            expect_panes,
             nav_round: 0,
             tab_script: std::env::var("QX_PERF_SCRIPT").as_deref() == Ok("tab_switch"),
             scroll: std::env::var("QX_PERF_SCROLL").as_deref() == Ok("1"),
@@ -233,6 +242,90 @@ impl Probe {
             keys_finishing: false,
             key_ms: Vec::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn new_for_b1_test(
+        out: PathBuf,
+        expect_path: Option<qx_core::WidePath>,
+        expect_panes: Option<usize>,
+    ) -> Self {
+        Self {
+            out,
+            nav_target: None,
+            expect_path,
+            expect_panes,
+            nav_round: 0,
+            tab_script: false,
+            scroll: false,
+            first_frame: false,
+            rows_marked: false,
+            complete_marked: false,
+            phase: Phase::Loading,
+            switches: 0,
+            frames: 0,
+            last_frame: None,
+            intervals: Vec::new(),
+            churn_dir: None,
+            churn_cycles: 0,
+            nav_seen: false,
+            settle_timer: None,
+            keys_enabled: false,
+            keys: None,
+            keys_finishing: false,
+            key_ms: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when the painted layout and pane 0 path match the expected restored
+    /// session target (or when no explicit expectation was configured).
+    pub fn matches_expected_start(
+        &self,
+        visible_panes: usize,
+        pane0_path: &qx_core::WidePath,
+    ) -> bool {
+        if let Some(expected_n) = self.expect_panes
+            && visible_panes != expected_n
+        {
+            return false;
+        }
+        if let Some(ref expected) = self.expect_path {
+            fn trim_sep(s: &[u16]) -> &[u16] {
+                if s.len() > 3 && s.last().copied() == Some(b'\\' as u16) {
+                    &s[..s.len() - 1]
+                } else {
+                    s
+                }
+            }
+            let a = expected.display_utf16();
+            let b = pane0_path.display_utf16();
+            let a = trim_sep(&a);
+            let b = trim_sep(&b);
+            if a.len() != b.len() {
+                return false;
+            }
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let lx = if (b'A' as u16..=b'Z' as u16).contains(&x) {
+                    x + 32
+                } else {
+                    x
+                };
+                let ly = if (b'A' as u16..=b'Z' as u16).contains(&y) {
+                    y + 32
+                } else {
+                    y
+                };
+                if lx != ly {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn first_frame_marked(&self) -> bool {
+        self.first_frame
     }
 
     fn write(&self, line: &str) {
@@ -317,7 +410,7 @@ impl Probe {
         loading: bool,
         all_visible_complete: bool,
     ) -> Option<Action> {
-        if !self.first_frame {
+        if !self.first_frame && (first_pane || self.expect_path.is_none()) {
             self.first_frame = true;
             qx_win::user::dwm_flush(); // the compositor has run once with this frame (§1.1)
             self.mark("first_frame");

@@ -53,6 +53,11 @@ enum Job {
         screen_y: i32,
         plain_paths: Vec<WideCString>,
     },
+    #[cfg(feature = "soak")]
+    ExerciseContextMenu {
+        plain_paths: Vec<WideCString>,
+        done: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 /// Shell reply. `Icon` (HICON) and the image list are process-wide handles, so they may cross
@@ -260,6 +265,14 @@ fn shell_loop(shared: &Shared, tx: &mpsc::Sender<Reply>, wake: &Wake) {
                 idle_since = Instant::now();
                 continue;
             }
+            #[cfg(feature = "soak")]
+            Job::ExerciseContextMenu { plain_paths, done } => {
+                let _ = qx_win::shell_ops::exercise_windows_context_menu(&plain_paths);
+                done.store(true, Ordering::Release);
+                wake();
+                idle_since = Instant::now();
+                continue;
+            }
         };
         if tx.send(reply).is_err() {
             return;
@@ -456,6 +469,24 @@ impl IconCache {
             screen_y,
             plain_paths,
         });
+    }
+
+    /// Non-interactive Windows shell context menu exercise on `"qx-shell"` for `--soak-windows-menu`.
+    #[cfg(feature = "soak")]
+    pub fn exercise_context_menu(
+        &mut self,
+        plain_paths: Vec<WideCString>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if plain_paths.is_empty() {
+            done.store(true, Ordering::Release);
+            return done;
+        }
+        self.submit(Job::ExerciseContextMenu {
+            plain_paths,
+            done: Arc::clone(&done),
+        });
+        done
     }
 
     /// Moves shell replies into the caches. Returns `true` if anything new can be drawn.

@@ -326,6 +326,16 @@ impl OwnedWindow {
         }
     }
 
+    pub fn show_maximized(&self) {
+        // SAFETY: `self.hwnd` is valid.
+        unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+            );
+        }
+    }
+
     pub fn set_visible(&self, visible: bool) {
         // SAFETY: `self.hwnd` is valid.
         unsafe {
@@ -773,6 +783,24 @@ pub fn run_modal_dialog_loop(dialog_hwnd: HWND, done: &std::cell::Cell<bool>) {
     }
 }
 
+/// The `WNDPROC` registered for `hwnd`'s window class: for a control subclassed with
+/// `subclass_window`, the control's own procedure. Lets a subclass forward a message without
+/// looking up its saved procedure in application state.
+pub fn class_window_proc(hwnd: HWND) -> WNDPROC {
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_WNDPROC, GetClassLongPtrW};
+    // SAFETY: `hwnd` is a window handle; `GetClassLongPtrW` returns 0 on failure.
+    let raw = unsafe { GetClassLongPtrW(hwnd, GCLP_WNDPROC) };
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: a non-zero `GCLP_WNDPROC` is the class's window procedure.
+    Some(unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(
+            raw,
+        )
+    })
+}
+
 /// Forwards a message to a saved original `WNDPROC`.
 ///
 /// # Safety
@@ -803,6 +831,17 @@ pub fn set_window_bounds(hwnd: HWND, rc: RECT) {
     };
 }
 
+/// Shows `hwnd` maximized.
+pub fn show_window_maximized(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid window handle.
+    unsafe {
+        let _ = ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+        );
+    }
+}
+
 /// Checks a radio item inside the menu bar attached to `hwnd` (searches submenus by command ID).
 pub fn check_window_menu_radio(hwnd: HWND, first_id: u32, last_id: u32, check_id: u32) {
     // SAFETY: `GetMenu` returns a non-owning reference to the window's menu bar.
@@ -811,6 +850,27 @@ pub fn check_window_menu_radio(hwnd: HWND, first_id: u32, last_id: u32, check_id
         if !hmenu.is_invalid() {
             let _ = CheckMenuRadioItem(hmenu, first_id, last_id, check_id, MF_BYCOMMAND.0);
         }
+    }
+}
+
+/// Reads the display text of a menu command ID attached to `hwnd` (test helper).
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn menu_item_text_by_command(hwnd: HWND, cmd_id: u32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetMenuStringW;
+    // SAFETY: `GetMenu` returns a non-owning menu bar handle; `GetMenuStringW` writes into our
+    // bounded UTF-16 buffer and returns the length in code units (or 0 if not found).
+    unsafe {
+        let hmenu = GetMenu(hwnd);
+        if hmenu.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetMenuStringW(hmenu, cmd_id, Some(&mut buf), MF_BYCOMMAND);
+        if len <= 0 {
+            return None;
+        }
+        let n = (len as usize).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
     }
 }
 
@@ -853,6 +913,13 @@ pub fn enable_window(hwnd: HWND, enable: bool) {
 pub fn set_foreground_window(hwnd: HWND) {
     // SAFETY: `SetForegroundWindow` has no memory-safety preconditions.
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
+}
+
+/// Returns the current foreground top-level window, if any.
+pub fn get_foreground_window() -> Option<HWND> {
+    // SAFETY: `GetForegroundWindow` takes no arguments and returns null if none.
+    let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    (!h.is_invalid()).then_some(h)
 }
 
 /// Shows a standard Yes/No confirmation `MessageBoxW` with No as the default button.
@@ -984,6 +1051,107 @@ pub const fn lparam_point(lp: LPARAM) -> POINT {
 #[inline]
 pub const fn wparam_wheel_delta(wp: WPARAM) -> i16 {
     ((wp.0 >> 16) & 0xFFFF) as u16 as i16
+}
+
+/// Replaces a top-level window's menu bar atomically without leaking the previous `HMENU`.
+///
+/// The newly attached `Menu` is marked owned by the window; any detached previous `Menu` is
+/// immediately destroyed via `Drop`.
+pub fn replace_window_menu(
+    hwnd: HWND,
+    current: &mut Option<Menu>,
+    mut next: Menu,
+) -> Result<(), WinError> {
+    // SAFETY: `hwnd` and `next.as_raw()` are valid handles.
+    unsafe { SetMenu(hwnd, Some(next.as_raw())) }.map_err(|e| WinError::from_windows(&e))?;
+    next.mark_owned_by_window();
+    if let Some(mut old) = current.replace(next) {
+        old.mark_detached_from_window();
+        drop(old);
+    }
+    // SAFETY: `hwnd` is a valid top-level window.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DrawMenuBar(hwnd) };
+    Ok(())
+}
+
+/// Normal (restored) window bounds and maximize state queried from `GetWindowPlacement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacementInfo {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+/// Queries the normal (restored) screen rectangle and maximized state of `hwnd`.
+pub fn get_window_placement_info(hwnd: HWND) -> Option<WindowPlacementInfo> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    };
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` is a valid window and `wp.length` is initialized.
+    unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
+    let rc = wp.rcNormalPosition;
+    let width = rc.right - rc.left;
+    let height = rc.bottom - rc.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(WindowPlacementInfo {
+        left: rc.left,
+        top: rc.top,
+        width,
+        height,
+        maximized: wp.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+    })
+}
+
+/// Clamps a saved window rectangle onto the nearest attached monitor's work area so a window saved
+/// on a disconnected monitor never opens off-screen.
+pub fn clamp_window_rect_to_monitor(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    let w = width.clamp(320, 8192);
+    let h = height.clamp(240, 8192);
+    let rc = RECT {
+        left,
+        top,
+        right: left.saturating_add(w),
+        bottom: top.saturating_add(h),
+    };
+    // SAFETY: `rc` is a valid stack `RECT`.
+    let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return (left, top, w, h);
+    }
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hmon` is valid and `mi.cbSize` is initialized.
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return (left, top, w, h);
+    }
+    let work = mi.rcWork;
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(240);
+    let clamped_w = w.min(work_w);
+    let clamped_h = h.min(work_h);
+    let max_left = (work.right - clamped_w).max(work.left);
+    let max_top = (work.bottom - clamped_h).max(work.top);
+    let clamped_left = left.clamp(work.left, max_left);
+    let clamped_top = top.clamp(work.top, max_top);
+    (clamped_left, clamped_top, clamped_w, clamped_h)
 }
 
 /// Standard blocking Win32 message loop (`GetMessageW` sleeps with 0% CPU when idle).

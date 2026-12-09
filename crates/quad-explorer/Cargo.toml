@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 test-hooks = ["qx-core/test-hooks", "qx-win/test-helpers"]
+soak = []
 
 [dependencies]
 log.workspace = true

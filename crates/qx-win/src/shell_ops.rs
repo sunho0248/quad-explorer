@@ -1457,6 +1457,73 @@ pub fn show_windows_context_menu(
     Ok(invoked)
 }
 
+/// Non-interactive Windows context menu exercise for soak testing (`--windows-menu`, §3.3 & §4.6):
+/// runs `SHParseDisplayName -> SHBindToParent -> GetUIObjectOf(IContextMenu) -> QueryContextMenu`,
+/// drops all COM objects and the `Menu`, and calls `CoFreeUnusedLibrariesEx`, without blocking in
+/// `TrackPopupMenuEx`.
+pub fn exercise_windows_context_menu(plain_paths: &[WideCString]) -> Result<(), WinError> {
+    if plain_paths.is_empty() {
+        return Ok(());
+    }
+    {
+        let mut pidls: Vec<Pidl> = Vec::with_capacity(plain_paths.len());
+        for p in plain_paths {
+            let mut raw_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            // SAFETY: `p` is validated NUL-terminated UTF-16; returned PIDL is wrapped in `Pidl`.
+            unsafe { SHParseDisplayName(p.as_pcwstr(), None, &mut raw_pidl, 0, None) }
+                .map_err(|e| WinError::from_windows(&e))?;
+            // SAFETY: `SHParseDisplayName` allocated `raw_pidl` with `CoTaskMemAlloc`.
+            let Some(pidl) = (unsafe { Pidl::from_raw(raw_pidl.cast::<c_void>()) }) else {
+                return Ok(());
+            };
+            pidls.push(pidl);
+        }
+
+        let mut first_child: *mut ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: `pidls[0]` is a valid full PIDL; `first_child` points inside `pidls[0]`.
+        let parent_folder: IShellFolder = unsafe {
+            SHBindToParent(
+                pidls[0].as_ptr().cast::<ITEMIDLIST>(),
+                Some(&mut first_child),
+            )
+        }
+        .map_err(|e| WinError::from_windows(&e))?;
+
+        let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(pidls.len());
+        child_ptrs.push(first_child.cast_const());
+        for pidl in pidls.iter().skip(1) {
+            // SAFETY: `pidl` is a valid full PIDL; `ILFindLastID` returns a pointer inside it.
+            let last = unsafe { ILFindLastID(pidl.as_ptr().cast::<ITEMIDLIST>()) };
+            if !last.is_null() {
+                child_ptrs.push(last.cast_const());
+            }
+        }
+
+        // SAFETY: `parent_folder` and `child_ptrs` are valid on this STA thread.
+        let cm: IContextMenu =
+            unsafe { parent_folder.GetUIObjectOf(HWND::default(), &child_ptrs, None) }
+                .map_err(|e| WinError::from_windows(&e))?;
+        let menu = Menu::new_popup()?;
+        const ID_FIRST: u32 = 1;
+        const ID_LAST: u32 = 0x7FFF;
+        // SAFETY: `menu` is valid; `cm` populates commands in `ID_FIRST..=ID_LAST`.
+        let hr = unsafe {
+            cm.QueryContextMenu(
+                menu.as_raw(),
+                0,
+                ID_FIRST,
+                ID_LAST,
+                CMF_NORMAL | CMF_EXPLORE,
+            )
+        };
+        if hr.is_err() {
+            return Err(WinError(hr.0 as u32));
+        }
+    }
+    free_unused_com_libraries();
+    Ok(())
+}
+
 /// Test-only helper: permanently deletes a recycled `$R...` item (and its paired `$I...` metadata
 /// file in `$Recycle.Bin`) created during an integration test so tests leave the Recycle Bin clean.
 #[cfg(any(test, feature = "test-helpers"))]
