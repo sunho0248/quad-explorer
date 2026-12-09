@@ -8237,7 +8237,15 @@ mod tests {
                 ));
                 let sel: IUIAutomationSelectionItemPattern =
                     row2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+                let main_hwnd_w = HWND(main_hwnd_raw as *mut core::ffi::c_void);
+                let owns_foreground = || {
+                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_w
+                };
+                // Bracket Select and `CurrentHasKeyboardFocus` with immediate foreground checks:
+                // Windows removes keyboard focus if another app takes the foreground mid-test.
+                let fg_before_select = owns_foreground();
                 sel.Select()?;
+                let fg_after_select = owns_foreground();
                 let selection: IUIAutomationSelectionPattern =
                     list.GetCurrentPatternAs(UIA_SelectionPatternId)?;
                 let current = selection.GetCurrentSelection()?;
@@ -8245,17 +8253,15 @@ mod tests {
                     "selected:{}",
                     txt(current.GetElement(0)?.CurrentName()?)
                 ));
-                out.push(format!(
-                    "row2_has_focus:{}",
-                    row2.CurrentHasKeyboardFocus()?.as_bool()
-                ));
+                let row2_has_focus = row2.CurrentHasKeyboardFocus()?.as_bool();
+                let fg_after_row_focus = owns_foreground();
+                out.push(format!("row2_has_focus:{row2_has_focus}"));
+                if fg_before_select && fg_after_select && fg_after_row_focus {
+                    out.push("select_foreground_held:true".into());
+                }
                 // `GetFocusedElement()` queries the single desktop-wide foreground window. Check
                 // foreground ownership immediately before and immediately after the lookup so an
                 // unrelated foreground window can neither fail the call nor be checked as our row.
-                let main_hwnd_w = HWND(main_hwnd_raw as *mut core::ffi::c_void);
-                let owns_foreground = || {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_w
-                };
                 if owns_foreground() {
                     let focused_res = uia.GetFocusedElement().and_then(|e| e.CurrentName());
                     if owns_foreground() {
@@ -8282,12 +8288,22 @@ mod tests {
         });
         let mut provider_focused: Option<String> = None;
         let mut focused_after_select = false;
+        let mut fg_at_pane_focus = false;
         let mut checked_focus = false;
+        let main_hwnd_ui = main_win.hwnd();
+        let ui_owns_foreground = || {
+            // SAFETY: `GetForegroundWindow` has no preconditions.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == main_hwnd_ui
+            }
+        };
         while !client.is_finished() {
             pump_pending_messages();
             if !checked_focus && rx_selected.try_recv().is_ok() {
                 checked_focus = true;
+                let fg_before_check = ui_owns_foreground();
                 focused_after_select = qx_win::user::get_focus() == Some(pane_hwnd_w);
+                fg_at_pane_focus = fg_before_check && ui_owns_foreground();
                 let root = APP.with_borrow(|s| {
                     s.as_ref()
                         .and_then(|a| a.panes[0].uia.as_ref().map(qx_win::uia::UiaRoot::handle))
@@ -8347,12 +8363,17 @@ mod tests {
                 .is_some_and(|n| n.starts_with("file10.txt")),
             "provider GetFocus() must return the selected row, got {provider_focused:?}"
         );
-        if focused_before {
-            assert!(
-                focused_after_select,
-                "selecting a row via UIA must keep keyboard focus on the pane"
-            );
+        // Windows removes keyboard focus when another app takes the foreground on an interactive
+        // desktop; assert pane and row focus retention only when our window owned the foreground
+        // right before and right after Select (always true in CI).
+        if focused_before && find("select_foreground_held:") == "select_foreground_held:true" {
             assert_eq!(find("row2_has_focus:"), "row2_has_focus:true", "{out:?}");
+            if fg_at_pane_focus {
+                assert!(
+                    focused_after_select,
+                    "selecting a row via UIA must keep keyboard focus on the pane"
+                );
+            }
         }
         // `IUIAutomation::GetFocusedElement()` queries the single desktop-wide foreground window,
         // which Windows Foreground Lock Timeout prevents a background test from stealing on an
