@@ -119,3 +119,10 @@ jobs:
           name: perf-report
           path: target/qx-perf/perf-report.md
           if-no-files-found: warn
+
+  deny:
+    name: Dependency policy (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
