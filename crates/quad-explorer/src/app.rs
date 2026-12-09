@@ -8254,10 +8254,14 @@ mod tests {
                     "row2_has_focus:{}",
                     row2.CurrentHasKeyboardFocus()?.as_bool()
                 ));
-                out.push(format!(
-                    "focused:{}",
-                    txt(uia.GetFocusedElement()?.CurrentName()?)
-                ));
+                // `GetFocusedElement()` queries the single desktop-wide foreground window. Only
+                // run it when our window actually owns the foreground, so an unrelated foreground
+                // element on an interactive desktop cannot fail a background run.
+                if foreground_before
+                    && let Ok(name) = uia.GetFocusedElement().and_then(|e| e.CurrentName())
+                {
+                    out.push(format!("focused:{}", txt(name)));
+                }
                 // Pause before sorting so the UI thread can query our live provider's
                 // `IRawElementProviderFragmentRoot::GetFocus()` directly.
                 let _ = tx_selected.send(());
@@ -8344,7 +8348,11 @@ mod tests {
                 .is_some_and(|n| n.starts_with("file10.txt")),
             "provider GetFocus() must return the selected row, got {provider_focused:?}"
         );
-        if focused_before && focused_after_select {
+        if focused_before {
+            assert!(
+                focused_after_select,
+                "selecting a row via UIA must keep keyboard focus on the pane"
+            );
             assert_eq!(find("row2_has_focus:"), "row2_has_focus:true", "{out:?}");
         }
         // `IUIAutomation::GetFocusedElement()` queries the single desktop-wide foreground window,
@@ -10817,15 +10825,19 @@ mod tests {
     }
 
     /// The file-op worker's wake for a conflict prompt is dispatched while `APP` is borrowed and
-    /// nothing wakes the UI again: the deferred drain still shows and answers the prompt, and any
-    /// work deferred while the modal prompt pumps waits for a second drain after it (never nesting).
+    /// nothing wakes the UI again: the deferred drain still shows and answers the prompt for both
+    /// `Skip` (preserving original bytes) and `Overwrite` (replacing with new bytes), and any work
+    /// deferred while the modal prompt pumps waits for a second drain after it (never nesting).
     #[test]
     fn deferred_file_op_prompt_is_shown_answered_and_never_nests_drains() {
+        use qx_core::file_ops::ConflictChoice;
         thread_local! {
             static PROMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
             static MAIN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+            static CHOICE: std::cell::Cell<ConflictChoice> =
+                const { std::cell::Cell::new(ConflictChoice::Skip) };
         }
-        fn overwrite_after_pumping(prompt: &FileOpPrompt) -> PromptReply {
+        fn answer_after_pumping(prompt: &FileOpPrompt) -> PromptReply {
             assert!(matches!(prompt, FileOpPrompt::Conflict { .. }));
             PROMPTS.set(PROMPTS.get() + 1);
             let main = HWND(MAIN.get() as *mut core::ffi::c_void);
@@ -10841,7 +10853,7 @@ mod tests {
                 "a second drain started inside the modal prompt"
             );
             PromptReply::Conflict(qx_core::file_ops::ConflictDecision {
-                choice: qx_core::file_ops::ConflictChoice::Overwrite,
+                choice: CHOICE.get(),
                 apply_to_all: false,
             })
         }
@@ -10857,57 +10869,70 @@ mod tests {
         let wp_src = WidePath::from_os_str(src.as_os_str()).unwrap();
         let wp_dst = WidePath::from_os_str(dst.as_os_str()).unwrap();
         let before = qx_win::LiveCounters::snapshot();
-        let main_win = create_main_window(
-            StartupConfig {
-                layout: LayoutMode::TwoSideBySide,
-                paths: vec![wp_src.clone(), wp_dst.clone()],
-                ..StartupConfig::default()
-            },
-            false,
-        )
-        .unwrap();
-        assert!(wait_until(Duration::from_secs(5), || {
-            APP.with_borrow(|s| {
-                s.as_ref()
-                    .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
-            })
-        }));
-        MAIN.set(main_win.hwnd().0 as isize);
-        PROMPTS.set(0);
-        DRAINS.set((0, 0, 0));
-        ANSWER_PROMPT.set(Some(overwrite_after_pumping));
 
-        submit_file_op(FileOpRequest::Copy {
-            items: vec![(wp_src, "a.txt".encode_utf16().collect())],
-            dst_dir: wp_dst,
-        });
-        let wakes = dispatch_while_app_borrowed(
-            main_win.hwnd(),
-            WM_APP_FILEOP,
-            || {},
-            Duration::from_millis(500),
-        );
-        assert!(wakes > 0, "the worker never woke the UI");
-        assert_eq!(PROMPTS.get(), 0, "nothing may run while APP is borrowed");
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), wakes);
+        for (choice, expected_bytes) in [
+            (ConflictChoice::Skip, b"old".as_slice()),
+            (ConflictChoice::Overwrite, b"new".as_slice()),
+        ] {
+            std::fs::write(dst.join("a.txt"), b"old").unwrap();
+            let main_win = create_main_window(
+                StartupConfig {
+                    layout: LayoutMode::TwoSideBySide,
+                    paths: vec![wp_src.clone(), wp_dst.clone()],
+                    ..StartupConfig::default()
+                },
+                false,
+            )
+            .unwrap();
+            assert!(wait_until(Duration::from_secs(5), || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .is_some_and(|a| a.panes.iter().all(|p| !p.loading))
+                })
+            }));
+            MAIN.set(main_win.hwnd().0 as isize);
+            CHOICE.set(choice);
+            PROMPTS.set(0);
+            DRAINS.set((0, 0, 0));
+            ANSWER_PROMPT.set(Some(answer_after_pumping));
 
-        assert!(
-            wait_until(Duration::from_secs(10), || {
-                APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
-                    && DRAINS.get().0 >= 2
-                    && DRAINS.get().1 == 0
-            }),
-            "the deferred prompt was never shown, or the follow-up drain never ran"
-        );
-        assert_eq!(PROMPTS.get(), 1);
-        let (_, depth, max) = DRAINS.get();
-        assert_eq!((depth, max), (0, 1), "drains must never nest");
-        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"new");
-        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
-        ANSWER_PROMPT.set(None);
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+            submit_file_op(FileOpRequest::Copy {
+                items: vec![(wp_src.clone(), "a.txt".encode_utf16().collect())],
+                dst_dir: wp_dst.clone(),
+            });
+            let wakes = dispatch_while_app_borrowed(
+                main_win.hwnd(),
+                WM_APP_FILEOP,
+                || {},
+                Duration::from_millis(500),
+            );
+            assert!(wakes > 0, "the worker never woke the UI ({choice:?})");
+            assert_eq!(PROMPTS.get(), 0, "nothing may run while APP is borrowed");
+            assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), wakes);
+
+            assert!(
+                wait_until(Duration::from_secs(10), || {
+                    APP.with_borrow(|s| s.as_ref().is_some_and(|a| a.file_op_completions >= 1))
+                        && DRAINS.get().0 >= 2
+                        && DRAINS.get().1 == 0
+                }),
+                "the deferred prompt was never shown, or the follow-up drain never ran ({choice:?})"
+            );
+            assert_eq!(PROMPTS.get(), 1);
+            let (_, depth, max) = DRAINS.get();
+            assert_eq!((depth, max), (0, 1), "drains must never nest");
+            assert_eq!(
+                std::fs::read(dst.join("a.txt")).unwrap(),
+                expected_bytes,
+                "unexpected destination bytes after {choice:?}"
+            );
+            assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+
+            ANSWER_PROMPT.set(None);
+            shutdown_main_window(main_win);
+            qx_win::uia::disconnect_all();
+            assert_eq!(qx_win::LiveCounters::snapshot(), before);
+        }
     }
 
     /// The startup config load completes while `APP` is borrowed and its only wake is dispatched
@@ -11141,105 +11166,117 @@ mod tests {
         .unwrap()
     }
 
+    fn with_gesture_window(tag: &str, f: impl FnOnce(&TempDir, &TempDir, HWND, HWND, HWND)) {
+        let before = qx_win::LiveCounters::snapshot();
+        let (src, dst, main_win, main, p0, p1) = two_pane_gesture_window(tag);
+        f(&src, &dst, main, p0, p1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
     /// Splitter, column-divider, and internal file drags whose button-up is dropped under an `APP`
     /// borrow all cancel as the borrow ends: capture is released, dragged sizes stay put, drop
     /// highlights clear, and late moves/button-ups neither resize nor commit a drop.
     #[test]
     fn drag_with_button_up_dropped_while_app_borrowed_is_cancelled() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (src, dst, main_win, main, p0, p1) = two_pane_gesture_window("qx-busy-drag");
 
         // 1. Column-divider drag.
-        let (dx, dy) = size_divider_of(0);
-        let start_widths = widths_of(0);
-        send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 40, dy));
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
-        assert_eq!(capture_holder(), p0);
-        let dragged_widths = widths_of(0);
-        assert_ne!(dragged_widths, start_widths, "the drag widened the column");
-        drop_button_up_then_late_input(p0, lp_xy(dx - 40, dy), lp_xy(dx - 90, dy), || {
-            APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
+        with_gesture_window("qx-busy-col", |_, _, _, p0, _| {
+            let (dx, dy) = size_divider_of(0);
+            let start_widths = widths_of(0);
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
+            send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 40, dy));
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_some()));
+            assert_eq!(capture_holder(), p0);
+            let dragged_widths = widths_of(0);
+            assert_ne!(dragged_widths, start_widths, "the drag widened the column");
+            drop_button_up_then_late_input(p0, lp_xy(dx - 40, dy), lp_xy(dx - 90, dy), || {
+                APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none())
+            });
+            assert_eq!(
+                widths_of(0),
+                dragged_widths,
+                "a move after the cancelled drag resized a column"
+            );
         });
-        assert_eq!(
-            widths_of(0),
-            dragged_widths,
-            "a move after the cancelled drag resized a column"
-        );
 
         // 2. Splitter drag.
-        let (sx, sy, w) = vertical_splitter_point();
-        send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
-        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
-        assert_eq!(capture_holder(), main);
-        let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
-        assert!(split < 0.4, "the drag moved the splitter (got {split})");
-        drop_button_up_then_late_input(main, lp_xy(w * 3 / 10, sy), lp_xy(w * 7 / 10, sy), || {
-            APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none())
+        with_gesture_window("qx-busy-split", |_, _, main, _, _| {
+            let (sx, sy, w) = vertical_splitter_point();
+            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy));
+            send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_some()));
+            assert_eq!(capture_holder(), main);
+            let split = APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+            assert!(split < 0.4, "the drag moved the splitter (got {split})");
+            drop_button_up_then_late_input(
+                main,
+                lp_xy(w * 3 / 10, sy),
+                lp_xy(w * 7 / 10, sy),
+                || APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()),
+            );
+            assert_eq!(
+                APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
+                split,
+                "a move after the cancelled drag resized the panes (30% -> 70%)"
+            );
         });
-        assert_eq!(
-            APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x),
-            split,
-            "a move after the cancelled drag resized the panes (30% -> 70%)"
-        );
 
         // 3. Internal file drag over pane 1's `sub` folder.
-        let (y0, y1) = (row0_y_of(0), row0_y_of(1));
-        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
-        let highlights = || {
-            APP.with_borrow(|s| {
+        with_gesture_window("qx-busy-filedrag", |src, dst, _, p0, p1| {
+            let (y0, y1) = (row0_y_of(0), row0_y_of(1));
+            let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+            let highlights = || {
+                APP.with_borrow(|s| {
+                    s.as_ref()
+                        .unwrap()
+                        .panes
+                        .iter()
+                        .map(|p| p.drop_highlight)
+                        .collect::<Vec<_>>()
+                })
+            };
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
+            send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+            assert!(APP.with_borrow(|s| {
                 s.as_ref()
                     .unwrap()
-                    .panes
-                    .iter()
-                    .map(|p| p.drop_highlight)
-                    .collect::<Vec<_>>()
-            })
-        };
-        send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0));
-        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
-        assert!(APP.with_borrow(|s| {
-            s.as_ref()
-                .unwrap()
-                .drag
-                .as_ref()
-                .is_some_and(|d| d.active && d.target_dir.is_some())
-        }));
-        assert_eq!(
-            highlights()[1],
-            Some(Some(0)),
-            "pane 1's folder is the drop target"
-        );
-        assert_eq!(capture_holder(), p0);
-        DROPS_COMMITTED.set(0);
-        let at_sub = lp_xy(over_sub.x, over_sub.y);
-        drop_button_up_then_late_input(p0, at_sub, at_sub, || {
-            APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.target_dir.is_some())
+            }));
+            assert_eq!(
+                highlights()[1],
+                Some(Some(0)),
+                "pane 1's folder is the drop target"
+            );
+            assert_eq!(capture_holder(), p0);
+            DROPS_COMMITTED.set(0);
+            let at_sub = lp_xy(over_sub.x, over_sub.y);
+            drop_button_up_then_late_input(p0, at_sub, at_sub, || {
+                APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none())
+            });
+            assert_eq!(DROPS_COMMITTED.get(), 0, "a late button-up queued the drop");
+            assert!(
+                highlights().iter().all(Option::is_none),
+                "drop target left highlighted"
+            );
+            send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
+            assert!(
+                highlights().iter().all(Option::is_none),
+                "a move updated a drop target"
+            );
+            assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+            wait_until(Duration::from_millis(300), || false);
+            assert_eq!(
+                std::fs::read_dir(&src.0).unwrap().count(),
+                2,
+                "a drop was committed"
+            );
+            assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
         });
-        assert_eq!(DROPS_COMMITTED.get(), 0, "a late button-up queued the drop");
-        assert!(
-            highlights().iter().all(Option::is_none),
-            "drop target left highlighted"
-        );
-        send(p0, WM_MOUSEMOVE, 0, lp_xy(over_sub.x, over_sub.y + 1));
-        assert!(
-            highlights().iter().all(Option::is_none),
-            "a move updated a drop target"
-        );
-        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-        wait_until(Duration::from_millis(300), || false);
-        assert_eq!(
-            std::fs::read_dir(&src.0).unwrap().count(),
-            2,
-            "a drop was committed"
-        );
-        assert_eq!(std::fs::read_dir(dst.0.join("sub")).unwrap().count(), 0);
-
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
     /// Capture moving from one gesture to a new one ends only the old gesture: a column drag
@@ -11378,90 +11415,91 @@ mod tests {
     #[test]
     fn drag_ended_or_cancelled_while_taking_capture_keeps_no_capture() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = qx_win::LiveCounters::snapshot();
-        let (_src, _dst, main_win, main, p0, p1) = two_pane_gesture_window("qx-cap-ended");
-        let (dx, dy) = size_divider_of(0);
-        let (sx, sy, w) = vertical_splitter_point();
-        let (y0, y1) = (row0_y_of(0), row0_y_of(1));
-        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
 
         for borrow_app in [true, false] {
             let expected_reentrant = usize::from(borrow_app);
+            let mode = if borrow_app { "busy" } else { "normal" };
 
             // Column-divider drag.
-            let start_widths = widths_of(0);
-            start_gesture_with_button_up_during_capture(p0, borrow_app, || {
-                send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy))
+            with_gesture_window(&format!("qx-{mode}-colcap"), |_, _, _, p0, _| {
+                let (dx, dy) = size_divider_of(0);
+                let start_widths = widths_of(0);
+                start_gesture_with_button_up_during_capture(p0, borrow_app, || {
+                    send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy))
+                });
+                assert_ne!(
+                    capture_holder(),
+                    p0,
+                    "the pane kept capture for a column drag (borrow_app={borrow_app})"
+                );
+                assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
+                send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 60, dy));
+                send(p0, WM_LBUTTONUP, 0, lp_xy(dx - 60, dy));
+                assert_eq!(
+                    widths_of(0),
+                    start_widths,
+                    "input after the column drag resized a column (borrow_app={borrow_app})"
+                );
+                assert_ne!(capture_holder(), p0);
+                assert_eq!(
+                    REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                    expected_reentrant
+                );
             });
-            assert_ne!(
-                capture_holder(),
-                p0,
-                "the pane kept capture for a column drag (borrow_app={borrow_app})"
-            );
-            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
-            send(p0, WM_MOUSEMOVE, 1, lp_xy(dx - 60, dy));
-            send(p0, WM_LBUTTONUP, 0, lp_xy(dx - 60, dy));
-            assert_eq!(
-                widths_of(0),
-                start_widths,
-                "input after the column drag resized a column (borrow_app={borrow_app})"
-            );
-            assert_ne!(capture_holder(), p0);
-            assert_eq!(
-                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
-                expected_reentrant
-            );
 
             // Splitter drag.
-            let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
-            let start_split = split();
-            start_gesture_with_button_up_during_capture(main, borrow_app, || {
-                send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+            with_gesture_window(&format!("qx-{mode}-splitcap"), |_, _, main, _, _| {
+                let (sx, sy, w) = vertical_splitter_point();
+                let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+                let start_split = split();
+                start_gesture_with_button_up_during_capture(main, borrow_app, || {
+                    send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+                });
+                assert_ne!(
+                    capture_holder(),
+                    main,
+                    "the main window kept capture for a splitter drag (borrow_app={borrow_app})"
+                );
+                assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
+                send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+                send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+                assert_eq!(
+                    split(),
+                    start_split,
+                    "input after the splitter drag moved the splitter (borrow_app={borrow_app})"
+                );
+                assert_ne!(capture_holder(), main);
+                assert_eq!(
+                    REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                    expected_reentrant
+                );
             });
-            assert_ne!(
-                capture_holder(),
-                main,
-                "the main window kept capture for a splitter drag (borrow_app={borrow_app})"
-            );
-            assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
-            send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
-            send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
-            assert_eq!(
-                split(),
-                start_split,
-                "input after the splitter drag moved the splitter (borrow_app={borrow_app})"
-            );
-            assert_ne!(capture_holder(), main);
-            assert_eq!(
-                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
-                expected_reentrant
-            );
 
             // Internal file drag.
-            DROPS_COMMITTED.set(0);
-            start_gesture_with_button_up_during_capture(p0, borrow_app, || {
-                send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
+            with_gesture_window(&format!("qx-{mode}-filecap"), |_, _, _, p0, p1| {
+                let (y0, y1) = (row0_y_of(0), row0_y_of(1));
+                let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+                DROPS_COMMITTED.set(0);
+                start_gesture_with_button_up_during_capture(p0, borrow_app, || {
+                    send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
+                });
+                assert_ne!(
+                    capture_holder(),
+                    p0,
+                    "the pane kept capture for a file drag (borrow_app={borrow_app})"
+                );
+                assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+                send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+                send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
+                assert_ne!(capture_holder(), p0);
+                assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+                assert_eq!(DROPS_COMMITTED.get(), 0);
+                assert_eq!(
+                    REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
+                    expected_reentrant
+                );
             });
-            assert_ne!(
-                capture_holder(),
-                p0,
-                "the pane kept capture for a file drag (borrow_app={borrow_app})"
-            );
-            assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-            send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
-            send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
-            assert_ne!(capture_holder(), p0);
-            assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
-            assert_eq!(DROPS_COMMITTED.get(), 0);
-            assert_eq!(
-                REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed),
-                expected_reentrant
-            );
         }
-
-        shutdown_main_window(main_win);
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
     /// Capture that moves, while `APP` is borrowed, from a dragging pane to a separate top-level
@@ -12938,6 +12976,8 @@ mod tests {
             assert!(saved.existed, "first-run close must create session.toml");
             assert_eq!(saved.value.panes[0].tabs[0].path, path_a);
             assert_no_temp_files(&cfg_dir.0);
+            qx_win::uia::disconnect_all();
+            assert_eq!(qx_win::LiveCounters::snapshot(), before);
         }
 
         // (b) Another instance creates session.toml before our shutdown check/inspection.
@@ -12986,9 +13026,9 @@ mod tests {
                  (between_inspection_and_rename = {between_inspection_and_rename})"
             );
             assert_no_temp_files(&cfg_dir.0);
+            qx_win::uia::disconnect_all();
+            assert_eq!(qx_win::LiveCounters::snapshot(), before);
         }
-        qx_win::uia::disconnect_all();
-        assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
     #[test]
