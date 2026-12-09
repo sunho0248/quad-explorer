@@ -526,7 +526,7 @@ fn cancel_gestures(main_hwnd: HWND) {
     // A cancel ends every gesture, one still taking capture included.
     let _ = DEFERRED.try_with(|d| d.gesture_live.set(0));
     cancel_internal_drag();
-    release_gesture_capture();
+    release_gesture_capture(None);
     if splitter.is_some() && is_live_window(main_hwnd) {
         invalidate_rect(main_hwnd, None);
     }
@@ -558,11 +558,18 @@ fn edit_gesture_start(msg: u32) -> Option<u64> {
     matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK).then(start_gesture)
 }
 
-/// Takes mouse capture for a gesture; `hwnd` keeps it only if the gesture survives the call.
-fn begin_gesture_capture(hwnd: HWND) {
-    let generation = start_gesture();
+/// Takes mouse capture for gesture `id`; `hwnd` keeps it only if `id` is still live before and
+/// after `SetCapture`.
+fn begin_gesture_capture(hwnd: HWND, id: u64) {
+    let live = id != 0
+        && DEFERRED
+            .try_with(|d| d.gesture_live.get() == id)
+            .unwrap_or(false);
+    if !live {
+        return;
+    }
     set_capture(hwnd);
-    settle_gesture_capture(hwnd, generation);
+    settle_gesture_capture(hwnd, id);
 }
 
 /// A new gesture generation, taken before the gesture takes capture.
@@ -578,25 +585,32 @@ fn start_gesture() -> u64 {
 }
 
 /// After `hwnd` took capture for gesture `id`. Taking capture calls the previous owner's
-/// window procedure, where an older gesture may end (that ends only the older one) or this
-/// one may be cancelled (a button-up dropped under a borrow, consumed as the borrow ends).
-/// While `id` is still the live gesture, `hwnd` is recorded as its owner; if `id` itself was
-/// cancelled, the capture `hwnd` holds is given back.
+/// window procedure, where an older gesture may end (ending only the older id) or this one may
+/// end or be cancelled (a normal or dropped button-up). While `id` is still the live gesture,
+/// `hwnd` is recorded as its owner; if `id` is no longer live (and no newer live gesture has
+/// already settled capture on `hwnd`), the capture `hwnd` holds is given back.
 fn settle_gesture_capture(hwnd: HWND, id: u64) {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     // SAFETY: `GetCapture` has no preconditions.
     if unsafe { GetCapture() } != hwnd {
         return;
     }
-    let live = DEFERRED
-        .try_with(|d| d.gesture_live.get() == id)
-        .unwrap_or(false);
-    if live {
-        let _ = DEFERRED.try_with(|d| {
-            d.gesture_capture.set(hwnd.0 as isize);
-            d.gesture_capture_id.set(id);
-        });
-    } else {
+    let release = DEFERRED
+        .try_with(|d| {
+            let live = d.gesture_live.get();
+            if id != 0 && live == id {
+                d.gesture_capture.set(hwnd.0 as isize);
+                d.gesture_capture_id.set(id);
+                false
+            } else {
+                let owned_by_live = live != 0
+                    && d.gesture_capture.get() == hwnd.0 as isize
+                    && d.gesture_capture_id.get() == live;
+                !owned_by_live
+            }
+        })
+        .unwrap_or(true);
+    if release {
         release_capture();
     }
 }
@@ -606,22 +620,37 @@ fn forget_gesture_capture(hwnd: HWND) {
     let _ = DEFERRED.try_with(|d| {
         if d.gesture_capture.get() == hwnd.0 as isize {
             d.gesture_capture.set(0);
+            d.gesture_capture_id.set(0);
         }
     });
 }
 
-/// Ends the gesture that owns capture: invalidates only that gesture's id, and releases
-/// capture only while the window that took it still holds it, never another window's (a
-/// dialog or other top-level window on this thread included).
-fn release_gesture_capture() {
+/// Ends gesture `id` (or any settled gesture when `None`, during a cancel): invalidates `id`
+/// while it is still the live gesture (including while capture acquisition is still in progress,
+/// so `settle_gesture_capture` gives capture back), and releases capture only while the window
+/// that took it for that gesture still holds it — never another window's (a dialog or other
+/// top-level window on this thread included).
+fn release_gesture_capture(id: Option<u64>) {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     let owner = DEFERRED
-        .try_with(|d| {
-            let id = d.gesture_capture_id.take();
-            if id != 0 && d.gesture_live.get() == id {
-                d.gesture_live.set(0);
+        .try_with(|d| match id {
+            Some(0) => 0,
+            Some(id) => {
+                if d.gesture_live.get() == id {
+                    d.gesture_live.set(0);
+                }
+                if d.gesture_capture_id.get() == id {
+                    d.gesture_capture_id.set(0);
+                    d.gesture_capture.take()
+                } else {
+                    0
+                }
             }
-            d.gesture_capture.take()
+            None => {
+                d.gesture_live.set(0);
+                d.gesture_capture_id.set(0);
+                d.gesture_capture.take()
+            }
         })
         .unwrap_or(0);
     // SAFETY: `GetCapture` has no preconditions.
@@ -761,6 +790,7 @@ struct ClipboardItems {
 
 /// Active non-OLE internal drag between panes (docs/architecture.md §3).
 struct InternalDrag {
+    gesture_id: u64,
     src_pane_idx: usize,
     src_pane_id: usize,
     src_path: WidePath,
@@ -962,9 +992,9 @@ struct App {
     /// Set while the permanent-delete confirmation for the head operation is open, so a nested
     /// message loop never dispatches later operations ahead of it.
     confirm_open: bool,
-    dragging_splitter: Option<SplitterAxis>,
+    dragging_splitter: Option<(SplitterAxis, u64)>,
     hover_splitter: Option<SplitterAxis>,
-    dragging_col: Option<(usize, SortColumn)>,
+    dragging_col: Option<(usize, SortColumn, u64)>,
     client_w: i32,
     client_h: i32,
     cursor_we: SharedCursor,
@@ -3813,9 +3843,9 @@ fn clear_all_drop_highlights(app: &mut App) -> Vec<HWND> {
 }
 
 fn cancel_internal_drag() {
-    let (was_dragging, dirty) = APP.with_borrow_mut(|slot| {
+    let (gesture_id, dirty) = APP.with_borrow_mut(|slot| {
         let Some(app) = slot.as_mut() else {
-            return (false, Vec::new());
+            return (None, Vec::new());
         };
         let drag = app.drag.take();
         if let Some(ref d) = drag
@@ -3824,10 +3854,10 @@ fn cancel_internal_drag() {
             app.cancel_pending_capture(cid);
         }
         let dirty = clear_all_drop_highlights(app);
-        (drag.is_some(), dirty)
+        (drag.map(|d| d.gesture_id), dirty)
     });
-    if was_dragging {
-        release_gesture_capture();
+    if let Some(id) = gesture_id {
+        release_gesture_capture(Some(id));
         for h in dirty {
             invalidate_rect(h, None);
         }
@@ -3954,6 +3984,7 @@ fn finish_internal_drag() {
     let outcome = APP.with_borrow_mut(|slot| {
         let app = slot.as_mut()?;
         let drag = app.drag.take()?;
+        let gesture_id = drag.gesture_id;
         let mut dirty = clear_all_drop_highlights(app);
         let mut sync = None;
 
@@ -4007,11 +4038,11 @@ fn finish_internal_drag() {
                 dirty.push(pane.hwnd());
             }
         }
-        Some((dirty, sync))
+        Some((gesture_id, dirty, sync))
     });
 
-    if let Some((dirty, sync)) = outcome {
-        release_gesture_capture();
+    if let Some((gesture_id, dirty, sync)) = outcome {
+        release_gesture_capture(Some(gesture_id));
         if let Some(s) = sync {
             s.apply();
         }
@@ -4813,7 +4844,9 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 };
                 paint_dc.fill_rect(full, &app.theme.splitter_brush);
 
-                if let Some(active_axis) = app.dragging_splitter.or(app.hover_splitter) {
+                if let Some(active_axis) =
+                    app.dragging_splitter.map(|(a, _)| a).or(app.hover_splitter)
+                {
                     let geom = app.layout.compute(
                         app.client_w,
                         app.pane_area_height(),
@@ -4845,7 +4878,10 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if hit_code == HTCLIENT {
                 let cursor = APP.with_borrow(|slot| {
                     let app = slot.as_ref()?;
-                    let axis = app.dragging_splitter.or(app.hover_splitter)?;
+                    let axis = app
+                        .dragging_splitter
+                        .map(|(a, _)| a)
+                        .or(app.hover_splitter)?;
                     Some(match axis {
                         SplitterAxis::Vertical => app.cursor_we,
                         SplitterAxis::Horizontal => app.cursor_ns,
@@ -4869,7 +4905,7 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let Some(app) = slot.as_mut() else {
                     return (false, false);
                 };
-                if let Some(axis) = app.dragging_splitter {
+                if let Some((axis, _)) = app.dragging_splitter {
                     app.user_interacted = true;
                     app.layout.drag_splitter(
                         axis,
@@ -4918,26 +4954,22 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 handle_banner_click(hit);
                 return LRESULT(0);
             }
-            let started = APP.with_borrow_mut(|slot| {
-                let Some(app) = slot.as_mut() else {
-                    return false;
-                };
-                if let Some(axis) = app.layout.hit_test_splitter(
+            let gesture = APP.with_borrow_mut(|slot| {
+                let app = slot.as_mut()?;
+                let axis = app.layout.hit_test_splitter(
                     pt.x,
                     pt.y,
                     app.client_w,
                     app.pane_area_height(),
                     app.theme.splitter_px,
-                ) {
-                    app.user_interacted = true;
-                    app.dragging_splitter = Some(axis);
-                    true
-                } else {
-                    false
-                }
+                )?;
+                app.user_interacted = true;
+                let id = start_gesture();
+                app.dragging_splitter = Some((axis, id));
+                Some(id)
             });
-            if started {
-                begin_gesture_capture(hwnd);
+            if let Some(id) = gesture {
+                begin_gesture_capture(hwnd, id);
                 invalidate_rect(hwnd, None);
             }
             LRESULT(0)
@@ -4974,13 +5006,13 @@ extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if take_pending_gesture_cancel() {
                 return LRESULT(0);
             }
-            let was_dragging = APP.with_borrow_mut(|slot| {
+            let ended = APP.with_borrow_mut(|slot| {
                 slot.as_mut()
                     .and_then(|app| app.dragging_splitter.take())
-                    .is_some()
+                    .map(|(_, id)| id)
             });
-            if was_dragging {
-                release_gesture_capture();
+            if let Some(id) = ended {
+                release_gesture_capture(Some(id));
                 invalidate_rect(hwnd, None);
             }
             LRESULT(0)
@@ -5468,7 +5500,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let pane_idx = app.panes.iter().position(|p| p.hwnd() == hwnd)?;
                 let pane = &mut app.panes[pane_idx];
                 let hit = pane.hit_test(pt.x, pt.y, &app.theme);
-                let mut start_drag = false;
+                let mut gesture = None;
                 let sync = match hit {
                     PaneHit::Row(row) => {
                         let already_multi = !ctrl
@@ -5486,7 +5518,9 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         };
                         let items = pane.selected_entry_names();
                         if !items.is_empty() {
+                            let id = start_gesture();
                             app.drag = Some(InternalDrag {
+                                gesture_id: id,
                                 src_pane_idx: pane_idx,
                                 src_pane_id: pane.id,
                                 src_path: pane.path().clone(),
@@ -5503,27 +5537,28 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                                 target_dir: None,
                                 is_copy: false,
                             });
-                            start_drag = true;
+                            gesture = Some(id);
                         }
                         s
                     }
                     PaneHit::ColumnDivider(col) => {
-                        app.dragging_col = Some((pane_idx, col));
-                        start_drag = true;
+                        let id = start_gesture();
+                        app.dragging_col = Some((pane_idx, col, id));
+                        gesture = Some(id);
                         None
                     }
                     PaneHit::Empty => pane.select_row(None, &app.theme),
                     _ => None,
                 };
-                Some((main_hwnd, pane.id, pane_idx, hit, sync, start_drag))
+                Some((main_hwnd, pane.id, pane_idx, hit, sync, gesture))
             });
             set_focus(hwnd);
-            if let Some((parent, id, pane_idx, hit, sync, start_drag)) = click {
+            if let Some((parent, id, pane_idx, hit, sync, gesture)) = click {
                 if let Some(s) = sync {
                     s.apply();
                 }
-                if start_drag {
-                    begin_gesture_capture(hwnd);
+                if let Some(g) = gesture {
+                    begin_gesture_capture(hwnd, g);
                 }
                 let mut payload = NmPaneActivated {
                     hdr: NMHDR {
@@ -5592,7 +5627,7 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let Some(app) = slot.as_mut() else {
                     return false;
                 };
-                if let Some((pane_idx, col)) = app.dragging_col {
+                if let Some((pane_idx, col, _)) = app.dragging_col {
                     app.user_interacted = true;
                     if let Some(pane) = app.panes.get_mut(pane_idx)
                         && pane.drag_column_divider(col, pt.x, &app.theme)
@@ -5618,11 +5653,13 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if take_pending_gesture_cancel() {
                 return LRESULT(0);
             }
-            let was_col_drag = APP.with_borrow_mut(|slot| {
-                slot.as_mut().and_then(|a| a.dragging_col.take()).is_some()
+            let ended_col = APP.with_borrow_mut(|slot| {
+                slot.as_mut()
+                    .and_then(|a| a.dragging_col.take())
+                    .map(|(_, _, id)| id)
             });
-            if was_col_drag {
-                release_gesture_capture();
+            if let Some(id) = ended_col {
+                release_gesture_capture(Some(id));
                 return LRESULT(0);
             }
             finish_internal_drag();
@@ -5633,16 +5670,24 @@ extern "system" fn list_pane_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             forget_gesture_capture(hwnd);
             // Only this pane's own gesture ends: capture may be moving to a new gesture that
             // another pane has just started.
-            let own_drag = APP
+            let (ended_col, own_drag) = APP
                 .with_borrow_mut(|slot| {
                     let a = slot.as_mut()?;
                     let idx = a.panes.iter().position(|p| p.hwnd() == hwnd)?;
-                    if a.dragging_col.is_some_and(|(i, _)| i == idx) {
-                        a.dragging_col = None;
-                    }
-                    Some(a.drag.as_ref().is_some_and(|d| d.src_pane_idx == idx))
+                    let ended_col = if a.dragging_col.is_some_and(|(i, _, _)| i == idx) {
+                        a.dragging_col.take().map(|(_, _, id)| id)
+                    } else {
+                        None
+                    };
+                    Some((
+                        ended_col,
+                        a.drag.as_ref().is_some_and(|d| d.src_pane_idx == idx),
+                    ))
                 })
-                .unwrap_or(false);
+                .unwrap_or((None, false));
+            if let Some(id) = ended_col {
+                release_gesture_capture(Some(id));
+            }
             if own_drag {
                 cancel_internal_drag();
             }
@@ -8847,6 +8892,7 @@ mod tests {
             };
             let screen = client_to_screen(p1, center);
             app.drag = Some(InternalDrag {
+                gesture_id: 0,
                 src_pane_idx: 0,
                 src_pane_id: app.panes[0].id,
                 src_path: wp_a.clone(),
@@ -11147,7 +11193,7 @@ mod tests {
         send(p1, WM_LBUTTONDOWN, 1, lp_xy(x1, y1));
         assert_eq!(capture_holder(), p1);
         send(p0, WM_LBUTTONDOWN, 1, lp_xy(dx, dy));
-        assert!(app(&|a| a.dragging_col.is_some_and(|(i, _)| i == 0)));
+        assert!(app(&|a| a.dragging_col.is_some_and(|(i, _, _)| i == 0)));
         assert_eq!(
             capture_holder(),
             p0,
@@ -11164,12 +11210,15 @@ mod tests {
     }
 
     thread_local! {
-        /// The window a capture thief drops a button-up on when it loses capture (0: disarmed).
-        static THIEF_TARGET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        /// `(target_hwnd, borrow_app)`: the window a capture thief delivers a button-up to when
+        /// it loses capture (0: disarmed), and whether `APP` is borrowed during that delivery.
+        static THIEF_TARGET: std::cell::Cell<(isize, bool)> =
+            const { std::cell::Cell::new((0, false)) };
     }
 
     /// The previous capture owner's procedure: losing capture, it delivers a button-up to the
-    /// gesture window while `APP` is borrowed, so the gesture is cancelled inside `SetCapture`.
+    /// gesture window (under an `APP` borrow when `borrow_app` is true, or normally with `APP`
+    /// free), so the gesture ends inside `SetCapture`.
     unsafe extern "system" fn capture_thief_proc(
         hwnd: HWND,
         msg: u32,
@@ -11177,10 +11226,14 @@ mod tests {
         lp: LPARAM,
     ) -> LRESULT {
         if msg == WM_CAPTURECHANGED {
-            let target = THIEF_TARGET.replace(0);
+            let (target, borrow_app) = THIEF_TARGET.replace((0, false));
             if target != 0 {
                 let target = HWND(target as *mut core::ffi::c_void);
-                APP.with_borrow_mut(|_| send(target, WM_LBUTTONUP, 0, LPARAM(0)));
+                if borrow_app {
+                    APP.with_borrow_mut(|_| send(target, WM_LBUTTONUP, 0, LPARAM(0)));
+                } else {
+                    send(target, WM_LBUTTONUP, 0, LPARAM(0));
+                }
             }
         }
         // SAFETY: default handling for our own test window.
@@ -11188,8 +11241,13 @@ mod tests {
     }
 
     /// Runs `start` (a button-down on `target`) while a separate top-level window holds capture
-    /// and cancels the gesture as `target` takes capture from it.
-    fn start_gesture_with_cancel_during_capture(target: HWND, start: impl FnOnce()) {
+    /// and delivers a button-up to `target` (dropped under a borrow when `borrow_app`, or normal
+    /// with `APP` free) as `target` takes capture from it.
+    fn start_gesture_with_button_up_during_capture(
+        target: HWND,
+        borrow_app: bool,
+        start: impl FnOnce(),
+    ) {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
         use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
         let class = WideCString::new("STATIC").unwrap();
@@ -11212,10 +11270,10 @@ mod tests {
             let _ = qx_win::user::subclass_window(thief.hwnd(), capture_thief_proc, 0);
             SetCapture(thief.hwnd());
         }
-        THIEF_TARGET.set(target.0 as isize);
+        THIEF_TARGET.set((target.0 as isize, borrow_app));
         start();
         assert_eq!(
-            THIEF_TARGET.get(),
+            THIEF_TARGET.get().0,
             0,
             "taking capture did not reach the old owner"
         );
@@ -11233,20 +11291,11 @@ mod tests {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = qx_win::LiveCounters::snapshot();
         let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-busy-colcap");
-        let (x, y) = APP.with_borrow(|s| {
-            let app = s.as_ref().unwrap();
-            let pane = &app.panes[0];
-            let y = (app.theme.nav_bottom + app.theme.header_height) / 2;
-            let x = (0..pane.client_w)
-                .find(|&x| {
-                    pane.hit_test(x, y, &app.theme) == PaneHit::ColumnDivider(SortColumn::Size)
-                })
-                .expect("a Size column divider");
-            (x, y)
+        let (x, y) = size_divider_of(0);
+        let start = widths_of(0);
+        start_gesture_with_button_up_during_capture(p0, true, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
         });
-        let widths = || APP.with_borrow(|s| s.as_ref().unwrap().panes[0].column_widths);
-        let start = widths();
-        start_gesture_with_cancel_during_capture(p0, || send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y)));
         assert_ne!(
             capture_holder(),
             p0,
@@ -11256,7 +11305,7 @@ mod tests {
         send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
         send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
         assert_eq!(
-            widths(),
+            widths_of(0),
             start,
             "input after the cancelled drag resized a column"
         );
@@ -11267,31 +11316,49 @@ mod tests {
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
     }
 
-    /// The same for a splitter drag on the main window.
+    /// A column-divider drag ended by a normal button-up (with `APP` free) during `SetCapture`:
+    /// `settle_gesture_capture` sees its gesture id is no longer live and releases capture, so
+    /// neither immediately nor after a second button-up does the pane keep capture.
+    #[test]
+    fn column_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, _) = two_pane_gesture_window("qx-normal-colcap");
+        let (x, y) = size_divider_of(0);
+        let start = widths_of(0);
+        start_gesture_with_button_up_during_capture(p0, false, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(x, y))
+        });
+        assert_ne!(
+            capture_holder(),
+            p0,
+            "the pane kept capture for an ended drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_col.is_none()));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(x - 60, y));
+        send(p0, WM_LBUTTONUP, 0, lp_xy(x - 60, y));
+        assert_eq!(
+            widths_of(0),
+            start,
+            "input after the ended drag resized a column"
+        );
+        assert_ne!(capture_holder(), p0);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same dropped-button-up case for a splitter drag on the main window.
     #[test]
     fn splitter_drag_cancelled_while_taking_capture_keeps_no_capture() {
         let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = qx_win::LiveCounters::snapshot();
         let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-busy-splitcap");
-        let (sx, sy, w) = APP.with_borrow(|s| {
-            let app = s.as_ref().unwrap();
-            let geom =
-                app.layout
-                    .compute(app.client_w, app.pane_area_height(), app.theme.splitter_px);
-            let vs = geom
-                .splitters
-                .iter()
-                .find(|sp| sp.axis == SplitterAxis::Vertical)
-                .unwrap();
-            (
-                (vs.rect.left + vs.rect.right) / 2,
-                vs.rect.top + 10,
-                app.client_w,
-            )
-        });
+        let (sx, sy, w) = vertical_splitter_point();
         let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
         let start = split();
-        start_gesture_with_cancel_during_capture(main, || {
+        start_gesture_with_button_up_during_capture(main, true, || {
             send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
         });
         assert_ne!(
@@ -11309,6 +11376,76 @@ mod tests {
         );
         assert_ne!(capture_holder(), main);
         assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 1);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same normal-button-up case (with `APP` free) for a splitter drag on the main window.
+    #[test]
+    fn splitter_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, main, _, _) = two_pane_gesture_window("qx-normal-splitcap");
+        let (sx, sy, w) = vertical_splitter_point();
+        let split = || APP.with_borrow(|s| s.as_ref().unwrap().layout.split_x);
+        let start = split();
+        start_gesture_with_button_up_during_capture(main, false, || {
+            send(main, WM_LBUTTONDOWN, 1, lp_xy(sx, sy))
+        });
+        assert_ne!(
+            capture_holder(),
+            main,
+            "the main window kept capture for an ended drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().dragging_splitter.is_none()));
+        send(main, WM_MOUSEMOVE, 1, lp_xy(w * 3 / 10, sy));
+        send(main, WM_LBUTTONUP, 0, lp_xy(w * 3 / 10, sy));
+        assert_eq!(
+            split(),
+            start,
+            "input after the ended drag moved the splitter"
+        );
+        assert_ne!(capture_holder(), main);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
+        shutdown_main_window(main_win);
+        qx_win::uia::disconnect_all();
+        assert_eq!(qx_win::LiveCounters::snapshot(), before);
+    }
+
+    /// The same normal-button-up case (with `APP` free) for an internal file drag on a pane.
+    #[test]
+    fn file_drag_ended_while_taking_capture_keeps_no_capture() {
+        let _lock = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = qx_win::LiveCounters::snapshot();
+        let (_src, _dst, main_win, _, p0, p1) = two_pane_gesture_window("qx-normal-filecap");
+        let row0 = |i: usize| {
+            APP.with_borrow(|s| {
+                let app = s.as_ref().unwrap();
+                let pane = &app.panes[i];
+                (0..pane.client_h)
+                    .find(|&y| pane.hit_test(20, y, &app.theme) == PaneHit::Row(0))
+                    .expect("row 0")
+            })
+        };
+        let (y0, y1) = (row0(0), row0(1));
+        let over_sub = screen_to_client(p0, client_to_screen(p1, POINT { x: 20, y: y1 }));
+        DROPS_COMMITTED.set(0);
+        start_gesture_with_button_up_during_capture(p0, false, || {
+            send(p0, WM_LBUTTONDOWN, 1, lp_xy(20, y0))
+        });
+        assert_ne!(
+            capture_holder(),
+            p0,
+            "the pane kept capture for an ended file drag"
+        );
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        send(p0, WM_MOUSEMOVE, 1, lp_xy(over_sub.x, over_sub.y));
+        send(p0, WM_LBUTTONUP, 0, lp_xy(over_sub.x, over_sub.y));
+        assert_ne!(capture_holder(), p0);
+        assert!(APP.with_borrow(|s| s.as_ref().unwrap().drag.is_none()));
+        assert_eq!(DROPS_COMMITTED.get(), 0);
+        assert_eq!(REENTRANT_APP_MESSAGES.swap(0, Ordering::Relaxed), 0);
         shutdown_main_window(main_win);
         qx_win::uia::disconnect_all();
         assert_eq!(qx_win::LiveCounters::snapshot(), before);
